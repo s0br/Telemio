@@ -12,6 +12,14 @@ struct Review: Codable, Identifiable, Sendable {
     var agreed: Bool? = nil
     // Optional for compatibility with reviews saved before bookmarks.
     var bookmarks: [MomentMark]? = nil
+    var commitment: SalesCommitment? = nil
+    var firstSavedAt: Date? = nil
+
+    /// Older archives used a free-text outcome. Preserve their storage format.
+    var salesOutcome: SalesOutcome {
+        get { SalesOutcome(rawValue: outcome) ?? .unknown }
+        set { outcome = newValue == .unknown ? "" : newValue.rawValue }
+    }
 
     var id: String { sourceID }
 }
@@ -32,6 +40,8 @@ struct ReviewStore: Sendable {
     func save(_ review: Review) throws {
         var copy = review
         copy.updatedAt = Date()
+        // An automatic suggestion is a draft until the reviewer approves it.
+        if copy.commitment?.verified != true { copy.commitment = nil }
         // Evidence can contain transcript excerpts. Only persist the opted-in markers.
         copy.milestones = review.milestones.map {
             Milestone(time: $0.time, label: $0.label, evidence: "", level: $0.level)
@@ -53,8 +63,13 @@ struct ReviewStore: Sendable {
 
     private func replace(id: String, with review: Review?) throws {
         try Self.lock.withLock {
-            var reviews = try read().filter { $0.id != id }
-            if let review { reviews.append(review) }
+            var reviews = try read()
+            let previous = reviews.first { $0.id == id }
+            reviews.removeAll { $0.id == id }
+            if var review {
+                review.firstSavedAt = previous?.firstSavedAt ?? previous?.updatedAt ?? review.updatedAt
+                reviews.append(review)
+            }
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])

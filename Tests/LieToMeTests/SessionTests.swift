@@ -31,6 +31,7 @@ final class SessionTests: XCTestCase {
         defer { desk.shutdown() }
         desk.load(Recording(title: "Test", url: URL(fileURLWithPath: "/fixture.vtt"), transcript: Rehearsal.lines))
         desk.goalsEnabled = true
+        desk.buyers = ["Daniel","Priya","Maya","Alex"]
         desk.me = "Sam"
         desk.duration = 42
         desk.seek(31.1)
@@ -109,10 +110,12 @@ final class SessionTests: XCTestCase {
         session.duration = 40
         session.goalsEnabled = true
         session.lines = [TranscriptLine(start: 1, end: 4, speaker: "Buyer", text: "Can we pilot this?")]
+        session.buyers = ["Buyer"]
         session.sellers = ["Agent"]
         session.save()
         XCTAssertEqual(try store.history().first?.milestones.count, 1)
         session.lines = [TranscriptLine(start: 1, end: 4, speaker: "Buyer", text: "Hello there.")]
+        session.buyers = ["Buyer"]
         session.sellers = ["Agent"]
         session.save()
         XCTAssertEqual(try store.history().first?.milestones.count, 0)
@@ -136,17 +139,20 @@ final class SessionTests: XCTestCase {
     }
 
     @MainActor
-    func testReplayDoesNotReviewOrSaveGoalsWithoutOptIn() async throws {
+    func testDisabledGoalsDoNotProcessOrSave() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = ReviewStore(directory: dir)
         let session = Session(store: store)
         defer { session.shutdown(); try? FileManager.default.removeItem(at: dir) }
+        XCTAssertTrue(session.goalsEnabled)
+        session.goalsEnabled = false
         session.beginLiveReview(title: "Clip")
         session.appendLiveTranscript([.init(start: 0, end: 5, speaker: "", text: "Hello")])
         session.quote = "Can we run a pilot?"
         session.logQuote()
         XCTAssertEqual(session.lines.last?.speaker, "")
         XCTAssertFalse(session.goalsEnabled)
+        session.buyers = ["Daniel","Priya","Maya","Alex"]
         session.lines = Rehearsal.lines
         session.me = "Sam"
         session.appendLiveTranscript([.init(start: 41, end: 42, speaker: "", text: "Goodbye")])

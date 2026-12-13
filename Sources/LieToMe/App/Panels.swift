@@ -6,6 +6,7 @@ struct DeskPanel: View {
   @State private var pending: Review?
   @State private var consent = false
   @State private var capturePose = false
+  @State private var wantsReplay = false
   @State private var editingLine: Int?
   @State private var speaker = ""
   @State private var words = ""
@@ -18,7 +19,7 @@ struct DeskPanel: View {
     case .compare: "Compare frames"
     case .notebook: "Review this meeting"
     case .history: "Saved reviews"
-    case .assistant, .moments: ""
+    case .assistant, .moments, .replay, .voices, .sequences: ""
     }
   }
 
@@ -39,10 +40,10 @@ struct DeskPanel: View {
       case .sources: sources
       case .live: windowPicker
       case .compare: comparison
-      case .notebook: notebook
+      case .notebook: GoalNotebook(s: s)
       case .transcript: transcript
       case .history: history
-      case .assistant, .moments: EmptyView()
+      case .assistant, .moments, .replay, .voices, .sequences: EmptyView()
       }
     }.padding(22).frame(width: choice == .compare ? 790 : 590)
       .background(HUDStyle.panel).tint(HUDStyle.aqua)
@@ -119,15 +120,20 @@ struct DeskPanel: View {
       )
       .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
+      Toggle("Instant replay · keep up to 15 seconds of video and selected audio in memory", isOn: $wantsReplay)
+      if wantsReplay {
+        Text("Cleared on stop. Replay starts muted. Use headphones to avoid sending it into the meeting.")
+          .font(.caption).foregroundStyle(HUDStyle.gold)
+      }
       Toggle("Everyone has agreed to the selected analysis.", isOn: $consent)
-        .onChange(of: [s.appAudio, s.micAudio, capturePose, s.recognizeCaptions, s.transcribeApp]) { _, _ in consent = false }
+        .onChange(of: [s.appAudio, s.micAudio, capturePose, s.recognizeCaptions, s.transcribeApp, wantsReplay]) { _, _ in consent = false }
       .onChange(of: s.appAudio) { _, value in if !value { s.transcribeApp = false } }
       List(s.windows) { window in
         HStack {
           Image(systemName: "macwindow").foregroundStyle(HUDStyle.aqua)
           Text(window.title).lineLimit(1).truncationMode(.middle)
           Spacer()
-          Button("Start") { s.start(window, includePosture: capturePose) }.disabled(!consent)
+          Button("Start") { s.start(window, includePosture: capturePose, wantsReplay: wantsReplay) }.disabled(!consent)
         }.padding(.vertical, 5)
       }.frame(height: 260)
       Button("Refresh windows") { s.refresh(.live) }.disabled(s.busy)
@@ -225,35 +231,15 @@ struct DeskPanel: View {
     }
   }
 
-  private var notebook: some View {
-    Group {
-      Text(s.title).font(.headline)
-      if s.goalsEnabled {
-        Text("Did both sides agree to a next step?")
-        Picker("Outcome", selection: $s.agreed) {
-          Text("Unreviewed").tag(Bool?.none)
-          Text("Agreed").tag(Bool?.some(true))
-          Text("No next step").tag(Bool?.some(false))
-        }.labelsHidden().pickerStyle(.segmented)
-      }
-      Text("Notes").font(.headline)
-      TextEditor(text: $s.note).font(.body).frame(height: 130).border(.white.opacity(0.16))
-      Text(
-        s.goalsEnabled
-          ? "Saves the title, goal, position, notes, bookmarks, outcome and milestone labels locally. Quotes, video and face data stay out of the review file."
-          : "Saves the title, position, notes and bookmarks locally. Existing meeting goals stay unchanged. No video or audio is saved."
-      )
-      .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      HStack {
-        Spacer()
-        Button("Save review", action: s.save).keyboardShortcut(.defaultAction)
-      }
-    }
-  }
-
   private var history: some View {
     Group {
-      if s.goalsEnabled { Text(s.learning).foregroundStyle(HUDStyle.mint).fixedSize(horizontal: false, vertical: true) }
+      if s.goalsEnabled && s.reviewToEdit == nil {
+        Text("OUTCOMES  /  DISTINCT MEETINGS").font(.caption.bold()).tracking(1).foregroundStyle(HUDStyle.aqua)
+        ScrollView {
+          Text(s.goalReport + "\n" + s.learning).font(.callout).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(height: 114)
+      }
       if let saved = s.reviewToEdit {
         ReviewEditor(s: s, review: saved).id(saved.id)
       } else {
@@ -263,7 +249,12 @@ struct DeskPanel: View {
               Text(review.title).font(.headline)
               Text(HUDTime.clock(review.lastPlayed)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
               if s.goalsEnabled && !review.goal.isEmpty {
-                Text(review.goal + "  ·  " + (review.agreed.map { $0 ? "Agreed" : "No next step" } ?? "Unreviewed"))
+                Text(review.goal + "  ·  " + review.salesOutcome.rawValue)
+                if let deal = review.commitment {
+                  Text([deal.stage.rawValue, deal.action, deal.owner, deal.deadline].filter { !$0.isEmpty }.joined(separator: "  ·  "))
+                    .foregroundStyle(HUDStyle.aqua).lineLimit(2)
+                }
+                Text(review.agreed.map { $0 ? "Agreed" : "No next step" } ?? "Unreviewed")
                   .font(.callout).foregroundStyle(.secondary)
               }
               if let marks = review.bookmarks, !marks.isEmpty {
@@ -296,18 +287,28 @@ private struct ReviewEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text(review.title).font(.headline)
-      if s.goalsEnabled && !review.goal.isEmpty {
-        Picker("Outcome", selection: $review.agreed) {
-          Text("Unreviewed").tag(Bool?.none)
-          Text("Agreed").tag(Bool?.some(true))
-          Text("No next step").tag(Bool?.some(false))
-        }.pickerStyle(.segmented)
-      }
-      TextEditor(text: $review.notes).frame(height: 150)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          if s.goalsEnabled && !review.goal.isEmpty {
+            Text(review.goal).foregroundStyle(HUDStyle.aqua)
+            DealResult(outcome: $review.salesOutcome, agreed: $review.agreed)
+            if review.commitment != nil {
+              CommitmentFields(item: Binding(get: { review.commitment ?? SalesCommitment() },
+                                             set: { review.commitment = $0 }),
+                                lines: s.activeReview?.id == review.id ? s.lines : [],
+                                onSeek: s.mode == .recording && s.activeReview?.id == review.id
+                                ? { t in s.dismiss(); s.seek(t) } : nil)
+              Button("Remove next step from review") { review.commitment = nil }
+            }
+          }
+          Text("Notes")
+          TextEditor(text: $review.notes).frame(height: 130)
+        }.padding(.trailing, 10)
+      }.frame(height: 390)
       HStack {
         Button("Cancel") { s.reviewToEdit = nil }
         Spacer()
-        Button("Save changes") { s.persist(review) }
+        Button("Save changes") { s.persist(review) }.disabled(review.commitment?.verified == false)
       }
     }
   }

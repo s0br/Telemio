@@ -12,7 +12,10 @@ const MAX_TRACKS: usize = 2 * MAX_FACES;
 const RETENTION: f64 = 0.85;
 const MAX_GAP: f64 = 0.4;
 const WARMUP: f64 = 1.15;
-const CONFIRM: f64 = 0.09;
+// Three observations at 30 Hz span 66.7 ms. Require temporal support even
+// for brief movements and keep a single-frame compression glitch silent.
+const CONFIRM: f64 = 0.06;
+const BASELINE_SECONDS: f64 = 20.;
 const COOLDOWN: f64 = 0.45;
 const OPENING_HOLD: f64 = 1.2;
 const OPENING_MAX_GAP: f64 = 0.25;
@@ -168,6 +171,17 @@ impl Channel {
                 active.emitted = true;
                 self.next_event = time + COOLDOWN;
             }
+        }
+        // Let small, persistent changes in framing settle slowly. Freeze for
+        // conspicuous movements, dropouts, and the post-event refractory time.
+        // The reading above always uses the baseline *before* this observation.
+        if self.excursion.is_none()
+            && time >= self.next_event
+            && gap <= MAX_GAP
+            && delta.abs() < threshold * 0.5
+        {
+            let alpha = -(-gap / BASELINE_SECONDS).exp_m1();
+            self.baseline = Some(base + alpha * (value - base));
         }
         out
     }
@@ -397,4 +411,42 @@ pub unsafe extern "C" fn ltm_process(
         slice::from_raw_parts(input, count),
         slice::from_raw_parts_mut(output, count),
     )
+}
+
+#[cfg(test)]
+mod kinematics_tests {
+    use super::*;
+
+    fn calibrated() -> Channel {
+        let mut c = Channel::default();
+        for i in 0..=12 {
+            c.observe(i as f64 * 0.1, 0.2, 0.05, 10.);
+        }
+        c
+    }
+
+    #[test]
+    fn neutral_drift_adapts_but_a_held_change_does_not() {
+        for rate in [10, 30, 60] {
+            let mut c = calibrated();
+            for i in 1..=rate * 20 {
+                c.observe(1.2 + i as f64 / rate as f64, 0.208, 0.05, 10.);
+            }
+            let base = c.baseline.unwrap();
+            assert!((base - (0.208 - 0.008 / std::f64::consts::E)).abs() < 1e-9);
+            for i in 1..=rate * 20 {
+                c.observe(21.2 + i as f64 / rate as f64, 0.28, 0.05, 10.);
+            }
+            assert_eq!(c.baseline, Some(base));
+        }
+    }
+
+    #[test]
+    fn three_frames_at_thirty_hz_confirm_a_short_change() {
+        let mut c = calibrated();
+        for i in 0..=2 {
+            let r = c.observe(1.3 + i as f64 / 30., 0.25, 0.05, 10.);
+            assert_eq!(r.onset.is_finite(), i == 2);
+        }
+    }
 }

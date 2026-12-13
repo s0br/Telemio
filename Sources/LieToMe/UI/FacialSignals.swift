@@ -65,7 +65,7 @@ struct FacialSignals: View {
     }
 
     private func isBox(_ face: FaceSample) -> Bool {
-        face.points.isEmpty && face.quality == 0
+        HUDSignal.boxOnly(face)
     }
 
     private struct Sample {

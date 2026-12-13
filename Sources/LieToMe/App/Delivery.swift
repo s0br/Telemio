@@ -62,3 +62,25 @@ private extension Array {
         return l
     }
 }
+
+/// At most one exact AVPlayer seek in progress and one replaceable destination.
+/// A source change resets both, and the caller ignores callbacks for old items.
+struct SeekQueue {
+    private(set) var active: Double?
+    private var next: Double?
+
+    mutating func request(_ seconds: Double) -> Double? {
+        if let active {
+            next = seconds == active ? nil : seconds
+            return nil
+        }
+        active = seconds
+        return seconds
+    }
+
+    mutating func finish() -> Double? {
+        active = next
+        next = nil
+        return active
+    }
+}

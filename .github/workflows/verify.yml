@@ -1,0 +1,76 @@
+name: Verify Mac app
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*alpha*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check Apple Silicon, Xcode, Rust and FFmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun swift --version
+          cargo --version
+          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+          ffmpeg -version
+      - name: Test and build
+        run: |
+          set -euo pipefail
+          ./scripts/check.sh
+          ./scripts/build.sh
+          ./scripts/check-timing.sh
+      - name: Rebuild packaged sources and verify the release
+        run: |
+          set -euo pipefail
+          ./scripts/package.sh
+          ./scripts/check-package.sh
+          cd dist
+          shasum -a 256 LieToMe-Mac.zip > LieToMe-Mac.zip.sha256
+          shasum -a 256 -c LieToMe-Mac.zip.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: verified-mac
+          overwrite: true
+          path: |
+            dist/LieToMe-Mac.zip
+            dist/LieToMe-Mac.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  alpha:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && contains(github.ref_name, 'alpha') && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: verified-mac
+      - name: Publish verified alpha prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check LieToMe-Mac.zip.sha256
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" LieToMe-Mac.zip LieToMe-Mac.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+            --title "LieToMe $GITHUB_REF_NAME" \
+            --notes "Apple Silicon · macOS 14 or newer · GPLv3 only. This automated alpha is ad hoc signed and has no Apple notarization. If macOS blocks the app, build from source. The attached SHA-256 file covers the verified Mac ZIP."

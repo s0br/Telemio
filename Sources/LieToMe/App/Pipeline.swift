@@ -7,6 +7,7 @@ final class Analyzer {
     private let detector = FaceDetector()
     private let cuts = SceneCuts()
     private let motion = MotionEngine()
+    private var bodyDynamics = BodyDynamics()
     private let captions = CaptionReader()
     private let posture: PostureDetector?
     private var lastCaption = -Double.infinity
@@ -35,12 +36,14 @@ final class Analyzer {
         if cuts.detect(buffer, orientation: orientation, faces: detections) {
             motion.resetTracks()
             posture?.reset()
+            bodyDynamics.reset()
         }
         let data = motion.process(detections, at: time)
         var frame = data.frame
         if let posture {
             frame.poses = posture.detect(buffer, orientation: orientation, at: time, faces: frame.faces)
         }
+        let posturalEvents = posture == nil ? [] : bodyDynamics.process(frame)
         var suggestion: String?
         var captionError: String?
         if readCaptions, time - lastCaption >= 1 {
@@ -51,7 +54,7 @@ final class Analyzer {
                 captionError = "Caption suggestions unavailable. You can enter a quote manually."
             }
         }
-        return Packet(frame: frame, events: data.events, suggestion: suggestion,
+        return Packet(frame: frame, events: data.events + posturalEvents, suggestion: suggestion,
                       costMS: (CACurrentMediaTime() - start) * 1_000, captionError: captionError,
                       boxesOnly: detector.boxesOnly)
     }
@@ -67,37 +70,36 @@ final class Analyzer {
         var costMS = 0.0
     }
 
-    static func scan(_ url: URL, includePosture: Bool = false, deliver: @escaping (Batch) -> Void) async throws {
+    private enum Limit: Error { case reached }
+
+    static func scan(_ url: URL, includePosture: Bool = false, through limit: Double? = nil, deliver: @escaping (Batch) -> Void) async throws {
         let analyzer = Analyzer(includePosture: includePosture)
         var output = Batch()
-        var retainedAt = -1.0
-        var retainedIDs = Set<Int>()
+        var decoded = false
         var lastSent = CACurrentMediaTime()
-        try await VideoReader.read(url) { image, orientation, time, duration in
-            guard let packet = try analyzer.consume(image, orientation: orientation, at: time) else { return }
-            // Measure every decoded frame. Retain a sparser HUD trace and every event for long recordings.
-            // Keep a transition even when a tile disappears or changes occupants
-            // while the rest of the grid is still populated.
-            let ids = Set(packet.frame.faces.map(\.id))
-            if time - retainedAt >= 0.095 || !packet.events.isEmpty || ids != retainedIDs {
-                retainedIDs = ids
+        do {
+            try await VideoReader.read(url) { image, orientation, time, duration in
+                if let limit, time > limit { throw Limit.reached }
+                guard let packet = try analyzer.consume(image, orientation: orientation, at: time) else { return }
+                // A one-frame change matters when stepping or comparing. Keep the
+                // timestamp of every sample including frames without visible faces.
+                decoded = true
                 output.frames.append(packet.frame)
-                retainedAt = time
+                output.events.append(contentsOf: packet.events)
+                output.through = time
+                output.boxesOnly = packet.boxesOnly
+                output.duration = duration
+                output.count += 1
+                output.maxFaces = max(output.maxFaces, packet.frame.faces.count)
+                output.costMS += packet.costMS
+                if CACurrentMediaTime() - lastSent > 0.2 || output.count >= 300 {
+                    deliver(output)
+                    output = Batch()
+                    lastSent = CACurrentMediaTime()
+                }
             }
-            output.events.append(contentsOf: packet.events)
-            output.through = time
-            output.boxesOnly = packet.boxesOnly
-            output.duration = duration
-            output.count += 1
-            output.maxFaces = max(output.maxFaces, packet.frame.faces.count)
-            output.costMS += packet.costMS
-            if CACurrentMediaTime() - lastSent > 0.2 || output.count >= 300 {
-                deliver(output)
-                output = Batch()
-                lastSent = CACurrentMediaTime()
-            }
-        }
-        guard retainedAt >= 0 else { throw CocoaError(.fileReadCorruptFile) }
+        } catch Limit.reached {}
+        guard decoded else { throw CocoaError(.fileReadCorruptFile) }
         if output.count > 0 { deliver(output) }
     }
 }

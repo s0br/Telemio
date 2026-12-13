@@ -9,17 +9,51 @@ struct Detection: Sendable {
     let brow: Double
     let eye: Double
     let mouth: Double
+    var geometry: FaceGeometry? = nil
 }
 
 struct FaceSample: Codable, Sendable, Identifiable {
+    // The replay mesh is for display only. The detector computes all measurements
+    // before packing. Round to the nearest 1/65535 of the frame on each axis.
+    @propertyWrapper
+    struct PackedLandmarks: Codable, Sendable {
+        private static let scale = CGFloat(UInt16.max)
+        let pairs: [SIMD2<UInt16>]
+
+        init(wrappedValue points: [CGPoint]) {
+            var pairs: [SIMD2<UInt16>] = []
+            pairs.reserveCapacity(points.count)
+            for point in points where (0...1).contains(point.x) && (0...1).contains(point.y) {
+                pairs.append(SIMD2(UInt16((point.x * Self.scale).rounded()),
+                                   UInt16((point.y * Self.scale).rounded())))
+            }
+            self.pairs = pairs
+        }
+
+        var wrappedValue: [CGPoint] {
+            pairs.map { CGPoint(x: CGFloat($0.x) / Self.scale, y: CGFloat($0.y) / Self.scale) }
+        }
+
+        // Keep the original points array on disk, including for older readers.
+        init(from decoder: Decoder) throws {
+            self.init(wrappedValue: try [CGPoint](from: decoder))
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try wrappedValue.encode(to: encoder)
+        }
+    }
+
     let id: Int
     let box: CGRect
-    let points: [CGPoint]
+    @PackedLandmarks var points: [CGPoint]
+    var hasLandmarks: Bool { !_points.pairs.isEmpty }
     let quality: Double
     // Signed change in percent since calibration. Nil means unavailable.
     let brow: Double?
     let eye: Double?
     let mouth: Double?
+    var dynamics: FaceDynamics? = nil
 }
 
 struct AnalysisFrame: Codable, Sendable {
@@ -34,6 +68,7 @@ struct MotionEvent: Codable, Sendable {
     let end: Double
     let label: String
     let change: Double
+    var peakTime: Double? = nil
 }
 
 struct TranscriptLine: Codable, Sendable, Equatable {
@@ -51,6 +86,7 @@ struct Milestone: Codable, Sendable, Equatable {
 }
 
 struct CoachSnapshot: Sendable {
+    var commitment: SalesCommitment? = nil
     var status = "Awaiting transcript"
     var prompt = ""
     var milestones: [Milestone] = []

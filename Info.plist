@@ -8,8 +8,8 @@
     <key>CFBundleIdentifier</key><string>dev.lietome.app</string>
     <key>NSHumanReadableCopyright</key><string>Public alpha · GPLv3 · github.com/s0br/LieToMe</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>3</string>
-    <key>CFBundleShortVersionString</key><string>0.3.0</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.4.0</string>
     <key>CFBundleIconFile</key><string>LieToMe</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -20,7 +20,7 @@
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSHandlerRank</key><string>Alternate</string>
             <key>CFBundleTypeExtensions</key>
-            <array><string>mov</string><string>mp4</string><string>m4v</string></array>
+            <array><string>mov</string><string>mp4</string><string>m4v</string><string>webm</string></array>
         </dict>
     </array>
     <key>NSPrincipalClass</key><string>NSApplication</string>

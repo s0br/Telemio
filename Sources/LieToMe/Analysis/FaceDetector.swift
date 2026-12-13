@@ -59,15 +59,24 @@ final class FaceDetector {
                 guard (0...1).contains(point.x), (0...1).contains(point.y) else { return nil }
                 return point
             }
-            let metrics = FaceMeasurements(
+            var metrics = FaceMeasurements(
                 leftEye: pixels(landmarks?.leftEye), rightEye: pixels(landmarks?.rightEye),
                 leftBrow: pixels(landmarks?.leftEyebrow), rightBrow: pixels(landmarks?.rightEyebrow),
-                innerLips: pixels(landmarks?.innerLips)
+                innerLips: pixels(landmarks?.innerLips), outerLips: pixels(landmarks?.outerLips),
+                leftPupil: pixels(landmarks?.leftPupil).first, rightPupil: pixels(landmarks?.rightPupil).first
             )
+            func degrees(_ angle: NSNumber?) -> Double? {
+                guard let v = angle?.doubleValue, v.isFinite, abs(v) <= .pi else { return nil }
+                return v * 180 / .pi
+            }
+            metrics.geometry.yaw = degrees(face.yaw)
+            metrics.geometry.pitch = degrees(face.pitch)
+            metrics.geometry.roll = degrees(face.roll)
             let quality = metrics.quality(confidence: Double(min(face.confidence, landmarks?.confidence ?? 0)),
                                           yaw: face.yaw?.doubleValue ?? 0, pitch: face.pitch?.doubleValue ?? 0)
             return Detection(box: box, points: points, quality: quality,
-                             brow: metrics.brow, eye: metrics.eye, mouth: metrics.mouth)
+                             brow: metrics.brow, eye: metrics.eye, mouth: metrics.mouth,
+                             geometry: quality >= 0.5 ? metrics.geometry : nil)
         }
     }
 }
@@ -77,9 +86,11 @@ struct FaceMeasurements {
     private(set) var brow = Double.nan
     private(set) var eye = Double.nan
     private(set) var mouth = Double.nan
+    var geometry = FaceGeometry()
     private var interocular = 0.0
 
-    init(leftEye: [CGPoint], rightEye: [CGPoint], leftBrow: [CGPoint], rightBrow: [CGPoint], innerLips: [CGPoint]) {
+    init(leftEye: [CGPoint], rightEye: [CGPoint], leftBrow: [CGPoint], rightBrow: [CGPoint],
+         innerLips: [CGPoint], outerLips: [CGPoint] = [], leftPupil: CGPoint? = nil, rightPupil: CGPoint? = nil) {
         func center(_ points: [CGPoint]) -> CGPoint {
             let sum = points.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.x, y: $0.y + $1.y) }
             return CGPoint(x: sum.x / CGFloat(points.count), y: sum.y / CGFloat(points.count))
@@ -121,11 +132,46 @@ struct FaceMeasurements {
         }
 
         if leftBrow.count >= 2, rightBrow.count >= 2 {
-            let gap = (abs(project(center(leftBrow)).y) + abs(project(center(rightBrow)).y)) / 2
+            let a = abs(project(center(leftBrow)).y)
+            let b = abs(project(center(rightBrow)).y)
+            let gap = (a + b) / 2
             if gap.isFinite { brow = gap }
+            if a.isFinite { geometry.leftBrow = a }
+            if b.isFinite { geometry.rightBrow = b }
         }
-        eye = (aperture(leftEye) + aperture(rightEye)) / 2
+        let a = aperture(leftEye), b = aperture(rightEye)
+        if a.isFinite { geometry.leftEye = a }
+        if b.isFinite { geometry.rightEye = b }
+        eye = (a + b) / 2
         mouth = aperture(innerLips)
+
+        func width(_ points: [CGPoint]) -> Double? {
+            guard points.count >= 4 else { return nil }
+            var low = Double.infinity, high = -Double.infinity
+            for point in points {
+                let x = project(point).x
+                guard x.isFinite else { return nil }
+                low = min(x, low)
+                high = max(x, high)
+            }
+            return high > low && high - low <= 2 ? high - low : nil
+        }
+        geometry.lipWidth = width(outerLips)
+        let height = aperture(outerLips)
+        if height.isFinite, height <= 1 { geometry.lipHeight = height }
+
+        // Pupil location is an image-space proxy only. Reject too few pixels,
+        // closed eyes, pupil estimates outside the eye, and binocular disagreement.
+        if let lp = leftPupil, let rp = rightPupil,
+           a > 0.035, b > 0.035, let lw = width(leftEye), let rw = width(rightEye),
+           min(lw, rw) * distance >= 16 {
+            let p = project(lp), q = project(rp)
+            let l = p.x / lw, r = (q.x - 1) / rw
+            if abs(l) <= 0.46, abs(r) <= 0.46, abs(l - r) <= 0.20,
+               abs(p.y) <= a, abs(q.y) <= b {
+                geometry.pupilOffset = (l + r) * 0.5 * (dx < 0 ? -1 : 1)
+            }
+        }
     }
 
     // Heuristic measurement quality. Confidence degrades with foreshortening and

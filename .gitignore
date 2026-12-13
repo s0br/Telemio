@@ -21,3 +21,9 @@ reviews.json
 Transcript.json
 *.xcuserstate
 xcuserdata/
+
+*.webm
+*.mkv
+*.opus
+*.mp3
+*.gguf

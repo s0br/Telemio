@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct Desk: View {
   @ObservedObject var s: Session
   var preview = false
+  @State private var expandSpeakers = true
   private let ink = Color(white: 0.048)
   private let muted = HUDStyle.secondary
 
@@ -31,10 +32,21 @@ struct Desk: View {
               MomentExplorer(lines: s.lines, events: s.events, marks: $s.marks, time: s.time,
                              duration: s.duration, live: s.mode == .live, onSeek: s.seek,
                              audio: s.mode == .live ? VoiceTrace() : s.voice)
+            case .sequences:
+              CorrelationPanel(lines: s.lines, events: s.events, voice: (s.mode == .live && !s.appAudio ? s.microphone : s.voice).points,
+                               milestones: s.goalsEnabled ? s.reviewedSnapshot.milestones : [],
+                               time: s.mode == .recording ? s.duration : s.time, live: s.mode == .live, onSeek: s.seek)
+            case .voices:
+              VoiceLab(lines: s.lines, trace: s.mode == .live && !s.appAudio ? s.microphone : s.voice,
+                       time: s.mode == .recording ? s.duration : s.time, canSeek: s.mode == .recording,
+                       onSeek: s.seek, onApply: s.applySpeakerLabels)
+            case .replay:
+              if let replay = s.rollingReplay { RollingReplayView(replay: replay) }
             case .assistant:
               AssistantPanel(lines: s.assistantLines, time: s.assistantTime,
                              allowLogin: s.mode != .live || s.liveEnded, canSeek: s.mode != .live,
-                             onSeek: s.seek)
+                             onSeek: s.seek, events: s.assistantEvents, voice: s.assistantVoice,
+                             milestones: s.assistantMarkers, live: s.mode == .live)
             default:
               DeskPanel(s: s, choice: choice)
             }
@@ -44,10 +56,7 @@ struct Desk: View {
           guard s.mode != .live, s.sheet == nil, let url = files.first, url.isFileURL else { return false }
           let isText: (URL) -> Bool = { ["srt", "vtt", "json"].contains($0.pathExtension.lowercased()) }
           if let movie = files.first(where: { !isText($0) && $0.isFileURL }) {
-            s.load(.local(movie))
-            if let captions = files.first(where: isText), captions.isFileURL {
-              s.captions(captions, openSetup: false)
-            }
+            s.openSource(movie, captions: files.first { $0.isFileURL && isText($0) })
           } else if s.mode == .recording {
             s.captions(url)
           } else { return false }
@@ -60,6 +69,14 @@ struct Desk: View {
   private var content: some View {
     VStack(spacing: 0) {
       if s.mode != .idle { header; Divider() }
+      if s.converting {
+        HStack {
+          ProgressView().controlSize(.small)
+          Text("Converting WebM to a local MP4…")
+          Spacer()
+          Button("Cancel conversion", action: s.cancelConversion)
+        }.padding(10).background(HUDStyle.panel)
+      }
       if s.sheet == nil && !s.message.isEmpty {
         HStack {
           Image(systemName: "exclamationmark.circle").foregroundStyle(HUDStyle.gold)
@@ -73,7 +90,7 @@ struct Desk: View {
         }.padding(10).background(HUDStyle.gold.opacity(0.09))
       }
       if s.mode == .idle {
-        SourceChooser(s: s)
+        SourceChooser(s: s, preview: preview)
       } else {
         HStack(spacing: 0) {
           VStack(spacing: 0) {
@@ -86,14 +103,14 @@ struct Desk: View {
               }
             } else { captionBar }
             if s.goalsEnabled {
-              MomentumStrip(snapshot: s.coach, time: s.time, goal: s.goal, onSeek: s.seek)
-                .frame(height: 90).padding(.vertical, 5)
+              MomentumStrip(snapshot: s.coach, time: s.time, goal: s.goal, onSeek: s.seek,
+                            onSetup: { s.showSetup = true })
+                .frame(height: 100).padding(.vertical, 5)
             }
             if s.mode == .recording {
               ReviewTimeline(duration: s.duration, time: s.time, events: s.events, lines: s.lines,
                              milestones: s.goalsEnabled ? s.coach.milestones : [], selected: s.selected,
-                             onSeek: s.seek, marks: s.marks, voice: s.voice)
-                .frame(height: 148)
+                             onSeek: s.seek, marks: s.marks, voice: s.voice, expandSpeakers: expandSpeakers)
               transport
             }
           }.padding(.horizontal, 14).padding(.bottom, 6)
@@ -110,7 +127,7 @@ struct Desk: View {
   }
 
   private var header: some View {
-    HStack(spacing: 13) {
+    HStack(spacing: 9) {
       if s.mode != .live {
         Button { s.closeSource() } label: { Image(systemName: "chevron.left") }
           .help("Return to sources").buttonStyle(.plain)
@@ -123,20 +140,27 @@ struct Desk: View {
         .lineLimit(1).truncationMode(.middle)
       Spacer()
       Group {
+        Button("Sequences", systemImage: "point.3.connected.trianglepath.dotted") { s.choose(.sequences) }
+          .help("Find patterns across movement, voice and words. Export an analysis report.")
+        Button("Voice", systemImage: "waveform") { s.choose(.voices) }
+          .help("Pitch, voice quality, speaker groups and delivery")
         Button("Moments", systemImage: "text.magnifyingglass") { s.choose(.moments) }
           .keyboardShortcut("f")
         Button("Ask AI", systemImage: "sparkles") { s.choose(.assistant) }
-          .help("Ask about transcript excerpts or configure ChatGPT")
+          .help("Review captions or measurements with a local model or ChatGPT")
         if s.mode == .live && s.liveEnded {
           Button("Leave session") { s.closeSource() }
         } else if s.mode == .live {
+          if s.rollingReplay != nil {
+            Button("Replay", systemImage: "gobackward.15") { s.choose(.replay) }
+          }
           Toggle("Overlay", isOn: $s.liveOverlayEnabled).toggleStyle(.switch).controlSize(.small)
           Button("Stop capture", systemImage: "stop.fill") { s.stopLive() }
             .buttonStyle(.borderedProminent).tint(.red)
         } else {
           Button("Open video", systemImage: "folder", action: s.openMovie)
             .keyboardShortcut("o")
-          Button("Meetings", systemImage: "tray.full") { s.choose(.sources) }
+
           Button("Go live", systemImage: "rectangle.inset.filled.and.person.filled") {
             s.choose(.live)
           }
@@ -154,11 +178,11 @@ struct Desk: View {
           } label: { Image(systemName: "sidebar.right") }.help("Toggle signal inspector")
         }
       }.buttonStyle(DeskButton())
-    }.padding(.horizontal, 17).frame(height: 61).background(HUDStyle.panel)
+    }.padding(.horizontal, 17).frame(height: 50).background(HUDStyle.panel)
   }
 
   private var displayBar: some View {
-    HStack(spacing: 14) {
+    HStack(spacing: 11) {
       Circle().fill(
         s.mode == .live && !s.liveEnded
           ? Color.red : HUDStyle.aqua
@@ -177,6 +201,9 @@ struct Desk: View {
       if !preview {
       Menu {
         Toggle("Meeting goals", isOn: $s.goalsEnabled)
+        if s.mode == .recording {
+          Toggle("Separate speaker lanes", isOn: $expandSpeakers)
+        }
         Button(s.showSignals && s.showEvents ? "Hide signal graphs" : "Show signal graphs") {
           s.showSignals = !(s.showSignals && s.showEvents)
           if s.showSignals { s.showEvents = true }
@@ -201,9 +228,11 @@ struct Desk: View {
       .fixedSize()
       if s.goalsEnabled {
         Button("Goal", systemImage: "scope") { s.showSetup.toggle() }
+          .foregroundStyle(HUDStyle.aqua)
           .popover(isPresented: $s.showSetup) { RolePicker(s: s) }
       }
       } else {
+        Label("Goal", systemImage: "scope").foregroundStyle(HUDStyle.aqua)
         Label("Signals", systemImage: "waveform")
         Text("All tracks")
       }
@@ -228,7 +257,7 @@ struct Desk: View {
         if !line.speaker.isEmpty {
           Text(line.speaker).fontWeight(.semibold).foregroundStyle(HUDStyle.aqua)
         }
-        Text(line.text).lineLimit(1).help(line.text)
+        Text(line.text).lineLimit(1).truncationMode(.tail).help(line.text)
       } else {
         Text(
           s.lines.isEmpty
@@ -252,7 +281,7 @@ struct Desk: View {
       if !s.lines.isEmpty {
         Button("Transcript") { s.choose(.transcript) }.buttonStyle(DeskButton())
       }
-    }.font(.system(size: 13)).padding(.horizontal, 5).frame(height: 40)
+    }.font(.system(size: 13)).padding(.horizontal, 5).frame(height: 33)
   }
 
   private var transport: some View {
@@ -290,9 +319,9 @@ struct Desk: View {
         s.duration <= 0
       )
       .help("Compare the current frame with one second earlier")
-      Button("Notes", systemImage: "square.and.pencil") { s.choose(.notebook) }
+      Button(s.goalsEnabled ? "Review & outcome" : "Notes", systemImage: "square.and.pencil") { s.choose(.notebook) }
     }.monospacedDigit().font(.system(size: 13, weight: .medium))
-      .buttonStyle(.plain).frame(height: 56)
+      .buttonStyle(.plain).frame(height: 48)
   }
 
   private var inspector: some View {
@@ -331,7 +360,7 @@ struct Desk: View {
           : s.lines.isEmpty
             ? "Add speaker-labelled captions below the video."
             : s.me.isEmpty
-              ? "Choose your speaker and teammates under Goal."
+              ? "Choose seller and buyer roles under Goal."
               : "Buyer evidence will appear as you play."
       )
       .font(.callout).foregroundStyle(muted).padding(.horizontal, 15).padding(.bottom, 12)
@@ -349,6 +378,17 @@ struct Desk: View {
       }.buttonStyle(.plain).help(mark.evidence)
       Divider()
     }
+    }
+    if let face = s.currentFrame?.faces.first(where: { s.selected == $0.id || (s.selected == nil && s.currentFrame?.faces.count == 1) }),
+       let readings = face.dynamics?.readings, !readings.isEmpty {
+      section("TRACK #\(face.id)  ·  GEOMETRY", count: readings.count)
+      ForEach(readings, id: \.label) { measurement in
+        HStack {
+          Text(measurement.label).foregroundStyle(muted)
+          Spacer()
+          Text(measurement.value).monospacedDigit().foregroundStyle(HUDStyle.aqua)
+        }.font(.caption).padding(.horizontal, 15).frame(height: 23)
+      }
     }
     let moments = s.filtered
     section("MOVEMENT", count: moments.count)
@@ -388,8 +428,15 @@ struct Desk: View {
   private var liveNotes: some View {
     VStack(alignment: .leading) {
       if s.transcribeApp {
-        Text(s.speechDraft.isEmpty ? s.lines.last?.text ?? "Listening for speech…" : s.speechDraft)
-          .font(.callout).foregroundStyle(muted).lineLimit(2)
+        HStack {
+          Text(s.speechDraft.isEmpty ? s.lines.last?.text ?? "Listening for speech…" : s.speechDraft)
+            .font(.callout).foregroundStyle(muted).lineLimit(2)
+          Spacer()
+          if s.goalsEnabled, let line = s.lines.last(where: { $0.speaker.isEmpty }) {
+            Button("Review line") { s.reviewLine(line) }
+              .help("Review the last completed utterance and assign its role")
+          }
+        }
       }
       if !s.proposedCaption.isEmpty {
         HStack {
@@ -413,46 +460,6 @@ struct Desk: View {
       }
       } else { Button("Notes") { s.choose(.notebook) } }
     }.padding(.vertical, 8)
-  }
-}
-
-private struct RolePicker: View {
-  @ObservedObject var s: Session
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      Text("Meeting objective").font(.headline)
-      Picker("Objective", selection: $s.goal) {
-        ForEach(MeetingCoach.goals, id: \.self) { label in Text(label).tag(label) }
-      }.labelsHidden()
-      if s.mode != .live && !s.speakers.isEmpty {
-        Divider()
-        Picker("My voice", selection: $s.me) {
-          Text("Choose").tag("")
-          ForEach(s.speakers, id: \.self) { name in Text(name).tag(name) }
-        }
-        Text("Also on my team").font(.headline)
-        ScrollView {
-          VStack(alignment: .leading) {
-            ForEach(s.speakers.filter { $0 != s.me }, id: \.self) { name in
-              Toggle(
-                name,
-                isOn: Binding(
-                  get: { s.sellers.contains(name) },
-                  set: { included in
-                    if included { s.sellers.insert(name) } else { s.sellers.remove(name) }
-                  }))
-            }
-          }.frame(maxWidth: .infinity, alignment: .leading)
-        }.frame(maxHeight: 144)
-        Text(
-          "Other labelled speakers count as buyers. Talk time uses your labelled speech. Unlabelled speech is excluded."
-        )
-        .font(.callout).foregroundStyle(.secondary)
-      } else if s.mode == .recording {
-        Text("Use timed captions with speaker names for coaching.").foregroundStyle(.secondary)
-      }
-      Button("Done") { s.showSetup = false }.frame(maxWidth: .infinity, alignment: .trailing)
-    }.padding(20).frame(width: 300)
   }
 }
 

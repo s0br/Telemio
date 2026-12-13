@@ -357,7 +357,7 @@ private final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate {
         let accepted = available.wait(timeout: .now()) == .success
         let elapsed = max(0, clock.observe(pts, screenAccepted: accepted, host: arrived))
         let admitted = accepted && video.admit(elapsed, pixels: pixels, content: content)
-        timing.input(frame: admitted ? elapsed : nil, host: arrived)
+        timing.input(frame: admitted ? elapsed : nil, host: arrived, presentation: pts)
         guard accepted else { return }
         guard admitted else { available.signal(); return }
         worker.async { [self] in
@@ -382,6 +382,9 @@ private final class WindowOutput: NSObject, SCStreamOutput, SCStreamDelegate {
 /// A new instance belongs to each WindowOutput. No media is retained.
 final class CaptureTiming {
     struct Measurement {
+        let sourceAgeMS: Double?
+        let sourceMedianMS: Double?
+        let sourceP95MS: Double?
         let ageMS: Double
         let p50: Double
         let p95: Double
@@ -389,16 +392,28 @@ final class CaptureTiming {
 
         var summary: String {
             var label = String(format: "Capture callback → UI  %.0f ms · p50 %.0f · p95 %.0f", ageMS, p50, p95)
+            if let sourceAgeMS, let sourceMedianMS, let sourceP95MS {
+                label += String(format: "\nFrame PTS → UI  %.0f ms · p50 %.0f · p95 %.0f", sourceAgeMS, sourceMedianMS, sourceP95MS)
+            }
             if let fps {
                 label += String(format: "\nFPS  %.1f input · %.1f processed · %.1f UI", fps.input, fps.processed, fps.ui)
             }
-            return label
+            let thermal: String
+            switch ProcessInfo.processInfo.thermalState {
+            case .nominal: thermal = "Nominal"
+            case .fair: thermal = "Fair"
+            case .serious: thermal = "Serious"
+            case .critical: thermal = "Critical"
+            @unknown default: thermal = "Unknown"
+            }
+            return label + "\nThermal state  " + thermal
         }
     }
 
     private let lock = NSLock()
     private var first: Double?
-    private var pending: [(frame: Double, host: Double)] = []
+    private var pending: [(frame: Double, host: Double, pts: Double?)] = []
+    private var sourceAges: [Double] = []
     private var ages: [Double] = []
     private var inputs: [Double] = [], completions: [Double] = [], receipts: [Double] = []
 
@@ -408,12 +423,14 @@ final class CaptureTiming {
         if list.count > 128 { list.removeFirst() }
     }
 
-    func input(frame: Double?, host: Double) {
+    func input(frame: Double?, host: Double, presentation: Double? = nil) {
         lock.withLock {
             first = first ?? host
             Self.append(host, to: &inputs)
             guard let frame else { return } // Count busy drops only at input.
-            pending.append((frame, host))
+            // Treat unrelated timebases and future timestamps as unavailable.
+            let sameClock = presentation.flatMap { $0.isFinite && (0...10).contains(host - $0) ? $0 : nil }
+            pending.append((frame, host, sameClock))
             if pending.count > 64 { pending.removeFirst() }
         }
     }
@@ -423,25 +440,35 @@ final class CaptureTiming {
     }
 
     func receive(_ time: Double, host: Double) -> Measurement? {
-        let values: (ages: [Double], fps: (Double, Double, Double)?)? = lock.withLock {
+        let values: (ages: [Double], source: [Double], fps: (Double, Double, Double)?)? = lock.withLock {
             guard let first, let index = pending.firstIndex(where: { $0.frame == time }) else { return nil }
             let age = (host - pending[index].host) * 1000
             guard age.isFinite, age >= 0 else { return nil }
+            let source: [Double]
+            if let pts = pending[index].pts {
+                sourceAges.append((host - pts) * 1000)
+                if sourceAges.count > 300 { sourceAges.removeFirst() }
+                source = sourceAges
+            } else { source = [] }
             pending.removeFirst(index + 1) // Older frames were coalesced.
             ages.append(age)
             if ages.count > 300 { ages.removeFirst() }
             Self.append(host, to: &receipts)
             let span = min(host - first, 3)
-            guard span >= 1 else { return (ages, nil) }
+            guard span >= 1 else { return (ages, source, nil) }
             func rate(_ times: [Double]) -> Double {
                 Double(times.lazy.filter { $0 > host - span && $0 <= host }.count) / span
             }
-            return (ages, (rate(inputs), rate(completions), rate(receipts)))
+            return (ages, source, (rate(inputs), rate(completions), rate(receipts)))
         }
         guard let values, let latest = values.ages.last else { return nil }
         // Sort on the calling UI thread after releasing the capture lock.
         let sorted = values.ages.sorted()
-        return Measurement(ageMS: latest, p50: sorted[(sorted.count - 1) / 2],
+        let source = values.source.sorted()
+        return Measurement(sourceAgeMS: values.source.last,
+                           sourceMedianMS: source.isEmpty ? nil : source[(source.count - 1) / 2],
+                           sourceP95MS: source.isEmpty ? nil : source[Int(ceil(Double(source.count) * 0.95)) - 1],
+                           ageMS: latest, p50: sorted[(sorted.count - 1) / 2],
                            p95: sorted[Int(ceil(Double(sorted.count) * 0.95)) - 1], fps: values.fps)
     }
 }

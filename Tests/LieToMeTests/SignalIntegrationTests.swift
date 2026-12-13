@@ -104,6 +104,7 @@ final class SignalIntegrationTests: XCTestCase {
         desk.load(.init(title: "Example", url: folder.appendingPathComponent("fixture.mov"),
                         transcript: [.init(start: 0, end: 4, speaker: "A", text: "Can we pilot this?")],
                         sourceID: "existing"))
+        desk.goalsEnabled = false
         desk.note = "Revisited"
         desk.save()
         XCTAssertEqual(try store.history().first?.milestones, [old])
@@ -128,6 +129,7 @@ final class SignalIntegrationTests: XCTestCase {
         desk.goalsEnabled = true
         desk.duration = 5
         desk.seek(5)
+        desk.buyers = ["A"]
         desk.me = "B"
         desk.bookmark()
         XCTAssertTrue(try store.history().isEmpty)

@@ -38,23 +38,68 @@ enum LieToMeApp {
             }
             dispatchMain()
         }
+        if (args.first == "--analyze-audio" && (2...5).contains(args.count))
+            || (args.first == "--validate" && args.count == 3) {
+            let url = URL(fileURLWithPath: args[1])
+            Task.detached {
+                do {
+                    if args[0] == "--validate" {
+                        print(try await ResearchValidation.run(video: url, annotations: URL(fileURLWithPath: args[2])))
+                    } else {
+                        let captions = try args.count >= 3 ? TranscriptParser.parse(URL(fileURLWithPath: args[2])) : []
+                        var points: [VoicePoint] = []
+                        try await VoiceScan.run(url) { points.append(contentsOf: $0) }
+                        guard let end = points.last?.time else { throw AudioReader.Failure.noAudio }
+                        let report = AcousticReport.build(points: points, lines: captions, through: end)
+                        if args.count >= 4 {
+                            let file = URL(fileURLWithPath: args[3])
+                            let ext = file.pathExtension.lowercased()
+                            guard ["csv", "json"].contains(ext) else { throw CocoaError(.fileWriteInvalidFileName) }
+                            let query = CorrelationQuery(args.count == 5 ? args[4] : "")
+                            if let reason = query.unsupported { print(reason); exit(2) }
+                            let index = CorrelationEngine(lines: captions, events: [], voice: points,
+                                                          milestones: [], through: end)
+                            let matches = index.search(query)
+                            let export = CorrelationReport(matches, query: query)
+                            let data = try ext == "csv" ? export.csv() : export.json()
+                            try data.write(to: file, options: .withoutOverwriting)
+                            print("sequences=\(matches.count)")
+                        }
+                        print(String(format: "through=%.3f", end)
+                              + " windows=\(report.pointsCount) stableWindows=\(report.qualityWindows)"
+                              + " turns=\(report.turns.count) moments=\(report.moments.count)"
+                              + " captions=\(captions.count) labeledSpeakers=\(report.speakers.count)")
+                    }
+                    exit(0)
+                } catch {
+                    print(error.localizedDescription)
+                    exit(1)
+                }
+            }
+            dispatchMain()
+        }
         if args.count == 2 && args[0] == "--analyze" {
             let url = URL(fileURLWithPath: args[1])
             Task.detached {
                 do {
                     var count = 0, faces = 0, events = 0
                     var boxesOnly = false
+                    var peakAt = 0.0
                     var ms = 0.0
                     let start = CACurrentMediaTime()
                     try await Analyzer.scan(url) { batch in
                         count += batch.count
                         boxesOnly = boxesOnly || batch.boxesOnly
                         ms += batch.costMS
-                        faces = max(faces, batch.maxFaces)
+                        if batch.maxFaces > faces,
+                           let peak = batch.frames.first(where: { $0.faces.count == batch.maxFaces }) {
+                            faces = batch.maxFaces
+                            peakAt = peak.time
+                        }
                         events += batch.events.count
                     }
                     let elapsed = CACurrentMediaTime() - start
-                    print("frames=\(count) maxFaces=\(faces) boxesOnly=\(boxesOnly) movements=\(events) meanAnalysisMS=\(ms / Double(max(count,1))) elapsed=\(elapsed)")
+                    print("frames=\(count) maxFaces=\(faces) firstPeakAt=\(peakAt) boxesOnly=\(boxesOnly) movements=\(events) meanAnalysisMS=\(ms / Double(max(count,1))) elapsed=\(elapsed)")
                     exit(0)
                 } catch {
                     print("Analysis failed: \(error.localizedDescription)")
@@ -64,13 +109,13 @@ enum LieToMeApp {
             dispatchMain()
         }
         if args.first == "--snapshot" {
-            guard args.count == 4, let instant = Double(args[2]), instant.isFinite, instant >= 0,
+            guard (4...5).contains(args.count), let instant = Double(args[2]), instant.isFinite, instant >= 0,
                   args[3].lowercased().hasSuffix(".png") else { exit(2) }
             let input = URL(fileURLWithPath: args[1]), output = URL(fileURLWithPath: args[3])
             Task { @MainActor in
                 let session = Session(readHistory: false)
                 do {
-                    try await session.prepareExport(input, at: instant)
+                    try await session.prepareExport(input, at: instant, captions: args.count == 5 ? URL(fileURLWithPath: args[4]) : nil)
                     let view = Desk(s: session, preview: true).frame(width: 1536, height: 1030)
                     let renderer = ImageRenderer(content: view)
                     renderer.scale = 1
@@ -141,7 +186,6 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commands.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = edit
         NSApp.mainMenu = commands
         let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 940)
-        session.showEvents = visible.width >= 1180
         let frame = NSRect(x: 0, y: 0, width: min(1480, visible.width - 30), height: min(1020, visible.height - 52))
         let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -173,7 +217,9 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func application(_ sender: NSApplication, open urls: [URL]) {
         guard let url = urls.first, url.isFileURL, let desk, desk.sheet == nil, desk.mode != .live else { return }
-        desk.load(.local(url))
+        let captions = urls.first { $0.isFileURL && ["srt", "vtt", "json"].contains($0.pathExtension.lowercased()) }
+        guard let movie = urls.first(where: { $0.isFileURL && $0 != captions }) else { return }
+        desk.openSource(movie, captions: captions)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) { desk?.shutdown() }

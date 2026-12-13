@@ -114,6 +114,96 @@ final class TimelineAudioCache {
     }
 }
 
+/// Normalized caption intervals can be reused across seeks and window resizes.
+/// Only the separate mix lane uses measured audio amplitudes.
+final class CaptionLaneCache {
+    struct Lane {
+        let label: String
+        let intervals: [Range<Double>]
+        let bars: Path
+
+        func active(at time: Double) -> Bool {
+            var low = 0, high = intervals.count
+            while low < high {
+                let middle = (low + high) / 2
+                if intervals[middle].upperBound <= time { low = middle + 1 } else { high = middle }
+            }
+            return low < intervals.count && intervals[low].contains(time)
+        }
+    }
+
+    final class Plot {
+        let lanes: [Lane]
+        let named: Bool
+        var extraHeight: CGFloat { CGFloat(lanes.count - 1) * 16 }
+        var height: CGFloat { 123 + extraHeight }
+
+        init(lines: [TranscriptLine], duration: Double, expanded: Bool) {
+            var speakers: [String] = []
+            var labels: [String: String] = [:]
+            var spans: [String: [Range<Double>]] = [:]
+            var overflow = false
+            let valid = duration.isFinite && duration > 0
+            for line in lines where valid && line.start.isFinite && line.end.isFinite &&
+                line.start >= 0 && line.start < duration && line.end > line.start &&
+                !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let label = line.speaker.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                var key = expanded ? label.lowercased() : ""
+                if ["speaker", "unknown", "unknown speaker", "unassigned", "unidentified"].contains(key) {
+                    key = ""
+                }
+                if !key.isEmpty && labels[key] == nil {
+                    if speakers.count < 5 {
+                        speakers.append(key)
+                        labels[key] = label
+                    } else {
+                        overflow = true
+                    }
+                }
+                // Group the remaining labels, including any unassigned text,
+                // without attributing them to one of the named participants.
+                spans[labels[key] == nil ? "" : key, default: []].append(line.start..<min(duration, line.end))
+            }
+            named = !speakers.isEmpty
+            if !named || spans[""] != nil { speakers.append("") }
+            let remainder = overflow ? "Other" : "Unlabelled"
+            labels[""] = named ? remainder : "Captions"
+            lanes = speakers.map { key in
+                var intervals: [Range<Double>] = []
+                for span in (spans[key] ?? []).sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                    if let last = intervals.last, span.lowerBound <= last.upperBound {
+                        intervals[intervals.count - 1] = last.lowerBound..<max(last.upperBound, span.upperBound)
+                    } else {
+                        intervals.append(span)
+                    }
+                }
+                var bars = Path()
+                for interval in intervals {
+                    let x = interval.lowerBound / duration
+                    let end = interval.upperBound / duration
+                    bars.addRect(CGRect(x: x, y: 0, width: end - x, height: 1))
+                }
+                return Lane(label: labels[key] ?? "", intervals: intervals, bars: bars)
+            }
+        }
+    }
+
+    private var lastLines: [TranscriptLine] = []
+    private var lastDuration: Double = 0
+    private var lastExpanded = true
+    private var lastPlot: Plot?
+
+    func plot(_ lines: [TranscriptLine], duration: Double, expanded: Bool) -> Plot {
+        if let lastPlot, lastDuration == duration, lastExpanded == expanded, lastLines == lines { return lastPlot }
+        lastLines = lines
+        lastDuration = duration
+        lastExpanded = expanded
+        let plot = Plot(lines: lines, duration: duration, expanded: expanded)
+        lastPlot = plot
+        return plot
+    }
+}
+
 struct ReviewTimeline: View {
     let duration: Double
     let time: Double
@@ -124,6 +214,8 @@ struct ReviewTimeline: View {
     let onSeek: (Double) -> Void
     var marks: [MomentMark] = []
     var voice = VoiceTrace()
+    var expandSpeakers = true
+    private let captionCache = State(initialValue: CaptionLaneCache())
     private let audioCache = State(initialValue: TimelineAudioCache())
     private let hoverState = State<CGFloat?>(initialValue: nil)
     private var hover: CGFloat? {
@@ -134,18 +226,24 @@ struct ReviewTimeline: View {
     private let gutter: CGFloat = 108
 
     var body: some View {
+        let captions = captionCache.wrappedValue.plot(lines, duration: duration, expanded: expandSpeakers)
         GeometryReader { geo in
             let width = max(1, geo.size.width - gutter - 24)
             let height = geo.size.height
-            let laneHeight = max(1, (height - 22) / 5)
-            let audioRect = CGRect(x: gutter, y: 3 * laneHeight + 5,
+            let laneHeight = max(1, (height - 22 - captions.extraHeight) / 5)
+            let audioRect = CGRect(x: gutter, y: 3 * laneHeight + captions.extraHeight + 5,
                                    width: width, height: max(1, 2 * laneHeight - 10))
             let audio = audioCache.wrappedValue.plot(voice.points, duration: duration, rect: audioRect)
             let now = duration > 0 ? min(width, max(0, time / duration * width)) : 0
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, size in
-                    drawLanes(ctx, size: size, width: width, h: laneHeight, audio: audio)
+                    drawLanes(ctx, size: size, width: width, h: laneHeight, captions: captions, audio: audio)
                 }
+                TimelineMarkerLayer(events: events, selected: selected, milestones: milestones,
+                                    marks: marks, duration: duration, gutter: gutter,
+                                    laneHeight: laneHeight, extra: captions.extraHeight)
+                    .equatable()
+                    .allowsHitTesting(false)
                 ZStack(alignment: .topLeading) {
                     Color.clear
                     if duration > 0 {
@@ -153,11 +251,11 @@ struct ReviewTimeline: View {
                         Circle().fill(.white).frame(width: 7, height: 7).offset(x: now - 3.5, y: 1)
                         if let hover {
                             Rectangle().fill(.white.opacity(0.5)).frame(width: 1).offset(x: hover)
-                            Text(HUDTime.clock(HUDTime.seconds(x: hover, width: width, duration: duration)))
+                            Text(HUDTime.precise(HUDTime.seconds(x: hover, width: width, duration: duration)))
                                 .font(.system(size: 10, weight: .semibold)).monospacedDigit()
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .background(.black, in: RoundedRectangle(cornerRadius: 4))
-                                .offset(x: max(-12, min(hover - 24, width - 48)), y: height - 18)
+                                .position(x: min(width - 20, max(32, hover)), y: height - 10)
                         }
                     }
                 }
@@ -176,40 +274,75 @@ struct ReviewTimeline: View {
                 .offset(x: gutter)
             }
         }
+        .frame(height: captions.height)
         .foregroundStyle(.white)
         .background(HUDStyle.panel)
-        .help("Gold shows peak 100 ms RMS level in each column. Cyan shows pitch from 65 to 400 Hz. Both use the recording mix. Click or drag to seek.")
+        .help("Caption bars show timing and speaker labels from the transcript. Gold shows the peak 100 ms RMS level in each column. Cyan shows pitch from 65 to 400 Hz. Both audio traces use the recording mix. Click or drag to seek.")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Recording timeline")
-        .accessibilityValue(HUDTime.clock(time))
+        .accessibilityValue(HUDTime.clock(time) + "  " + captions.lanes.filter { $0.active(at: time) }.map(\.label).joined(separator: ", "))
         .accessibilityAdjustableAction { direction in
             onSeek(max(0, min(duration, time + (direction == .increment ? 5 : -5))))
         }
     }
 
     private func drawLanes(_ ctx: GraphicsContext, size: CGSize, width: CGFloat, h: CGFloat,
-                           audio: TimelineAudioCache.Plot) {
-        let labels = [milestones.isEmpty ? "Bookmarks" : "Milestones", "Captions", selected.map { "Motion #\($0)" } ?? "All motion"]
-        let colors: [Color] = [HUDStyle.mint, HUDStyle.aqua, HUDStyle.gold]
-        for i in 0..<3 {
-            let y = CGFloat(i + 1) * h
-            ctx.hudLine(CGPoint(x: 12, y: y), CGPoint(x: size.width - 12, y: y), .white.opacity(0.11))
-            ctx.hudDot(CGPoint(x: 15, y: y - h/2), 2.4, colors[i])
-            ctx.draw(Text(labels[i]).font(.system(size: 11, weight: .medium)).foregroundColor(.white),
-                     at: CGPoint(x: 24, y: y - h/2), anchor: .leading)
+                           captions: CaptionLaneCache.Plot, audio: TimelineAudioCache.Plot) {
+        func divider(_ y: CGFloat) {
+            ctx.hudLine(CGPoint(x: 12, y: y), CGPoint(x: size.width - 12, y: y), .white.opacity(0.12))
         }
-        let bottom = h * 5
-        for (label, color, y) in [("Mix · dBFS", HUDStyle.gold, 4 * h - 8),
-                                  ("Pitch · Hz", HUDStyle.aqua, 4 * h + 8)] {
+        func label(_ name: String, at y: CGFloat, color: Color) {
             ctx.hudDot(CGPoint(x: 15, y: y), 2.4, color)
-            ctx.draw(Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(.white),
+            ctx.draw(Text(name).font(.system(size: 11, weight: .medium)).foregroundColor(.white),
                      at: CGPoint(x: 24, y: y), anchor: .leading)
         }
-        ctx.hudLine(CGPoint(x: 12, y: bottom), CGPoint(x: size.width - 12, y: bottom), .white.opacity(0.11))
+        let extra = captions.extraHeight
+        let motionY = 2.5 * h + extra
+        let bottom = h * 5 + extra
+        let step = (h + extra) / CGFloat(captions.lanes.count)
+        divider(h)
+        label(milestones.isEmpty ? "Bookmarks" : "Milestones", at: h / 2, color: HUDStyle.mint)
+        for (index, lane) in captions.lanes.enumerated() {
+            let y = h + step * (CGFloat(index) + 0.5)
+            let active = lane.active(at: time)
+            let accent = HUDStyle.aqua
+            if captions.named {
+                let icon = CGRect(x: 10, y: y - 4, width: 12, height: 8)
+                let ink = active ? accent : HUDStyle.secondary
+                ctx.stroke(Path(roundedRect: icon, cornerRadius: 2), with: .color(ink), lineWidth: 0.85)
+                for v in [y - 1.3, y + 1.3] {
+                    ctx.hudLine(CGPoint(x: 12, y: v), CGPoint(x: 20, y: v), ink, width: 0.8)
+                }
+                var short = String(lane.label.prefix(12))
+                let font = Font.system(size: 11, weight: .semibold)
+                while !short.isEmpty && ctx.resolve(Text(short).font(font)).measure(in: size).width > gutter - 40 {
+                    short.removeLast()
+                }
+                if short != lane.label { short.append("…") }
+                ctx.draw(Text(short).font(font).foregroundColor(active ? accent : .white),
+                         at: CGPoint(x: 28, y: y), anchor: .leading)
+                ctx.hudLine(CGPoint(x: gutter, y: y), CGPoint(x: gutter + width, y: y), accent.opacity(0.17))
+            } else {
+                label(lane.label, at: y, color: accent)
+            }
+            let height = step * 0.38
+            let transform = CGAffineTransform(translationX: gutter, y: y - height / 2).scaledBy(x: width, y: height)
+            let rects = lane.bars.applying(transform)
+            ctx.fill(rects, with: .color(accent.opacity(active ? 0.94 : 0.72)))
+            if captions.named {
+                ctx.stroke(rects, with: .color(accent.opacity(0.58)), lineWidth: 0.7)
+            }
+            divider(y + step / 2)
+        }
+        label(selected.map { "Motion #\($0)" } ?? "All motion", at: motionY, color: HUDStyle.gold)
+        divider(motionY + h / 2)
+        label("Mix · dBFS", at: 4 * h + extra - 8, color: HUDStyle.gold)
+        label(captions.named ? "Mix pitch · Hz" : "Pitch · Hz", at: 4 * h + extra + 8, color: HUDStyle.aqua)
+        divider(bottom)
         guard duration.isFinite, duration > 0 else { return }
         if audio.levels.isEmpty && audio.pitch.isEmpty {
             ctx.draw(Text("No audio measurements").font(.caption).foregroundColor(HUDStyle.secondary),
-                     at: CGPoint(x: gutter + 8, y: h * 4), anchor: .leading)
+                     at: CGPoint(x: gutter + 8, y: h * 4 + extra), anchor: .leading)
         } else {
             ctx.fill(audio.levels, with: .color(HUDStyle.gold.opacity(0.52)))
             ctx.stroke(audio.pitch, with: .color(HUDStyle.aqua), lineWidth: 1.4)
@@ -224,35 +357,100 @@ struct ReviewTimeline: View {
             ctx.draw(Text(tick).font(.system(size: 10)).monospacedDigit().foregroundColor(HUDStyle.secondary),
                      at: CGPoint(x: point.x, y: size.height - 10))
         }
-        for line in lines where line.end >= 0 && line.start <= duration {
-            let rect = CGRect(x: x(line.start), y: h * 1.31,
-                              width: max(1, x(line.end) - x(line.start) - 1), height: h * 0.38)
-            ctx.fill(Path(roundedRect: rect, cornerRadius: 1.5), with: .color(HUDStyle.aqua.opacity(0.78)))
+    }
+}
+
+/// Playback and hover update the playhead and active captions independently.
+/// Keeping these inputs equatable lets SwiftUI reuse the static Canvas display
+/// list, including text layout. SwiftUI also redraws on a layout size change.
+struct TimelineMarkerLayer: View, Equatable {
+    let events: [MotionEvent]
+    let selected: Int?
+    let milestones: [Milestone]
+    let marks: [MomentMark]
+    let duration: Double
+    let gutter: CGFloat
+    let laneHeight: CGFloat
+    let extra: CGFloat
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.duration == rhs.duration, lhs.selected == rhs.selected,
+              lhs.gutter == rhs.gutter, lhs.laneHeight == rhs.laneHeight, lhs.extra == rhs.extra,
+              lhs.marks == rhs.marks, lhs.milestones == rhs.milestones,
+              lhs.events.count == rhs.events.count else { return false }
+        // The same recording almost always shares array storage. Compare the
+        // rendered fields for replacement arrays, including same-size edits.
+        return lhs.events.withUnsafeBufferPointer { a in
+            rhs.events.withUnsafeBufferPointer { b in
+                a.baseAddress == b.baseAddress || a.elementsEqual(b) {
+                    $0.track == $1.track && $0.start == $1.start && $0.end == $1.end
+                }
+            }
         }
-        for e in events where (selected == nil || selected == e.track) && e.start <= duration && e.end >= 0 {
-            let y = h * 2.5
-            ctx.hudLine(CGPoint(x: x(e.start), y: y), CGPoint(x: x(e.end), y: y), HUDStyle.gold.opacity(0.55), width: 2)
-            let p = CGPoint(x: x(e.start), y: y)
-            var diamond = Path()
-            diamond.move(to: CGPoint(x: p.x, y: p.y - 4))
-            diamond.addLine(to: CGPoint(x: p.x + 4, y: p.y))
-            diamond.addLine(to: CGPoint(x: p.x, y: p.y + 4))
-            diamond.addLine(to: CGPoint(x: p.x - 4, y: p.y))
-            diamond.closeSubpath()
-            ctx.fill(diamond, with: .color(HUDStyle.gold))
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard duration.isFinite, duration > 0 else { return }
+            draw(ctx, size: size)
         }
+    }
+
+    private func draw(_ ctx: GraphicsContext, size: CGSize) {
+        let width = max(1, size.width - gutter - 24)
+        let h = laneHeight
+        let bottom = h * 5 + extra
+        let y = 2.5 * h + extra
+        func x(_ t: Double) -> CGFloat { gutter + min(1, max(0, t / duration)) * width }
+
+        // Batch the exact source spans and diamonds in two draw calls.
+        var spans = Path(), diamonds = Path()
+        for event in events where (selected == nil || selected == event.track) &&
+            event.start.isFinite && event.end.isFinite && event.start <= event.end &&
+            event.start <= duration && event.end >= 0 {
+            let start = x(event.start)
+            spans.move(to: CGPoint(x: start, y: y))
+            spans.addLine(to: CGPoint(x: x(event.end), y: y))
+            diamonds.move(to: CGPoint(x: start, y: y - 4))
+            diamonds.addLine(to: CGPoint(x: start + 4, y: y))
+            diamonds.addLine(to: CGPoint(x: start, y: y + 4))
+            diamonds.addLine(to: CGPoint(x: start - 4, y: y))
+            diamonds.closeSubpath()
+        }
+        ctx.stroke(spans, with: .color(HUDStyle.gold.opacity(0.55)), lineWidth: 2)
+        ctx.fill(diamonds, with: .color(HUDStyle.gold))
         for bookmark in marks where bookmark.time.isFinite && (0...duration).contains(bookmark.time) {
             let anchor = CGPoint(x: x(bookmark.time), y: 0)
             let ink = Color(red: 0.77, green: 0.69, blue: 1)
             ctx.hudLine(anchor, CGPoint(x: anchor.x, y: bottom), ink.opacity(0.65), width: 1.5)
             ctx.fill(Path(roundedRect: CGRect(x: anchor.x - 3, y: 0, width: 6, height: 6), cornerRadius: 1), with: .color(ink))
         }
+        // Draw the two milestone colors in batches. Overlapping markers keep
+        // their original coordinates even when no title can fit beside them.
+        for warning in [true, false] {
+            let ink = warning ? HUDStyle.gold : HUDStyle.mint
+            var guides = Path(), dots = Path()
+            for mark in milestones where (mark.level == 0) == warning && mark.time >= 0 && mark.time <= duration {
+                let px = x(mark.time)
+                guides.move(to: CGPoint(x: px, y: h / 2))
+                guides.addLine(to: CGPoint(x: px, y: bottom))
+                dots.addEllipse(in: CGRect(x: px - 3, y: h / 2 - 3, width: 6, height: 6))
+            }
+            ctx.stroke(guides, with: .color(ink.opacity(0.32)), lineWidth: 1)
+            ctx.fill(dots, with: .color(ink))
+        }
         var labelEdge = gutter + width
+        var isLast = true
         for mark in milestones.reversed() where mark.time >= 0 && mark.time <= duration {
             let color = mark.level == 0 ? HUDStyle.gold : HUDStyle.mint
             let p = CGPoint(x: x(mark.time), y: h / 2)
-            ctx.hudLine(p, CGPoint(x: p.x, y: bottom), color.opacity(0.32))
-            ctx.hudDot(p, 3, color)
+            // Dense clusters still get every point. Only measure a title
+            // when there is space between this point and the next.
+            defer {
+                labelEdge = min(labelEdge, p.x - 5)
+                isLast = false
+            }
+            guard isLast || labelEdge - p.x > 18 else { continue }
             let title = ctx.resolve(Text(mark.label).font(.system(size: 10, weight: .medium)).foregroundColor(color))
             let w = title.measure(in: size).width
             let origin = min(p.x + 7, gutter + width - w)
@@ -261,7 +459,6 @@ struct ReviewTimeline: View {
                 ctx.draw(title, at: CGPoint(x: left, y: p.y), anchor: .leading)
                 labelEdge = left - 12
             }
-            labelEdge = min(labelEdge, p.x - 5)
         }
     }
 }

@@ -13,6 +13,101 @@ pub struct VoicePoint {
     time: f64,
     pitch_hz: f64,
     level_db: f64,
+    jitter_percent: f64,
+    shimmer_percent: f64,
+    harmonicity_db: f64,
+    spectrum: [f32; 12],
+}
+
+/// Four Hann windows cover 100 ms. Retain only a coarse, level-independent
+/// log spectrum for local clustering. No PCM leaves the stream.
+fn spectrum(signal: &[f64; WINDOW]) -> [f32; 12] {
+    const N: usize = 512;
+    const EDGES: [usize; 13] = [3, 8, 13, 19, 26, 35, 47, 61, 78, 99, 126, 161, 205];
+    const TAU: f64 = std::f64::consts::TAU;
+    let mut energies = [0.; 12];
+    for offset in [0, 363, 725, 1088] {
+        let mut re = [0.; N];
+        let mut im = [0.; N];
+        for i in 0..N {
+            let taper = 0.5 - 0.5 * (TAU * i as f64 / N as f64).cos();
+            re[i.reverse_bits() >> (usize::BITS - 9)] = signal[offset + i] * taper;
+        }
+        let mut width = 2;
+        while width <= N {
+            let (si, co) = (-TAU / width as f64).sin_cos();
+            for base in (0..N).step_by(width) {
+                let (mut c, mut s) = (1., 0.);
+                for j in base..base + width / 2 {
+                    let k = j + width / 2;
+                    let r = c * re[k] - s * im[k];
+                    let i = c * im[k] + s * re[k];
+                    re[k] = re[j] - r;
+                    im[k] = im[j] - i;
+                    re[j] += r;
+                    im[j] += i;
+                    (c, s) = (c * co - s * si, s * co + c * si);
+                }
+            }
+            width *= 2;
+        }
+        for (band, bounds) in EDGES.windows(2).enumerate() {
+            for i in bounds[0]..bounds[1] {
+                energies[band] += re[i] * re[i] + im[i] * im[i];
+            }
+        }
+    }
+    let total: f64 = energies.iter().sum();
+    // A lone test tone or a narrow alarm should not create a presumed voice.
+    if total <= 0. || energies.iter().filter(|&&e| e > total * 0.001).count() < 3 {
+        return [f32::NAN; 12];
+    }
+    energies.map(|power| (10. * (power / total).max(1e-5).log10()) as f32)
+}
+
+/// Adjacent cycle changes on a stable, unclipped, periodic segment. Reject
+/// ambiguous epoch matches instead of reporting subharmonics as perturbation.
+fn perturbation(signal: &[f64; WINDOW], period: f64) -> Option<(f64, f64)> {
+    fn peak(signal: &[f64], start: usize, end: usize) -> Option<f64> {
+        let i = (start..=end).max_by(|&i, &j| signal[i].total_cmp(&signal[j]))?;
+        let (l, c, r) = (signal[i - 1], signal[i], signal[i + 1]);
+        if c <= 0. || c <= l || c < r {
+            return None;
+        }
+        Some(i as f64 + 0.5 * (l - r) / (l + r - 2. * c))
+    }
+    let mut last = peak(signal, 1, period.ceil() as usize + 1)?;
+    let (mut periods, mut amplitudes) = ([0.; 42], [0.; 42]);
+    let mut n = 0;
+    while last + 1.09 * period < (WINDOW - 2) as f64 && n < periods.len() {
+        let next = peak(
+            signal,
+            (last + 0.92 * period).ceil() as usize,
+            (last + 1.08 * period).floor() as usize,
+        )?;
+        let cycle = &signal[last.round() as usize..next.round() as usize];
+        let (lo, hi) = cycle
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v), hi.max(v))
+            });
+        let amplitude = hi - lo;
+        if amplitude <= 0. || (n > 0 && !(0.65..=1.55).contains(&(amplitude / amplitudes[n - 1]))) {
+            return None;
+        }
+        periods[n] = next - last;
+        amplitudes[n] = amplitude;
+        n += 1;
+        last = next;
+    }
+    if n < 5 {
+        return None;
+    }
+    let variation = |v: &[f64]| {
+        let change: f64 = v.windows(2).map(|p| (p[1] - p[0]).abs()).sum();
+        100. * change / (n - 1) as f64 / (v.iter().sum::<f64>() / n as f64)
+    };
+    Some((variation(&periods[..n]), variation(&amplitudes[..n])))
 }
 
 fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
@@ -20,6 +115,10 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
         time,
         pitch_hz: f64::NAN,
         level_db: f64::NAN,
+        jitter_percent: f64::NAN,
+        shimmer_percent: f64::NAN,
+        harmonicity_db: f64::NAN,
+        spectrum: [f32::NAN; 12],
     };
     let mean = samples.iter().map(|&s| s as f64).sum::<f64>() / WINDOW as f64;
     if !mean.is_finite() {
@@ -74,6 +173,17 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
             let pitch = RATE / (lag as f64 + delta);
             if (64.95..=400.05).contains(&pitch) {
                 point.pitch_hz = pitch.clamp(65., 400.);
+                let coherence = (b + 0.25 * delta * (c - a)).min(0.999999);
+                if point.level_db >= -48. && !samples.iter().any(|v| v.abs() >= 0.995) {
+                    point.spectrum = spectrum(&signal);
+                    point.harmonicity_db = 10. * (coherence / (1. - coherence)).log10();
+                    if coherence >= 0.90 {
+                        if let Some((jitter, shimmer)) = perturbation(&signal, RATE / pitch) {
+                            point.jitter_percent = jitter;
+                            point.shimmer_percent = shimmer;
+                        }
+                    }
+                }
             }
             break;
         }

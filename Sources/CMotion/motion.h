@@ -48,6 +48,8 @@ typedef struct {
     double time;    // end of the complete 100 ms window, in source seconds
     double pitchHz; // NaN when periodicity is inadequate
     double levelDB; // DC-removed RMS dBFS, NaN for silence or corrupt audio
+    double jitterPercent, shimmerPercent, harmonicityDB; // NaN outside quality gates
+    float spectrum[12]; // normalized log-band energy or NaN, kept in memory
 } LTMVoicePoint;
 
 LTMVoice *ltm_voice_create(void);

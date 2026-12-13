@@ -35,10 +35,13 @@ private struct OverlayView: View {
     @ObservedObject var session: Session
     var body: some View {
         GeometryReader { geo in
+            let hasStrip = session.goalsEnabled && geo.size.width >= 640 && geo.size.height >= 410
+            let stripOffset: CGFloat = geo.size.height > 580 ? 68 : 8
             ZStack(alignment: .bottom) {
                 if session.showHUD {
                     FaceHUD(frame: session.currentFrame, history: session.trace,
-                            selected: session.selected, showDetails: session.showDetails)
+                            selected: session.selected, showDetails: session.showDetails,
+                            bottomInset: hasStrip ? 94 + stripOffset : 0)
                 }
                 if session.appAudio || session.micAudio {
                     HStack(spacing: 12) {
@@ -54,9 +57,9 @@ private struct OverlayView: View {
                     .padding(9).background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 8))
                     .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
-                if session.goalsEnabled && !session.coach.milestones.isEmpty && geo.size.width >= 810 && geo.size.height >= 460 {
+                if hasStrip {
                     MomentumStrip(snapshot: session.coach, time: session.time, goal: session.goal,
-                                  onSeek: { _ in }).frame(height: 82).padding(.horizontal, 12).padding(.bottom, 76)
+                                  onSeek: { _ in }).frame(height: 90).padding(.horizontal, 10).padding(.bottom, stripOffset)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }.preferredColorScheme(.dark).allowsHitTesting(false)

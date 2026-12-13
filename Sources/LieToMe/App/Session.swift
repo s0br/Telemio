@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum DeskSheet: String, Identifiable {
-    case sources, live, transcript, notebook, history, compare, moments, assistant
+    case sources, live, transcript, notebook, history, compare, moments, assistant, sequences, voices, replay
     var id: String { rawValue }
 }
 
@@ -35,6 +35,9 @@ final class Session: ObservableObject {
     private var mailbox = LiveMailbox()
     private var draftTime: Double?
     private var quoteTime: Double?
+    private var reviewDraft: TranscriptLine?
+    private var conversion: Task<Void, Never>?
+    @Published private(set) var converting = false
     private var lastGeometry = 0.0
     private var coachingTask: Task<Void, Never>?
     private var coachingRevision = UUID()
@@ -42,7 +45,8 @@ final class Session: ObservableObject {
     @Published var events: [MotionEvent] = []
     @Published var through: Double = 0
     @Published var goal = MeetingCoach.goals[0] { didSet { updateCoach(force: true) } }
-    @Published var goalsEnabled = false {
+    // Remains a local preference across sources. Disable for personal footage.
+    @Published var goalsEnabled = true {
         didSet {
             guard oldValue != goalsEnabled else { return }
             if goalsEnabled {
@@ -56,7 +60,53 @@ final class Session: ObservableObject {
             }
         }
     }
+    @Published var buyers: Set<String> = [] { didSet { updateCoach(force: true) } }
+    @Published var salesOutcome: SalesOutcome = .unknown
+    @Published var decision = SalesCommitment() {
+        didSet {
+            if decision.verified && !oldValue.verified { checkedAgainst = decisionContext }
+            if !decision.verified { checkedAgainst = nil }
+        }
+    }
+    @Published var removeSavedDecision = false
+    private var seededDecision = SalesCommitment()
+    private struct DecisionContext: Equatable {
+        var goal: String
+        var suggestion: SalesCommitment?
+        var unmatched: [SalesAnchor]
+    }
+    private var checkedAgainst: DecisionContext?
+    private var decisionContext: DecisionContext {
+        DecisionContext(goal: goal, suggestion: reviewedSnapshot.commitment,
+                        unmatched: decision.evidence.filter { $0.resolve(in: lines) == nil })
+    }
+    var decisionNeedsReview: Bool {
+        guard goalsEnabled, decision.verified, !removeSavedDecision else { return false }
+        let context = decisionContext
+        if let checkedAgainst { return checkedAgainst != context }
+        // A reopened review has no transcript until one is attached.
+        if !lines.isEmpty && !context.unmatched.isEmpty { return true }
+        guard let current = context.suggestion else { return false }
+        return current.stage != decision.stage || current.evidence != decision.evidence
+    }
+    func keepDecision() {
+        checkedAgainst = decisionContext
+        decision.verified = true
+    }
+    func useSuggestion(_ suggestion: SalesCommitment) {
+        removeSavedDecision = false
+        seededDecision = suggestion
+        decision = suggestion
+    }
+    @Published var rollingReplay: RollingReplay?
     @Published var deliveryTiming = ""
+    var activeReview: Review? { history.first { $0.id == sourceID } }
+    var reviewedSnapshot: CoachSnapshot { mode == .live ? coach : endCoach }
+    var goalReport: String { MeetingCoach.learning(reviews: history) }
+    var currentGoalMarkers: [Milestone] { goalsEnabled ? coach.milestones : [] }
+    private(set) var assistantVoice: [VoicePoint] = []
+    private(set) var assistantEvents: [MotionEvent] = []
+    private(set) var assistantMarkers: [Milestone] = []
     // A decoded still is used only for explicit snapshot exports.
     var exportImage: CGImage?
     @Published var me = "" { didSet { updateCoach(force: true) } }
@@ -75,9 +125,9 @@ final class Session: ObservableObject {
     private var liveShoulders = ShoulderHistory()
     @Published var recognizeCaptions = false
     @Published var proposedCaption = ""
-    @Published var quote = "" { didSet { if quote.isEmpty { quoteTime = nil } } }
+    @Published var quote = "" { didSet { if quote.isEmpty { quoteTime = nil; reviewDraft = nil } } }
     @Published var isBuyer = true
-    @Published var showEvents = true
+    @Published var showEvents = false
     @Published var showSetup = false
     @Published var compareImages: [CGImage] = []
     @Published var compareError = ""
@@ -108,6 +158,7 @@ final class Session: ObservableObject {
     private var source: Recording?
     private var sourceID: String?
     private var fileFrames: [AnalysisFrame] = []
+    private var seeks = SeekQueue()
     private var analysisTask: Task<Void, Never>?
     private var loading: Task<Void, Never>?
     private var comparison: Task<Void, Never>?
@@ -155,11 +206,12 @@ final class Session: ObservableObject {
     init(readHistory: Bool = true, store: ReviewStore = ReviewStore()) {
         self.store = store
         player.actionAtItemEnd = .pause
-        observation = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30),
+        observation = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 60),
                                                      queue: .main) { [weak self] tick in
             MainActor.assumeIsolated {
-                guard let self, self.mode == .recording, tick.seconds.isFinite else { return }
-                self.position(tick.seconds)
+                guard let self, self.mode == .recording, self.seeks.active == nil,
+                      let item = self.player.currentItem, tick.seconds.isFinite else { return }
+                self.position(item.currentTime().seconds)
             }
         }
         playbackEnd = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
@@ -179,6 +231,9 @@ final class Session: ObservableObject {
     }
 
     func disconnect() {
+        cancelConversion()
+        rollingReplay?.stop()
+        rollingReplay = nil
         generation = UUID()
         coachingTask?.cancel()
         coachingRevision = UUID()
@@ -197,6 +252,8 @@ final class Session: ObservableObject {
         overlay = nil
         playerFailure = nil
         player.pause()
+        seeks = SeekQueue()
+        player.currentItem?.cancelPendingSeeks()
         player.replaceCurrentItem(with: nil)
         if let source { MeetingsClient.cleanup(source) }
         source = nil
@@ -231,7 +288,13 @@ final class Session: ObservableObject {
         assistantLines = []
         deliveryTiming = ""
         exportImage = nil
-        goalsEnabled = false
+        assistantVoice = []
+        assistantEvents = []
+        assistantMarkers = []
+        salesOutcome = .unknown
+        decision = SalesCommitment()
+        seededDecision = SalesCommitment()
+        removeSavedDecision = false
         marks = []
         previousCapture = 0
         boxesOnly = false
@@ -253,6 +316,7 @@ final class Session: ObservableObject {
         events = []
         selected = nil
         goal = MeetingCoach.goals[0]
+        buyers = []
         me = ""
         sellers = []
         quote = ""
@@ -271,10 +335,15 @@ final class Session: ObservableObject {
         updateCoach(force: true)
     }
 
+    private func recordingTrace(at time: Double) -> [AnalysisFrame] {
+        guard seeks.active == nil, !analyzing || time <= through else { return [] }
+        return fileFrames.nearby(at: time)
+    }
+
     private func position(_ seconds: Double) {
         guard seconds.isFinite else { return }
         time = min(duration, max(seconds, 0))
-        trace = fileFrames.nearby(at: time)
+        trace = recordingTrace(at: time)
         updateCoach()
     }
 
@@ -286,21 +355,26 @@ final class Session: ObservableObject {
         coachingTask?.cancel()
         coachingRevision = UUID()
         let revision = coachingRevision
-        let input = lines, target = goal, speaker = me, team = sellers
+        let input = lines, target = goal, speaker = me, team = sellers, clients = buyers
         let instant = time, until = duration
         let live = mode == .live
-        let needEnd = force || (endCoach.milestones.isEmpty && !input.isEmpty)
+        let needEnd = force || endCoach.status == "Updating evidence"
         let calculate: @Sendable (Double) -> CoachSnapshot = { position in
             var value = MeetingCoach.snapshot(lines: input, at: position, goal: target,
-                                              mySpeaker: speaker, sellers: team)
+                                              mySpeaker: speaker, sellers: team, buyers: clients)
             if live { value.talkShare = nil }
+            if !live && value.status == "Choose the seller side"
+                && !input.contains(where: { !$0.speaker.isEmpty && $0.end <= position }) {
+                value.status = "Label the speakers"
+                value.prompt = "Open Voice to group speakers or edit names in Transcript."
+            }
             return value
         }
         if input.count < 100 {
             coach = calculate(instant)
             if needEnd { endCoach = calculate(until) }
         } else {
-            if force { endCoach = CoachSnapshot() }
+            if needEnd { endCoach = CoachSnapshot(status: "Updating evidence") }
             coach = CoachSnapshot(status: "Updating evidence")
             coachingTask = Task.detached(priority: .userInitiated) { [weak self] in
                 let current = calculate(instant)
@@ -384,14 +458,30 @@ final class Session: ObservableObject {
     func seek(_ value: Double) {
         guard mode == .recording, value.isFinite else { return }
         let target = min(duration, max(0, value))
-        position(target)
-        if mode == .recording {
-            player.seek(to: CMTime(seconds: target, preferredTimescale: 60000),
-                        toleranceBefore: .zero, toleranceAfter: .zero)
+        guard let item = player.currentItem else { position(target); return }
+        if let start = seeks.request(target) {
+            trace = []
+            submitSeek(start, item: item)
+        }
+    }
+
+    private func submitSeek(_ seconds: Double, item: AVPlayerItem) {
+        let token = generation
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 60000),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+            Task { @MainActor in
+                guard let self, let item, token == self.generation, item === self.player.currentItem else { return }
+                if let next = self.seeks.finish() {
+                    self.submitSeek(next, item: item)
+                } else {
+                    self.position(item.currentTime().seconds)
+                }
+            }
         }
     }
 
     func step(_ count: Int) {
+        guard seeks.active == nil else { return }
         pause()
         player.currentItem?.step(byCount: count)
     }
@@ -403,14 +493,15 @@ final class Session: ObservableObject {
 
     /// A read-only export of an actual decoded frame and the same analysis
     /// streams as playback. No history or player state is loaded for exports.
-    func prepareExport(_ url: URL, at instant: Double) async throws {
+    func prepareExport(_ url: URL, at instant: Double, captions: URL? = nil) async throws {
         let still = try await FrameExport.read(url, at: instant)
         let result = try await Task.detached {
             var frames = [AnalysisFrame](), markers = [MotionEvent]()
             var audio = VoiceTrace()
             var count = 0, peak = 0, duration = 0.0, boxes = false
-            try await Analyzer.scan(url) { batch in
-                frames.append(contentsOf: batch.frames)
+            try await Analyzer.scan(url, through: still.time) { batch in
+                // Only the immediate history can contribute to the still HUD.
+                frames.append(contentsOf: batch.frames.filter { $0.time >= still.time - 25 })
                 markers.append(contentsOf: batch.events)
                 duration = batch.duration
                 count += batch.count
@@ -431,20 +522,66 @@ final class Session: ObservableObject {
         voiceStatus = result.3
         duration = result.6
         boxesOnly = result.7
-        through = duration
-        status = "\(result.4) frames  ·  peak faces \(result.5)" + (boxesOnly ? "  ·  Boxes only" : "")
+        through = still.time
+        status = "\(result.4) frames to playhead  ·  peak faces \(result.5)" + (boxesOnly ? "  ·  Boxes only" : "")
+        if let captions { lines = try TranscriptParser.parse(captions) }
         position(still.time)
+        updateCoach(force: true)
+        await coachingTask?.value
     }
 
     func openMovie() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.movie, .quickTimeMovie, .mpeg4Movie]
-        if panel.runModal() == .OK, let url = panel.url { load(.local(url)) }
+            + [UTType(filenameExtension: "webm")].compactMap { $0 }
+        if panel.runModal() == .OK, let url = panel.url { openSource(url) }
+    }
+
+    func cancelConversion() {
+        conversion?.cancel()
+        conversion = nil
+        converting = false
+    }
+
+    func openSource(_ movie: URL, captions: URL? = nil) {
+        guard mode != .live, movie.isFileURL else { return }
+        if movie.pathExtension.lowercased() != "webm" {
+            load(.local(movie))
+            if let captions { self.captions(captions, openSetup: false) }
+            return
+        }
+        let save = NSSavePanel()
+        save.title = "Create a playback copy"
+        save.message = "Choose a new MP4 file. FFmpeg converts the recording locally and leaves the WebM untouched."
+        save.allowedContentTypes = [.mpeg4Movie]
+        save.nameFieldStringValue = movie.deletingPathExtension().lastPathComponent + ".mp4"
+        guard save.runModal() == .OK, let output = save.url else { return }
+        pause()
+        cancelConversion()
+        message = ""
+        converting = true
+        conversion = Task { [weak self] in
+            do {
+                try await WebMImport.convert(movie, to: output)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.conversion = nil
+                self.converting = false
+                self.openSource(output, captions: captions)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.converting = false
+                self?.conversion = nil
+                self?.message = error.localizedDescription
+            }
+        }
     }
 
     func load(_ recording: Recording) {
+        let chosenGoal = goal
         reset(.recording, title: recording.title)
-        showEvents = true
+        goal = chosenGoal
+        showEvents = false
         showHUD = true
         showSignals = true
         postureEnabled = false
@@ -456,6 +593,9 @@ final class Session: ObservableObject {
             marks = saved.bookmarks ?? []
             note = saved.notes
             agreed = saved.agreed
+            salesOutcome = saved.salesOutcome
+            decision = saved.commitment ?? SalesCommitment()
+            checkedAgainst = nil
             if !saved.goal.isEmpty { goal = saved.goal }
         }
         let token = generation
@@ -522,8 +662,13 @@ final class Session: ObservableObject {
         boxesOnly = false
         analysisTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
+                // Recording analysis can wait for the main queue. Live capture
+                // uses its own nonblocking mailbox instead.
+                let slots = DispatchSemaphore(value: 2)
                 try await Analyzer.scan(url, includePosture: includePosture) { batch in
+                    slots.wait()
                     DispatchQueue.main.async { [weak self] in
+                        defer { slots.signal() }
                         guard let self, self.generation == id, self.scanRevision == version else { return }
                         self.fileFrames.append(contentsOf: batch.frames)
                         self.events += batch.events
@@ -531,13 +676,14 @@ final class Session: ObservableObject {
                         self.boxesOnly = self.boxesOnly || batch.boxesOnly
                         self.maxFaces = max(self.maxFaces, batch.maxFaces)
                         self.through = batch.through
-                        self.trace = self.fileFrames.nearby(at: self.time)
+                        self.trace = self.recordingTrace(at: self.time)
                         self.status = "Scanning \(Int(min(1, self.through / self.duration) * 100))%  ·  peak faces \(self.maxFaces)"
                     }
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == id, self.scanRevision == version else { return }
                     self.analyzing = false
+                    self.trace = self.recordingTrace(at: self.time)
                     self.status = "\(self.frameCount) frames  ·  peak faces \(self.maxFaces)" + (self.boxesOnly ? "  ·  Boxes only" : "")
                 }
             } catch {
@@ -593,7 +739,7 @@ final class Session: ObservableObject {
                 guard let self, self.transcriptionID == id, !Task.isCancelled else { return }
                 self.transcribing = false
                 self.lines = result
-                self.captionsRevised = true
+                self.captionsRevised = false
                 self.updateCoach(force: true)
                 self.message = result.isEmpty ? "No speech found." : "On-device transcript ready. Speakers are unassigned."
             } catch {
@@ -602,6 +748,21 @@ final class Session: ObservableObject {
                 self.message = error.localizedDescription
             }
         }
+    }
+
+    func applySpeakerLabels(_ revised: [TranscriptLine]) {
+        guard mode == .recording, revised.count == lines.count,
+              zip(revised, lines).allSatisfy({ new, old in
+                  new.start == old.start && new.end == old.end && new.text == old.text &&
+                  (new.speaker == old.speaker || old.speaker.isEmpty)
+              }) else {
+            message = "The transcript changed. Refresh voice analysis before applying labels."
+            return
+        }
+        guard revised != lines else { return }
+        lines = revised
+        updateCoach(force: true)
+        message = goalsEnabled ? "Labels applied. Choose the speaker roles under Goal." : "Labels applied."
     }
 
     func setCaption(at index: Int, speaker: String, text: String) {
@@ -614,7 +775,8 @@ final class Session: ObservableObject {
         if name != original.speaker {
             me = ""
             sellers = []
-            message = "Speaker changed. Choose your side again under Goal if using meeting goals."
+            buyers = []
+            message = "Speaker changed. Check the roles under Goal."
         }
         updateCoach(force: true)
     }
@@ -646,10 +808,11 @@ final class Session: ObservableObject {
             let parsed = try TranscriptParser.parse(url)
             guard !parsed.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
             cancelTranscription()
-            captionsRevised = true
+            captionsRevised = false
             lines = parsed.sorted { $0.end < $1.end }
             me = ""
             sellers = []
+            buyers = []
             updateCoach(force: true)
             if openSetup && goalsEnabled { showSetup = true }
         } catch { message = "Could not import the transcript. " + error.localizedDescription }
@@ -660,7 +823,7 @@ final class Session: ObservableObject {
         pause()
         comparison?.cancel()
         let previous = max(0, time - 1)
-        compareTimes = [previous, time]
+        compareTimes = [previous, time].map { comparisonFrame($0)?.time ?? $0 }
         compareError = ""
         compareImages = []
         sheet = .compare
@@ -672,13 +835,16 @@ final class Session: ObservableObject {
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 1400, height: 1000)
         generator.requestedTimeToleranceAfter = .zero
-        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 5)
+        generator.requestedTimeToleranceBefore = .zero
         let times = compareTimes
         comparison = Task {
             do {
                 for moment in times {
                     let image = try await generator.image(at: CMTime(seconds: moment, preferredTimescale: 60000))
                     try Task.checkCancellation()
+                    let actual = image.actualTime.seconds
+                    guard actual.isFinite, actual >= 0 else { throw FrameExport.Failure.missing }
+                    compareTimes[compareImages.count] = actual
                     compareImages.append(image.image)
                 }
             } catch {
@@ -687,12 +853,18 @@ final class Session: ObservableObject {
         }
     }
 
-    func comparisonFrame(_ t: Double) -> AnalysisFrame? { fileFrames.nearby(at: t).last }
+    func comparisonFrame(_ t: Double) -> AnalysisFrame? { recordingTrace(at: t).last }
 
     func choose(_ choice: DeskSheet) {
         message = ""
         if mode == .recording { pause() }
+        if choice == .notebook && goalsEnabled && !decision.verified && decision == seededDecision && !removeSavedDecision {
+            useSuggestion(reviewedSnapshot.commitment ?? SalesCommitment())
+        }
         if choice == .assistant {
+            assistantVoice = voice.points
+            assistantEvents = events
+            assistantMarkers = currentGoalMarkers
             assistantTime = time
             assistantLines = lines.filter { $0.end <= time }
         }
@@ -708,6 +880,9 @@ final class Session: ObservableObject {
     }
 
     func dismiss() {
+        assistantVoice = []
+        assistantEvents = []
+        assistantMarkers = []
         sheet = nil
         assistantLines = []
         busy = false
@@ -758,15 +933,28 @@ final class Session: ObservableObject {
             message = "Please wait until the transcript review finishes."
             return
         }
+        guard !decisionNeedsReview else {
+            message = "The evidence changed. Check the next step before saving."
+            return
+        }
         let final = mode == .live ? coach : endCoach
         let saved = history.first { $0.id == sourceID }
         // Reopening a recording restores notes, but no speaker assignments.
         // A notes-only save must not erase previously reviewed evidence.
-        let noMapping = me.isEmpty && sellers.isEmpty
-        let preserve = !goalsEnabled || (!captionsRevised && (lines.isEmpty || noMapping))
+        // Only an explicit caption correction can invalidate markers while roles
+        // are unmapped. Reattaching a sidecar or generating labels is not an edit.
+        let mapped = (!me.isEmpty || !sellers.isEmpty) && !buyers.isEmpty && final.hasCounterparty
+        let preserve = !goalsEnabled || (!captionsRevised && !mapped)
         let markers = preserve ? (saved?.milestones ?? []) : final.milestones
-        let review = Review(sourceID: sourceID, title: title, goal: goalsEnabled ? goal : (saved?.goal ?? ""), notes: note, lastPlayed: time,
+        var review = Review(sourceID: sourceID, title: title, goal: goalsEnabled ? goal : (saved?.goal ?? ""), notes: note, lastPlayed: time,
                             milestones: markers, agreed: goalsEnabled ? agreed : saved?.agreed, bookmarks: marks.isEmpty ? nil : marks)
+        review.outcome = saved?.outcome ?? ""
+        review.commitment = saved?.commitment
+        if goalsEnabled {
+            review.salesOutcome = salesOutcome
+            if removeSavedDecision { review.commitment = nil }
+            else if decision.verified { review.commitment = decision }
+        }
         persist(review, close: true)
     }
 
@@ -774,6 +962,11 @@ final class Session: ObservableObject {
         do {
             try store.save(review)
             if sourceID == review.id {
+                salesOutcome = review.salesOutcome
+                decision = review.commitment ?? SalesCommitment()
+                if decision.verified { checkedAgainst = decisionContext }
+                seededDecision = SalesCommitment()
+                removeSavedDecision = false
                 agreed = review.agreed
                 note = review.notes
             }
@@ -794,15 +987,16 @@ final class Session: ObservableObject {
         goal = chosenGoal
         sourceID = "live:" + generation.uuidString
         me = "Me"
+        buyers = ["Buyer"]
         showHUD = true
-        showEvents = true
+        showEvents = false
         showSignals = true
         duration = 0
         liveOverlayEnabled = true
         status = "Starting live capture"
     }
 
-    func start(_ window: CaptureWindow, includePosture: Bool = false) {
+    func start(_ window: CaptureWindow, includePosture: Bool = false, wantsReplay: Bool = false) {
         beginLiveReview(title: window.title)
         postureEnabled = includePosture
         let token = generation
@@ -812,9 +1006,17 @@ final class Session: ObservableObject {
         let wantsAudio = appAudio
         let voiceInbox = liveVoice
         let liveID = sourceID
-        let micInput: (([Float], Double) -> Void)? = micAudio ? liveMic.feed : nil
+        let replay = wantsReplay ? RollingReplay(appAudio: appAudio, microphone: micAudio) : nil
+        self.rollingReplay = replay
+        let micInbox = liveMic
+        var micInput: (([Float], Double) -> Void)?
+        if micAudio {
+            micInput = { pcm, time in
+                micInbox.feed(pcm, at: time)
+                replay?.appendMicrophone(pcm, at: time)
+            }
+        }
         if postureEnabled { showHUD = true; showDetails = true }
-        if appAudio || micAudio || postureEnabled { showSignals = true; showEvents = true }
         let context = CIContext(options: [.cacheIntermediates: false])
         let delivery = mailbox
         var lastPreview = -1.0
@@ -853,6 +1055,7 @@ final class Session: ObservableObject {
                 if wantsAudio {
                     appInput = { pcm, time in
                         voiceInbox.feed(pcm, at: time)
+                        replay?.appendAppAudio(pcm, at: time)
                         speech?.feed(pcm, at: time)
                     }
                 }
@@ -860,6 +1063,7 @@ final class Session: ObservableObject {
                     do {
                         let packet = try processor.consume(buffer, orientation: .up, at: time)
                         guard let packet else { return }
+                        replay?.append(buffer, analysis: packet.frame)
                         var preview: CGImage?
                         if time - lastPreview > 0.1 {
                             let image = CIImage(cvPixelBuffer: buffer)
@@ -929,7 +1133,15 @@ final class Session: ObservableObject {
         updateCoach(force: true)
     }
 
+    func reviewLine(_ line: TranscriptLine) {
+        guard mode == .live, !liveEnded, line.speaker.isEmpty, lines.contains(line) else { return }
+        quote = line.text
+        quoteTime = line.end
+        reviewDraft = line
+    }
+
     func useCaption() {
+        reviewDraft = nil
         quote = proposedCaption
         quoteTime = draftTime
     }
@@ -939,7 +1151,11 @@ final class Session: ObservableObject {
         guard mode == .live, !liveEnded, time > 0, !text.isEmpty else { return }
         let end = min(time, max(0.001, quoteTime ?? time))
         let speaker = goalsEnabled ? (isBuyer ? "Buyer" : "Me") : ""
-        lines.append(TranscriptLine(start: max(0, end - 1), end: end, speaker: speaker, text: text))
+        if let original = reviewDraft, let i = lines.firstIndex(of: original) {
+            lines[i] = TranscriptLine(start: original.start, end: original.end, speaker: speaker, text: text)
+        } else {
+            lines.append(TranscriptLine(start: max(0, end - 1), end: end, speaker: speaker, text: text))
+        }
         quoteTime = nil
         draftTime = nil
         quote = ""
@@ -959,6 +1175,8 @@ final class Session: ObservableObject {
         liveImage = nil
         trace = []
         mailbox = LiveMailbox()
+        rollingReplay?.stop()
+        rollingReplay = nil
         liveEnded = true
         liveSpeech?.finish()
         speechDraft = ""

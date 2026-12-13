@@ -5,6 +5,7 @@ import Foundation
 final class MotionEngine {
     private let state: OpaquePointer
     private var lastFrame = AnalysisFrame(time: 0, faces: [])
+    private var facialTracks: [Int: FacialTrack] = [:]
 
     init() {
         state = ltm_create()!
@@ -16,6 +17,7 @@ final class MotionEngine {
 
     func resetTracks() {
         ltm_reset_tracks(state)
+        facialTracks.removeAll(keepingCapacity: true)
         lastFrame = AnalysisFrame(time: lastFrame.time, faces: [])
     }
 
@@ -42,19 +44,34 @@ final class MotionEngine {
                 }
                 return value.percent
             }
-            faces.append(FaceSample(
+            var face = FaceSample(
                 id: id, box: detection.box, points: detection.points.filter { $0.x.isFinite && $0.y.isFinite },
                 quality: detection.quality.isFinite ? min(1, max(0, detection.quality)) : 0,
                 brow: read(sample.brow, up: "Brow raised", down: "Brow lowered"),
                 eye: read(sample.eye, up: "Eyes widened", down: "Eyes narrowed"),
                 mouth: read(sample.mouth, up: "Mouth opened", down: "Mouth narrowed")
-            ))
+            )
+            if let geometry = detection.geometry, (0.5...1).contains(face.quality) {
+                // Only bridge observations that were consecutive in the video.
+                // A scene cut, dropout or hidden face cannot finish a blink.
+                let track: FacialTrack
+                if let old = facialTracks[id], old.last == lastFrame.time, time - old.last <= 0.25 {
+                    track = old
+                } else {
+                    track = FacialTrack()
+                    facialTracks[id] = track
+                }
+                face.dynamics = track.measure(geometry, at: time, id: id, mouth: detection.mouth,
+                                              mouthDelta: face.mouth, events: &events)
+            }
+            faces.append(face)
             var opening = LTMReading()
             if ltm_sustained_opening(state, sample.id, &opening) {
                 events.append(MotionEvent(track: id, start: opening.onset, end: time,
                                           label: "Sustained opening", change: opening.peak))
             }
         }
+        if !facialTracks.isEmpty { facialTracks = facialTracks.filter { $0.value.last == time } }
         lastFrame = AnalysisFrame(time: time, faces: faces)
         return (lastFrame, events)
     }

@@ -5,6 +5,10 @@ struct VoicePoint: Sendable, Equatable {
     let time: Double
     let pitchHz: Double?
     let levelDB: Double?
+    var jitterPercent: Double?
+    var shimmerPercent: Double?
+    var harmonicityDB: Double?
+    var spectrum: [Float]?
 }
 
 /// Own one instance per serial 16 kHz mono PCM stream. Replace on seek.
@@ -21,8 +25,16 @@ final class VoiceEngine {
         var values = Array(repeating: LTMVoicePoint(), count: capacity)
         let count = ltm_voice_push(state, start, samples, samples.count, &values, capacity)
         return values.prefix(count).map { value in
-            VoicePoint(time: value.time, pitchHz: value.pitchHz.isFinite ? value.pitchHz : nil,
-                       levelDB: value.levelDB.isFinite ? value.levelDB : nil)
+            let bands = value.spectrum
+            let spectrum: [Float]? = bands.0.isFinite ?
+                [bands.0, bands.1, bands.2, bands.3, bands.4, bands.5,
+                 bands.6, bands.7, bands.8, bands.9, bands.10, bands.11] : nil
+            return VoicePoint(time: value.time, pitchHz: value.pitchHz.isFinite ? value.pitchHz : nil,
+                              levelDB: value.levelDB.isFinite ? value.levelDB : nil,
+                              jitterPercent: value.jitterPercent.isFinite ? value.jitterPercent : nil,
+                              shimmerPercent: value.shimmerPercent.isFinite ? value.shimmerPercent : nil,
+                              harmonicityDB: value.harmonicityDB.isFinite ? value.harmonicityDB : nil,
+                              spectrum: spectrum)
         }
     }
 }
