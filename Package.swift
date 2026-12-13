@@ -3,12 +3,12 @@ import PackageDescription
 import Foundation
 let engine = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("engine/target/release").path
 let package = Package(
-    name: "LieToMe",
+    name: "Telemio",
     platforms: [.macOS(.v14)],
     targets: [
         .systemLibrary(name: "CMotion"),
-        .executableTarget(name: "LieToMe", dependencies: ["CMotion"],
+        .executableTarget(name: "Telemio", dependencies: ["CMotion"],
                           linkerSettings: [.unsafeFlags(["-L", engine]), .linkedLibrary("motion")]),
-        .testTarget(name: "LieToMeTests", dependencies: ["LieToMe"])
+        .testTarget(name: "TelemioTests", dependencies: ["Telemio"])
     ]
 )

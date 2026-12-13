@@ -341,7 +341,7 @@ impl Engine {
 /// # Safety
 /// Provide a live, serially owned handle and a distinct writable reading.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_sustained_opening(
+pub unsafe extern "C" fn telemio_sustained_opening(
     engine: *const Engine,
     id: u64,
     output: *mut Reading,
@@ -362,14 +362,14 @@ pub unsafe extern "C" fn ltm_sustained_opening(
 }
 
 #[no_mangle]
-pub extern "C" fn ltm_create() -> *mut Engine {
+pub extern "C" fn telemio_create() -> *mut Engine {
     Box::into_raw(Box::new(Engine::default()))
 }
 
 /// # Safety
-/// Pass only a live handle from ltm_create, once, with no concurrent calls.
+/// Pass only a live handle from telemio_create, once, with no concurrent calls.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_destroy(engine: *mut Engine) {
+pub unsafe extern "C" fn telemio_destroy(engine: *mut Engine) {
     if !engine.is_null() {
         drop(Box::from_raw(engine));
     }
@@ -380,7 +380,7 @@ pub unsafe extern "C" fn ltm_destroy(engine: *mut Engine) {
 /// # Safety
 /// The caller exclusively owns the live handle for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_reset_tracks(engine: *mut Engine) {
+pub unsafe extern "C" fn telemio_reset_tracks(engine: *mut Engine) {
     if let Some(engine) = engine.as_mut() {
         engine.tracks.clear();
     }
@@ -390,7 +390,7 @@ pub unsafe extern "C" fn ltm_reset_tracks(engine: *mut Engine) {
 /// The handle is exclusively owned during this call. Input and output point to
 /// distinct initialized arrays of count elements, or may be null if count is zero.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_process(
+pub unsafe extern "C" fn telemio_process(
     engine: *mut Engine,
     time: f64,
     input: *const Detection,

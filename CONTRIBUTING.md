@@ -1,6 +1,6 @@
-# Testing LieToMe
+# Testing Telemio
 
-The most useful report includes a timestamp, the input format and the exact gap between what you saw or heard and what the app drew. Use [the issue forms](https://github.com/s0br/LieToMe/issues/new/choose). Keep private recordings, screenshots, names, transcripts, credentials and meeting links out of public issues.
+The most useful report includes a timestamp, the input format and the exact gap between what you saw or heard and what the app drew. Use [the issue forms](https://github.com/s0br/Telemio/issues/new/choose). Keep private recordings, screenshots, names, transcripts, credentials and meeting links out of public issues.
 
 ## Cases worth testing
 

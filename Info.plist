@@ -2,15 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleExecutable</key><string>LieToMe</string>
-    <key>CFBundleName</key><string>LieToMe</string>
-    <key>CFBundleDisplayName</key><string>LieToMe</string>
+    <key>CFBundleExecutable</key><string>Telemio</string>
+    <key>CFBundleName</key><string>Telemio</string>
+    <key>CFBundleDisplayName</key><string>Telemio</string>
+    <!-- Preserve the existing preference domain and macOS upgrade identity. -->
     <key>CFBundleIdentifier</key><string>dev.lietome.app</string>
-    <key>NSHumanReadableCopyright</key><string>Public alpha · GPLv3 · github.com/s0br/LieToMe</string>
+    <key>NSHumanReadableCopyright</key><string>Public alpha · GPLv3 · github.com/s0br/Telemio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>4</string>
-    <key>CFBundleShortVersionString</key><string>0.4.0</string>
-    <key>CFBundleIconFile</key><string>LieToMe</string>
+    <key>CFBundleVersion</key><string>5</string>
+    <key>CFBundleShortVersionString</key><string>0.4.1</string>
+    <key>CFBundleIconFile</key><string>Telemio</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>CFBundleDocumentTypes</key>

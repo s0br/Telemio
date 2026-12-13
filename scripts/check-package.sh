@@ -3,16 +3,16 @@
 set -eu
 cd "$(dirname "$0")/.."
 root="$PWD"
-scratch="$(mktemp -d /tmp/lietome-release.XXXXXXXX)"
+scratch="$(mktemp -d /tmp/telemio-release.XXXXXXXX)"
 trap 'rm -rf "$scratch"' EXIT
-unzip -q "$root/dist/LieToMe-Source.zip" -d "$scratch/source"
-unzip -q "$root/dist/LieToMe-Mac.zip" -d "$scratch/binary"
-codesign --verify --strict "$scratch/binary/LieToMe.app"
-cmp "$scratch/binary/LieToMe.app/Contents/MacOS/LieToMe" "$root/dist/LieToMe.app/Contents/MacOS/LieToMe"
+unzip -q "$root/dist/Telemio-Source.zip" -d "$scratch/source"
+unzip -q "$root/dist/Telemio-Mac.zip" -d "$scratch/binary"
+codesign --verify --strict "$scratch/binary/Telemio.app"
+cmp "$scratch/binary/Telemio.app/Contents/MacOS/Telemio" "$root/dist/Telemio.app/Contents/MacOS/Telemio"
 cd "$scratch/source"
 ./scripts/check.sh
 ./scripts/build.sh
 ./scripts/check-timing.sh
-dist/LieToMe.app/Contents/MacOS/LieToMe --preview "$scratch/preview.png"
+dist/Telemio.app/Contents/MacOS/Telemio --preview "$scratch/preview.png"
 test -s "$scratch/preview.png"
 echo "Packaged binary verified. Clean build, tests, timing checks and source chooser render passed."

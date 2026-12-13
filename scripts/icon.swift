@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-let folder = URL(fileURLWithPath: ".build/LieToMe.iconset", isDirectory: true)
+let folder = URL(fileURLWithPath: ".build/Telemio.iconset", isDirectory: true)
 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 for base in [16,32,128,256,512] {
     for scale in 1...2 {
@@ -57,6 +57,6 @@ for (id, name) in [("icp4","16x16"), ("ic11","16x16@2x"), ("icp5","32x32"), ("ic
     let url = folder.appendingPathComponent("icon_" + name + ".png")
     family.append(block(id, try Data(contentsOf: url)))
 }
-let target = URL(fileURLWithPath: "Assets/LieToMe.icns")
+let target = URL(fileURLWithPath: "Assets/Telemio.icns")
 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
 try block("icns", family).write(to: target)

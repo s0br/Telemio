@@ -39,7 +39,7 @@ fn cut_forgets_baselines_but_keeps_clock_and_counter() {
             ..face(0.1)
         }],
     );
-    unsafe { ltm_reset_tracks(&mut e) };
+    unsafe { telemio_reset_tracks(&mut e) };
     assert!(!e.process(1.2, &[], &mut []));
     let [first, second] = e.frame(1.4, [face(0.1), face(0.7)]);
     assert_eq!((first.id, second.id), (2, 3));
@@ -202,7 +202,7 @@ fn track_memory_is_bounded_during_churn() {
 
 fn sustained(engine: &Engine, id: u64) -> Option<Reading> {
     let mut reading = Reading::default();
-    unsafe { ltm_sustained_opening(engine, id, &mut reading) }.then_some(reading)
+    unsafe { telemio_sustained_opening(engine, id, &mut reading) }.then_some(reading)
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn missing_faces_cuts_and_timestamp_gaps_break_unconfirmed_hold() {
             }
             31..=33 => continue,
             44 => {
-                unsafe { ltm_reset_tracks(&mut e) };
+                unsafe { telemio_reset_tracks(&mut e) };
             }
             _ => {
                 e.frame(t, [open]);

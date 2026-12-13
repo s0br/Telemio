@@ -1,65 +1,64 @@
-[![LieToMe · Meeting analysis for macOS · Public alpha](Assets/Cover.jpg)](https://github.com/s0br/LieToMe/releases)
+![Telemio · Video, voice and words in sync · Public alpha for macOS](docs/images/telemio.png)
 
-# LieToMe
+# Telemio
 
-**See what changed in a face. Hear what changed in a voice. Replay both at the same instant.**
+**Replay the moment a conversation changed.** Telemio is a native Mac app that puts facial movement, voice changes and spoken words on one timeline. Open a recording or follow a live window. Pick a moment, slow it down and hear what came next.
 
-LieToMe is a native Mac app for close review of video calls, interviews and recordings. Open a movie or pick a live window. Watch each face’s trace beside the video and replay the matching voice changes. For sales calls, choose a goal, check what the buyer actually said and record the outcome. You can use the core tools locally without signing in.
+[Build the alpha](#build-the-alpha) · [User guide](docs/guide.md) · [Report a problem](https://github.com/s0br/Telemio/issues/new/choose) · [GPLv3](LICENSE)
 
-**[Get the Mac alpha](https://github.com/s0br/LieToMe/releases)** · [Build from source](#build-from-source) · [User guide](docs/guide.md) · [Report a problem](https://github.com/s0br/LieToMe/issues/new/choose)
+![Telemio replaying a NASA interview with a tracked face, audio timeline and meeting goal](docs/images/replay.jpg)
 
-> **Public alpha** · Apple Silicon · macOS 14+ · SwiftUI + Rust · [GPLv3](LICENSE)  
-> The downloadable build is ad hoc signed and has no Apple notarization. If macOS blocks it, build from source.
+*Telemio running on a [NASA Goddard interview](https://commons.wikimedia.org/wiki/File:Interview_with_Antti_Pulkkinen_3.ogv). This capture used the face-box fallback. Its two graphs show horizontal position and box width.*
 
-![Native replay view with a public interview, measured pitch and level, and a shared playback cursor](docs/images/replay.jpg)
+## Find a moment worth replaying
 
-*Replay output from the 0.3 alpha using a [NASA Goddard interview](https://commons.wikimedia.org/wiki/File:Interview_with_Antti_Pulkkinen_3.ogv). This run used the face-box fallback. Unavailable landmark measurements stay blank. The cover is artwork.*
+Suppose a customer pauses after you mention pricing. Open **Sequences** and search for `pause > 2s then higher pitch`. Select a match to hear the lead-in. Step through the video, check the caption and bookmark the response.
 
-## What’s new in the 0.4 source
-
-- **On-video HUD** with individual track graphs, calibration indicators and a compact view for crowded calls.
-- **Voice analysis** with pitch and level changes, delivery by labelled speaker and experimental voice groups you can review in bulk.
-- **Meeting goals** with a progress strip, a suggested question, linked quotes and editable action, owner and date. Compare actual wins and losses across saved reviews.
-- **Sequence search** across movement, pitch, pauses, captions and goals. Export local JSON or CSV, or preview selected measurements before asking a local model or ChatGPT.
-- **Instant replay** for live windows. Enable a 15-second memory buffer before capture. Stopping clears it.
-
-## Try it with your own footage
-
-1. **Open a recording** you have permission to analyze. Drag a MOV, MP4 or M4V onto the window. For WebM, select a destination for a local FFmpeg playback copy. Drop a timed transcript alongside it if you have one.
-2. **Follow a change.** Click a face to isolate its track. Play through a few seconds of steady footage to establish a baseline. The inspector plots brow height, eye opening and mouth opening. The recording’s audio mix remains separate.
-3. **Check the timing.** Drag across the gold level bars and cyan pitch trace. Press Space to pause, step with ← and →, then use **Compare** to see the preceding second alongside the selected frame.
-4. **Mark what matters.** Press ⌘B to bookmark a time. Use ⌘F to find nearby words and movement. Try `pause > 2s then higher pitch` in **Sequences**.
-5. **Review a sales call.** Select **Goal**, label your team and the buyer, then click a milestone to replay it. Check any suggested next step and save the real result in **Review & outcome**. Turn goals off under **Signals** for a clean audiovisual view.
-
-For a live session choose **Choose window** and select one shareable window. Optional app audio, microphone, on-device speech recognition and upper-body tracking have separate controls. Get everyone's permission before starting. Stop with ⇧⌘. in the app. [Read the capture limits](docs/guide.md#live-windows).
-
-## What the traces mean
-
-| Signal | What you can inspect |
+| What you want to check | Where to look |
 | --- | --- |
-| Face | Calibrated brow, eyelid and mouth geometry, blink candidates and head movement |
-| Voice | Pitch in Hz, level in dBFS, stable-window jitter, shimmer and harmonicity |
-| Body | Shoulder tilt, upper-body movement, hand proximity and experimental shoulder rhythm |
-| Timing | A shared playhead for video, audio, movement markers, captions and bookmarks |
+| What moved while someone spoke? | Click a face. Inspect the brow, eyelid and mouth traces when landmarks are available. **Compare** puts two frames side by side. |
+| Where did delivery change? | **Voice** shows pitch, level, pauses and changes in pace. Review experimental voice groups before applying names to captions. |
+| What happened just before a question? | **Moments** searches captions, movement and bookmarks. **Sequences** finds changes that occur together or in order. |
+| What did the buyer agree to? | **Goal** follows the words of speakers you assign. Check the proposal, reply, owner and date against the recording. |
 
-A change tells you **where to look**. It cannot establish a lie, emotion, intent, fatigue or medical condition. A face track does not identify a person or isolate a speaker. The app leaves gaps when measurements are unavailable.
+### Use it on a sales call
 
-## Build from source
+Choose a goal such as **Start a pilot**. Assign your team and the buyer, leaving observers unassigned. As the call plays, the goal strip shows the latest evidence, missing details and a question you could ask next.
 
-Install Xcode with a macOS 15 or newer SDK and stable Rust with Cargo. The project has no third-party Swift packages or Rust crate dependencies. Install FFmpeg for WebM import, fallback decoding and timing tests. [Verification and packaging](docs/distribution.md) · [Offline evaluation](docs/validation.md)
+For example, a buyer might ask to try the product without naming a kickoff date. Click the milestone to replay the exchange. In **Review & outcome**, correct the proposed next step and confirm what to save. After follow-up, record the real outcome. **Saved reviews** compares patterns across calls once you have enough labelled wins and losses.
+
+Meeting goals are optional. Turn them off under **Signals** to focus on audiovisual replay.
+
+## Build the alpha
+
+Use an **Apple Silicon Mac running macOS 14 or later**, Xcode with the macOS 15 SDK or newer, and stable Rust with Cargo. Install FFmpeg for WebM import, fallback decoding and the timing tests.
 
 ```sh
-git clone https://github.com/s0br/LieToMe.git
-cd LieToMe
+git clone https://github.com/s0br/Telemio.git
+cd Telemio
 ./scripts/check.sh
 ./scripts/build.sh
-open dist/LieToMe.app
+open dist/Telemio.app
 ```
 
-The [Swift app](Sources/LieToMe) owns the window picker, AVFoundation playback, Apple Vision requests and overlay. The [Rust engine](engine/src) handles track assignment, temporal calibration and audio measurements. See the [guide](docs/guide.md) for command-line analysis, still exports, optional transcript tools and storage details.
+The default build is ad hoc signed. It has no Apple notarization. See [packaging and verification](docs/distribution.md) for clean builds and release checks.
 
-## Help test the alpha
+- **Recording** — Press ⌘O or drop a movie and an optional SRT, VTT or timed JSON transcript together. WebM import creates a separate MP4 copy. On supported Macs you can also transcribe locally.
+- **Live window** — Press ⌘L and choose a window. App audio, microphone input, transcription and 15-second instant replay are opt-in. Use ⇧⌘. to stop capture in Telemio.
+- **Playback** — Press Space to pause, ← or → to step one frame, ⌘B to bookmark and ⌘F to search.
 
-Especially useful reports include a **timestamp** and a reproducible example of a tile swap, a missed movement, pitch dropping out or a seek that puts the audio and video out of sync. Please keep private clips and meeting data out of public issues.
+## Privacy and interpretation
 
-[File a report](https://github.com/s0br/LieToMe/issues/new/choose) · [Testing and contributing](CONTRIBUTING.md) · [Follow releases](https://github.com/s0br/LieToMe/releases)
+Core analysis runs on your Mac without an account. Get permission from everyone involved before capture. App audio can include other windows of the same app. The optional replay buffer stays in memory and clears when you stop. Saved notes, reviews and exports can contain sensitive information.
+
+**Ask AI** supports a local llama.cpp server or ChatGPT. You can inspect the selected captions and measurements before each request. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
+
+A change in pitch or facial movement is a reason to replay a moment. It cannot establish deception, emotion, intent or agreement. Tracks are temporary, and the meeting audio may contain several voices. Missing measurements appear as gaps.
+
+## Contribute
+
+The [SwiftUI app](Sources/Telemio) handles playback, window capture and Apple Vision. The [Rust engine](engine/src) handles track assignment, temporal baselines and audio measurements. The [C interface](Sources/CMotion/motion.h) connects them.
+
+Useful reports include a timestamp, input format, Mac model and what you expected to see. Keep private footage and transcripts out of public issues.
+
+[Testing guide](CONTRIBUTING.md) · [Offline measurement validation](docs/validation.md) · [Suggest a feature](https://github.com/s0br/Telemio/issues/new/choose)

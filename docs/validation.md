@@ -6,7 +6,7 @@ Build the app and run the validator from the project root.
 
 ```sh
 ./scripts/build.sh
-dist/LieToMe.app/Contents/MacOS/LieToMe --validate /path/to/video.mp4 /path/to/annotations.json
+dist/Telemio.app/Contents/MacOS/Telemio --validate /path/to/video.mp4 /path/to/annotations.json
 ```
 
 The command prints a JSON report to standard output. It uses the recording analyzer and requests upper-body tracking when needed. It sends no data to a service and writes no media, annotations or results. To keep a report, redirect standard output to a local file you control.

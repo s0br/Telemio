@@ -40,15 +40,15 @@ jobs:
           ./scripts/package.sh
           ./scripts/check-package.sh
           cd dist
-          shasum -a 256 LieToMe-Mac.zip > LieToMe-Mac.zip.sha256
-          shasum -a 256 -c LieToMe-Mac.zip.sha256
+          shasum -a 256 Telemio-Mac.zip > Telemio-Mac.zip.sha256
+          shasum -a 256 -c Telemio-Mac.zip.sha256
       - uses: actions/upload-artifact@v6
         with:
           name: verified-mac
           overwrite: true
           path: |
-            dist/LieToMe-Mac.zip
-            dist/LieToMe-Mac.zip.sha256
+            dist/Telemio-Mac.zip
+            dist/Telemio-Mac.zip.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -68,9 +68,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum --check LieToMe-Mac.zip.sha256
+          sha256sum --check Telemio-Mac.zip.sha256
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$GITHUB_REF_NAME" LieToMe-Mac.zip LieToMe-Mac.zip.sha256 \
+          gh release create "$GITHUB_REF_NAME" Telemio-Mac.zip Telemio-Mac.zip.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
-            --title "LieToMe $GITHUB_REF_NAME" \
+            --title "Telemio $GITHUB_REF_NAME" \
             --notes "Apple Silicon · macOS 14 or newer · GPLv3 only. This automated alpha is ad hoc signed and has no Apple notarization. If macOS blocks the app, build from source. The attached SHA-256 file covers the verified Mac ZIP."

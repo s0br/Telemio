@@ -2,7 +2,7 @@
 # Optional integration check with generated tracks only. Neither calls nor network services are required.
 set -eu
 cd "$(dirname "$0")/.."
-bin="$PWD/dist/LieToMe.app/Contents/MacOS/LieToMe"
+bin="$PWD/dist/Telemio.app/Contents/MacOS/Telemio"
 test -x "$bin" || { echo "Run ./scripts/build.sh first." >&2; exit 1; }
 command -v ffmpeg >/dev/null || { echo "Timing fixtures require ffmpeg." >&2; exit 1; }
 mkdir -p .build

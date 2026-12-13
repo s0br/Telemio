@@ -1,16 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-identity="${LIETOME_DEVELOPER_ID:-}"
-profile="${LIETOME_NOTARY_PROFILE:-}"
+identity="${TELEMIO_DEVELOPER_ID:-}"
+profile="${TELEMIO_NOTARY_PROFILE:-}"
 case "$identity" in
     "")
         if [ -n "$profile" ]; then
-            echo "Notarization requires LIETOME_DEVELOPER_ID." >&2
+            echo "Notarization requires TELEMIO_DEVELOPER_ID." >&2
             exit 1
         fi ;;
     "Developer ID Application: "?*) ;;
-    *) echo "LIETOME_DEVELOPER_ID must name a Developer ID Application signing identity." >&2; exit 1 ;;
+    *) echo "TELEMIO_DEVELOPER_ID must name a Developer ID Application signing identity." >&2; exit 1 ;;
 esac
 export CLANG_MODULE_CACHE_PATH="$PWD/.build/module-cache"
 mkdir -p "$CLANG_MODULE_CACHE_PATH"
@@ -20,24 +20,24 @@ build_release() {
         -debug-info-format none -c release -Xswiftc -file-prefix-map -Xswiftc "$PWD=." "$@"
 }
 build_release
-binary="$(build_release --show-bin-path)/LieToMe"
+binary="$(build_release --show-bin-path)/Telemio"
 mkdir -p dist
 work="$(mktemp -d "$PWD/dist/.build.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-app="$work/LieToMe.app"
+app="$work/Telemio.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$binary" "$app/Contents/MacOS/LieToMe"
-/usr/bin/strip -S -x "$app/Contents/MacOS/LieToMe"
-if LC_ALL=C grep -aFq "$PWD/" "$app/Contents/MacOS/LieToMe"; then
+cp "$binary" "$app/Contents/MacOS/Telemio"
+/usr/bin/strip -S -x "$app/Contents/MacOS/Telemio"
+if LC_ALL=C grep -aFq "$PWD/" "$app/Contents/MacOS/Telemio"; then
     echo "The executable contains the local checkout path. Check release compiler flags." >&2
     exit 1
 fi
 cp Info.plist "$app/Contents/Info.plist"
+bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
 cp LICENSE "$app/Contents/Resources/"
-cp Assets/Cover.jpg "$app/Contents/Resources/"
-if [ -e Assets/LieToMe.icns ]; then cp Assets/LieToMe.icns "$app/Contents/Resources/"; fi
+if [ -e Assets/Telemio.icns ]; then cp Assets/Telemio.icns "$app/Contents/Resources/"; fi
 if [ -z "$identity" ]; then
-    codesign --force --sign - --identifier dev.lietome.app "$app"
+    codesign --force --sign - --identifier "$bundle_id" "$app"
 else
     # Hardened Runtime needs explicit audio input entitlement for opt-in mic capture.
     cat > "$work/entitlements.plist" <<'PLIST'
@@ -47,7 +47,7 @@ else
 </dict></plist>
 PLIST
     codesign --force --sign "$identity" --timestamp --options runtime \
-        --entitlements "$work/entitlements.plist" --identifier dev.lietome.app "$app"
+        --entitlements "$work/entitlements.plist" --identifier "$bundle_id" "$app"
 fi
 codesign --verify --strict "$app"
 if [ -n "$profile" ]; then
@@ -64,7 +64,7 @@ if [ -n "$profile" ]; then
     codesign --verify --strict "$app"
 fi
 # Keep the previous build intact until all requested checks have succeeded.
-out="$PWD/dist/LieToMe.app"
+out="$PWD/dist/Telemio.app"
 if [ -e "$out" ]; then mv "$out" "$work/previous.app"; fi
 if ! mv "$app" "$out"; then
     if [ -e "$work/previous.app" ]; then mv "$work/previous.app" "$out"; fi

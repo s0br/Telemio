@@ -1,8 +1,6 @@
-# LieToMe · public alpha guide
+# Telemio · public alpha guide
 
-![Source chooser in the 0.3 alpha](images/start.png)
-
-*The 0.4 source adds the meeting-goal selector to this screen.*
+![Source chooser](images/start.png)
 
 Choose a recording, a window or a local Meetings library. Nothing is captured on launch. File playback and analysis run independently. When the player is ahead of analysis, give the scanner time to catch up. A blank trace means the app lacks a usable measurement.
 
@@ -17,12 +15,12 @@ Choose a recording, a window or a local Meetings library. Nothing is captured on
 
 ## Live windows
 
-Choose a shareable window with ⌘L or **Go live**. Confirm everyone has agreed to the selected inputs. macOS may request Screen Recording access. Protected, minimized or obscured content can be unavailable. Keep the chosen window in front for the click-through overlay. Switch back to LieToMe for controls. Turn off the overlay before sharing the full display. Changing tabs in the chosen window changes the visible input.
+Choose a shareable window with ⌘L or **Go live**. Confirm everyone has agreed to the selected inputs. macOS may request Screen Recording access. Protected, minimized or obscured content can be unavailable. Keep the chosen window in front for the click-through overlay. Switch back to Telemio for controls. Turn off the overlay before sharing the full display. Changing tabs in the chosen window changes the visible input.
 
 - **App audio** may include other tabs and windows of that application. **Microphone** requires macOS 15 or newer and is independent of a meeting's mute button.
 - **Transcribe app audio on this Mac** uses on-device speech recognition when supported and authorized. It transcribes the app mix. Drafts may change and the app does not assign identities.
 - **Caption drafts** uses OCR on the lower part of the window. Turn on visible captions in the meeting app. Check text and speaker before logging a quote. The audio transcript and OCR are separate.
-- **Stop capture** or ⇧⌘. in LieToMe stops analysis. **Instant replay** is off by default. Turn it on before capture for up to 15 seconds of sampled video and selected audio held in memory. Replay starts muted and live capture continues while you review. Use headphones. Stopping clears the buffer. No live media file is written. You can export the transcript after capture ends or save notes before leaving.
+- **Stop capture** or ⇧⌘. in Telemio stops analysis. **Instant replay** is off by default. Turn it on before capture for up to 15 seconds of sampled video and selected audio held in memory. Replay starts muted and live capture continues while you review. Use headphones. Stopping clears the buffer. No live media file is written. You can export the transcript after capture ends or save notes before leaving.
 
 Capture requests at most 30 fps with a maximum edge of 1920 pixels. The worker can drop busy frames. Input, processed and UI rates use a rolling window. The inspector separates analysis time, callback-to-UI delay and, for comparable host clocks, presentation timestamp to UI receipt. The latter includes time before callback delivery. Percentiles cover up to 300 delivered frames. The panel also shows the current thermal state. These measurements end at UI receipt and exclude physical display refresh. No end-to-end latency is guaranteed.
 
@@ -72,14 +70,14 @@ For ChatGPT, sign in through the system browser before capturing. The app keeps 
 
 ## Storage
 
-Saved reviews are plain text at `~/Library/Application Support/LieToMe/reviews.json`. Titles, notes, bookmarks, outcome, verified action details, turn references and milestone labels can be sensitive. Automatic quote text, frames and audio stay out of that file. Exported transcripts and snapshots are unencrypted. A snapshot includes the video frame and source name. Check it before sharing.
+New installations save reviews as plain text at `~/Library/Application Support/Telemio/reviews.json`. If you upgrade from LieToMe, Telemio uses the existing reviews file in place until a Telemio archive exists. Titles, notes, bookmarks, outcome, verified action details, turn references and milestone labels can be sensitive. Automatic quote text, frames and audio stay out of that file. Exported transcripts and snapshots are unencrypted. A snapshot includes the video frame and source name. Check it before sharing.
 
 ## Command line
 
 Run these commands from a built checkout. Substitute your own path. The snapshot command writes a new PNG and will not overwrite a file.
 
 ```sh
-app=dist/LieToMe.app/Contents/MacOS/LieToMe
+app=dist/Telemio.app/Contents/MacOS/Telemio
 "$app" --analyze /path/to/recording.mp4
 "$app" --snapshot /path/to/recording.mp4 16.4 /tmp/replay.png /path/to/captions.srt
 "$app" --analyze-audio /path/to/recording.mp4
@@ -89,7 +87,7 @@ app=dist/LieToMe.app/Contents/MacOS/LieToMe
 
 The caption path is optional for snapshots. Snapshot analysis stops at the displayed frame while audio covers the recording. Audio reports accept an optional CSV or JSON destination after the transcript path. The final search expression is optional. Outputs use new filenames.
 
-The snapshot renders the native SwiftUI replay view using the decoded frame at or before the requested second, the detector results and the measured audio from that file. Menus are represented by their labels and the movement list is shortened for a fixed-size image. The source chooser uses generated cover art.
+The snapshot renders the native SwiftUI replay view using the decoded frame at or before the requested second, the detector results and the measured audio from that file. Menus are represented by their labels and the movement list is shortened for a fixed-size image. The source chooser uses a decorative waveform in the Telemio wordmark.
 
 ## License
 

@@ -140,7 +140,7 @@ fn estimate(samples: &[Point]) -> Option<f64> {
 /// # Safety
 /// Pass a valid, initialized array of count points for the duration of the call.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_shoulder_rate(points: *const Point, count: usize) -> f64 {
+pub unsafe extern "C" fn telemio_shoulder_rate(points: *const Point, count: usize) -> f64 {
     if points.is_null() || !(MIN_POINTS..=CAPACITY).contains(&count) {
         return f64::NAN;
     }
@@ -170,7 +170,7 @@ mod tests {
     }
 
     fn rate(points: &[Point]) -> f64 {
-        unsafe { ltm_shoulder_rate(points.as_ptr(), points.len()) }
+        unsafe { telemio_shoulder_rate(points.as_ptr(), points.len()) }
     }
 
     #[test]
@@ -233,7 +233,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_ffi_counts_and_noncontinuous_samples() {
-        assert!(unsafe { ltm_shoulder_rate(std::ptr::null(), 90) }.is_nan());
+        assert!(unsafe { telemio_shoulder_rate(std::ptr::null(), 90) }.is_nan());
         assert!(rate(&[]).is_nan());
         let mut points = trace(16.);
         assert!(rate(&points[..95]).is_nan());

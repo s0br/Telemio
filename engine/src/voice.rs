@@ -199,7 +199,7 @@ pub struct Voice {
 }
 
 #[no_mangle]
-pub extern "C" fn ltm_voice_create() -> *mut Voice {
+pub extern "C" fn telemio_voice_create() -> *mut Voice {
     Box::into_raw(Box::new(Voice {
         window: [0.; WINDOW],
         used: 0,
@@ -209,9 +209,9 @@ pub extern "C" fn ltm_voice_create() -> *mut Voice {
 }
 
 /// # Safety
-/// Pass a live, exclusively held handle from ltm_voice_create once or null.
+/// Pass a live, exclusively held handle from telemio_voice_create once or null.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_voice_destroy(stream: *mut Voice) {
+pub unsafe extern "C" fn telemio_voice_destroy(stream: *mut Voice) {
     if !stream.is_null() {
         drop(Box::from_raw(stream));
     }
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn ltm_voice_destroy(stream: *mut Voice) {
 /// The caller exclusively holds a live stream, a separate readable samples
 /// array of count floats and writable initialized output of capacity points.
 #[no_mangle]
-pub unsafe extern "C" fn ltm_voice_push(
+pub unsafe extern "C" fn telemio_voice_push(
     stream: *mut Voice,
     start: f64,
     samples: *const f32,
@@ -316,21 +316,21 @@ mod tests {
 
     #[test]
     fn undersized_output_does_not_advance_stream() {
-        let stream = ltm_voice_create();
+        let stream = telemio_voice_create();
         let mut out = VoicePoint::default();
         let audio = tone(200., 0.5);
         unsafe {
             assert_eq!(
-                ltm_voice_push(stream, 0., audio.as_ptr(), WINDOW, &mut out, 0),
+                telemio_voice_push(stream, 0., audio.as_ptr(), WINDOW, &mut out, 0),
                 0
             );
             assert_eq!(
-                ltm_voice_push(stream, 0., audio.as_ptr(), WINDOW, &mut out, 1),
+                telemio_voice_push(stream, 0., audio.as_ptr(), WINDOW, &mut out, 1),
                 1
             );
             assert_eq!(out.time, 0.1);
             assert!((out.pitch_hz - 200.).abs() < 0.1);
-            ltm_voice_destroy(stream);
+            telemio_voice_destroy(stream);
         }
     }
 }
