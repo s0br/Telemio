@@ -1,0 +1,37 @@
+name: Report a replay or capture problem
+description: Help reproduce a timing, tracking, audio or interface problem.
+title: "[Alpha] "
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Please omit meetings, faces, identifying quotes, credentials and private logs.
+  - type: input
+    id: system
+    attributes:
+      label: App version, macOS version and Mac chip
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where did it happen?
+      options:
+        - Recording
+        - Live window
+        - Build or startup
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps, timestamp and input format
+      description: Include frame rate, codec, app name or window layout if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What did you expect and what happened?
+    validations:
+      required: true

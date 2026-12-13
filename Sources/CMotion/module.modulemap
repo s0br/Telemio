@@ -1,0 +1,4 @@
+module CMotion [system] {
+    header "motion.h"
+    export *
+}
