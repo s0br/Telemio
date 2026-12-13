@@ -1,0 +1,23 @@
+.DS_Store
+.build/
+.swiftpm/
+engine/target/
+generated_images/
+dist/
+*.mov
+*.mp4
+*.m4v
+*.sqlite*
+.env*
+
+# Private planning, recordings, transcripts and local reviews
+/PLAN.md
+*.wav
+*.m4a
+*.aac
+*.vtt
+*.srt
+reviews.json
+Transcript.json
+*.xcuserstate
+xcuserdata/
