@@ -600,6 +600,11 @@ final class PerformancePipelineTests: XCTestCase {
             var fps: Double { Double(frames.count) / max(wallSeconds, 1e-6) }
             var faceSamples: Int { frames.reduce(0) { $0 + $1.faces.count } }
             var landmarkSamples: Int { frames.reduce(0) { $0 + $1.faces.filter(\.hasLandmarks).count } }
+            // Compare at each timestamp. Missing pitch can silently drop
+            // nod cues even when all face and landmark counts are identical.
+            var pitchReadings: [Int] {
+                frames.map { frame in frame.faces.filter { $0.dynamics?.pitch?.isFinite == true }.count }
+            }
             var browReadings: Int { frames.reduce(0) { $0 + $1.faces.filter { $0.brow?.isFinite == true }.count } }
             var eyeReadings: Int { frames.reduce(0) { $0 + $1.faces.filter { $0.eye?.isFinite == true }.count } }
             var mouthReadings: Int { frames.reduce(0) { $0 + $1.faces.filter { $0.mouth?.isFinite == true }.count } }
@@ -657,6 +662,7 @@ final class PerformancePipelineTests: XCTestCase {
                 XCTAssertEqual(cand.faceSamples, baseline.faceSamples)
                 XCTAssertEqual(cand.landmarkSamples, baseline.landmarkSamples)
                 XCTAssertEqual(cand.browReadings, baseline.browReadings)
+                XCTAssertEqual(cand.pitchReadings, baseline.pitchReadings)
                 XCTAssertEqual(cand.events.count, baseline.events.count)
             }
         }
