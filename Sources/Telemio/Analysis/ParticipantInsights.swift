@@ -358,12 +358,7 @@ extension ParticipantInsights {
         var observations = Observations()
         observations.motion = movementObservations(for: line, track: track, epoch: epoch, movements: movements)
         if allowVoice {
-            // ReactionContext compares the opening four seconds with the
-            // preceding six. A long caption doesn't need a larger allocation.
-            let until = min(line.end, line.start + 4)
-            let samples = audio.recent(at: until, span: until - line.start + 6)
-            let audioDetails = ReactionContext.details(for: line, track: nil, epoch: nil,
-                                                       movements: [], audio: samples)
+            let audioDetails = ReactionContext.details(for: line, voice: audio)
             observations.mix = Array(audioDetails.prefix(2))
         }
         observations.pace = captionPace(text: line.text, duration: line.end - line.start)

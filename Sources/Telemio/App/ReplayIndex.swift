@@ -25,8 +25,7 @@ extension Session {
             if let line = event.anchor?.resolve(in: lines) {
                 if !line.speaker.isEmpty { cue.source = line.speaker + " · Transcript" }
                 if options.audioContext {
-                    cue.context = ReactionContext.details(for: line, track: nil, epoch: nil, movements: [],
-                        audio: voice.recent(at: line.end, span: min(12, line.end - line.start) + 6))
+                    cue.context = ReactionContext.details(for: line, voice: voice)
                 }
             }
             return cue

@@ -63,9 +63,7 @@ struct CoachContextView: View {
                     result += ParticipantInsights.evidence(for: key.line, track: link.track, epoch: epoch,
                         movements: movements, audio: audio, allowVoice: key.audio, baseline: face)
                 } else if key.audio {
-                    let end = min(key.line.end, key.line.start + 4)
-                    result += ReactionContext.details(for: key.line, track: nil, epoch: nil, movements: [],
-                        audio: audio.recent(at: end, span: end - key.line.start + 6))
+                    result += ReactionContext.details(for: key.line, voice: audio)
                 }
                 return result
             }.value

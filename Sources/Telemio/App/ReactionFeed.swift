@@ -218,7 +218,6 @@ final class ReactionFeed {
                 guard !Task.isCancelled else { return [] }
                 let line = item.anchor?.resolve(in: lines)
                 if item.anchor != nil && line == nil { continue }
-                let samples = audio.recent(at: item.end, span: min(12, item.end - item.start) + 6)
                 let id: Int, kind: ParticipantCue.Origin, available: Double
                 if let linked = item.track, let time = item.sampleTime, let box = item.box {
                     let actual: CGRect?
@@ -244,7 +243,7 @@ final class ReactionFeed {
                     item.evidence == .reviewer ? label : "Stated · " + label.lowercased()
                 let facts = line.map {
                     ReactionContext.details(for: $0, track: id, epoch: epoch,
-                        movements: options.visualContext ? events : [], audio: options.audioContext ? samples : [])
+                        movements: options.visualContext ? events : [], voice: options.audioContext ? audio : nil)
                 } ?? []
                 var cue = ParticipantCue(id: "r-" + item.id, track: id, epoch: epoch, end: item.end,
                     available: available, origin: kind, title: title, quote: line?.text, details: facts,

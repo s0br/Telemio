@@ -244,3 +244,28 @@ extension ReactionFeedTests {
         XCTAssertTrue(try XCTUnwrap(mailbox.take(accepting:{ $0 > 4 })).packet.tilts.isEmpty)
     }
 }
+
+extension ReactionFeedTests {
+    @MainActor
+    func testLinkedReactionUsesTheOpeningOfALongTurn() async throws {
+        let s = Session(readHistory: false)
+        defer { s.stopLive(); s.shutdown() }
+        s.beginLiveReview(title: "Synthetic")
+        let turn = TranscriptLine(start: 6, end: 36, speaker: "", text: "I'm curious about pricing.")
+        let points = (1...360).map { bin in
+            VoicePoint(time: Double(bin) / 10, pitchHz: (61...100).contains(bin) ? 210 : 140,
+                       levelDB: -21, source: .application)
+        }
+        s.voice.append(points, live: true)
+        deliver(frame(turn.end), s)
+        s.appendLiveTranscript([turn])
+        s.linkReaction(try XCTUnwrap(s.reactionEvents.first), to: 1)
+        await s.reactionFeed.settle(s)
+        let cue = try XCTUnwrap(s.reactionFeed.visible(s, frame: s.currentFrame)[1])
+        XCTAssertEqual(cue.origin, .linked)
+        XCTAssertEqual(cue.details, ["Mix pitch rose · 140 to 210 Hz"])
+        s.options.audioContext = false
+        await s.reactionFeed.settle(s)
+        XCTAssertEqual(s.reactionFeed.visible(s, frame: s.currentFrame)[1]?.details, [])
+    }
+}
