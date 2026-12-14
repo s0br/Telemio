@@ -209,8 +209,11 @@ final class Analyzer {
             }
         }
         let pipeline = usePipeline ? RecordedDetectorPipeline(configuration: pipelineConfiguration, accept: emit) : nil
+        // Software detection, serial comparisons and scaled-image experiments
+        // require BGRA. Opt in only on the full-resolution Vision pipeline.
+        let nativeVideo = usePipeline && pipelineConfiguration.nativeVideo
         do {
-            try await VideoReader.read(url, decoder: { decoder = $0 }) { image, orientation, time, duration in
+            try await VideoReader.read(url, preferNativeVideo: nativeVideo, decoder: { decoder = $0 }) { image, orientation, time, duration in
                 if let limit, time > limit { throw Limit.reached }
                 let input = DetectorInput(image: image, orientation: orientation, time: time, duration: duration,
                                           readMS: (CACurrentMediaTime() - nextRead) * 1000, decoder: decoder)

@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 
 /// One 16 kHz mono stream per input. Timestamps match the video's presentation
 /// timeline. Keep real gaps (including an initial edit) rather than inventing silence.
@@ -327,27 +328,7 @@ final class LivePCMConverter {
         let isBigEndian = (input.format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
 
         if !isBigEndian, let fData = input.floatChannelData {
-            if channels == 1 {
-                return Array(UnsafeBufferPointer(start: fData[0], count: count))
-            }
-            var mono = [Float](repeating: 0, count: count)
-            let inv = 1.0 / Float(channels)
-            if interleaved {
-                let src = fData[0]
-                for i in 0..<count {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += src[base + c] }
-                    mono[i] = sum * inv
-                }
-            } else {
-                for i in 0..<count {
-                    var sum: Float = 0
-                    for c in 0..<channels { sum += fData[c][i] }
-                    mono[i] = sum * inv
-                }
-            }
-            return mono
+            return Self.mixFloat(fData, channels: channels, frames: count, interleaved: interleaved)
         }
 
         if !isBigEndian, let i16Data = input.int16ChannelData {
@@ -423,15 +404,44 @@ final class LivePCMConverter {
               let fData = unpacked.floatChannelData else {
             throw error ?? AudioReader.Failure.unsupported
         }
-        if channels == 1 {
-            return Array(UnsafeBufferPointer(start: fData[0], count: count))
+        return Self.mixFloat(fData, channels: channels, frames: count, interleaved: false)
+    }
+
+    /// Inputs have already passed the frame and channel bounds in convert().
+    /// Preserve channel order and the same arithmetic as the scalar average.
+    private static func mixFloat(_ channelsData: UnsafePointer<UnsafeMutablePointer<Float>>,
+                                 channels: Int, frames: Int, interleaved: Bool) -> [Float] {
+        let first = channelsData[0]
+        guard channels > 1 else { return Array(UnsafeBufferPointer(start: first, count: frames)) }
+        // Wide interleaved strides are faster with the existing contiguous loop.
+        if interleaved && channels > 2 {
+            let inv = 1 / Float(channels)
+            var mono = [Float](repeating: 0, count: frames)
+            for i in 0..<frames {
+                var sum: Float = 0
+                for c in 0..<channels { sum += first[i * channels + c] }
+                mono[i] = sum * inv
+            }
+            return mono
         }
-        var mono = [Float](repeating: 0, count: count)
-        let inv = 1.0 / Float(channels)
-        for i in 0..<count {
-            var sum: Float = 0
-            for c in 0..<channels { sum += fData[c][i] }
-            mono[i] = sum * inv
+        let stride = vDSP_Stride(interleaved ? channels : 1)
+        let length = vDSP_Length(frames)
+        var weight = 1 / Float(channels)
+        func source(_ index: Int) -> UnsafeMutablePointer<Float> {
+            interleaved ? first.advanced(by: index) : channelsData[index]
+        }
+        var mono = [Float](repeating: 0, count: frames)
+        mono.withUnsafeMutableBufferPointer { buffer in
+            guard let dst = buffer.baseAddress else { return }
+            if channels == 2 {
+                vDSP_vasm(first, stride, source(1), stride, &weight, dst, 1, length)
+            } else {
+                vDSP_vadd(first, stride, source(1), stride, dst, 1, length)
+                for channel in 2..<channels {
+                    vDSP_vadd(dst, 1, source(channel), stride, dst, 1, length)
+                }
+                vDSP_vsmul(dst, 1, &weight, dst, 1, length)
+            }
         }
         return mono
     }

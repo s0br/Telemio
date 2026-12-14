@@ -63,19 +63,11 @@ final class SceneCuts {
             }
             return change
         }
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+        guard let sampler = PixelBufferSampler(buffer) else {
             previous.removeAll()
             return Change(global: .unavailable)
         }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
-            previous.removeAll()
-            return Change(global: .unavailable)
-        }
-        let width = CVPixelBufferGetWidth(buffer)
-        let height = CVPixelBufferGetHeight(buffer)
-        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let width = sampler.width, height = sampler.height
         let valid = faces.prefix(32).filter { face in
             let box = face.box
             return box.width > 0 && box.height > 0 && box.width <= 1 && box.height <= 1 &&
@@ -96,8 +88,7 @@ final class SceneCuts {
                     let (u, v) = Self.rawPosition(x, y, orientation)
                     let col = min(width - 1, Int(u * Double(width)))
                     let row = min(height - 1, Int(v * Double(height)))
-                    let p = base.advanced(by: row * stride + col * 4).assumingMemoryBound(to: UInt8.self)
-                    colors.append(Color(p[0], p[1], p[2]))
+                    colors.append(sampler.bgr(x: col, y: row))
                 }
             }
             return colors

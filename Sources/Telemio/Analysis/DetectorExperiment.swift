@@ -126,7 +126,7 @@ final class WorkingImage {
     }
 }
 
-/// Sparse 12x8 BGRA frame fingerprint (~5 us) used to detect scene cuts, tile swaps,
+/// Sparse 12x8 BGRA or NV12 frame fingerprint used to detect scene cuts, tile swaps,
 /// and rapid global motion before reusing keyframe face rectangles across a short window.
 struct FrameFingerprint: Sendable {
     private static let cols = 12
@@ -137,23 +137,15 @@ struct FrameFingerprint: Sendable {
     let samples: [SIMD3<UInt8>]
 
     init?(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-        let width = CVPixelBufferGetWidth(buffer)
-        let height = CVPixelBufferGetHeight(buffer)
-        guard width > 0, height > 0 else { return nil }
-        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        guard let sampler = PixelBufferSampler(buffer) else { return nil }
+        let width = sampler.width, height = sampler.height
         var values: [SIMD3<UInt8>] = []
         values.reserveCapacity(Self.cols * Self.rows)
         for row in 0..<Self.rows {
             let y = min(height - 1, (row * 2 + 1) * height / (Self.rows * 2))
-            let rowPtr = base.advanced(by: y * stride)
             for col in 0..<Self.cols {
                 let x = min(width - 1, (col * 2 + 1) * width / (Self.cols * 2))
-                let p = rowPtr.advanced(by: x * 4).assumingMemoryBound(to: UInt8.self)
-                values.append(SIMD3(p[0], p[1], p[2]))
+                values.append(sampler.bgr(x: x, y: y))
             }
         }
         self.width = width
@@ -237,6 +229,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         var softwareOnly: Bool = false
         var adaptiveReacquisition: Bool = true
         var markOptimized: Bool = true
+        var nativeVideo = false
 
         static let standard = Configuration()
         static let exact = Configuration(maxChunkFrames: 1, maxChunkSpanSeconds: 0,
@@ -329,11 +322,26 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         return max(1, min(requested, 6, max(2, capacity)))
     }
 
+    static func frameBudget(for buffer: CVPixelBuffer, requested: Int) -> Int {
+        guard CVPixelBufferIsPlanar(buffer) else {
+            return frameBudget(bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                               height: CVPixelBufferGetHeight(buffer), requested: requested)
+        }
+        // CVPixelBufferGetBytesPerRow can describe only the luma plane.
+        // Count all planes and their padding. Keep the same queue bounds.
+        var bytes = 0
+        for plane in 0..<CVPixelBufferGetPlaneCount(buffer) {
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+            let rows = CVPixelBufferGetHeightOfPlane(buffer, plane)
+            guard stride > 0, rows > 0, rows <= (Int.max - bytes) / stride else { return 1 }
+            bytes += rows * stride
+        }
+        return frameBudget(bytesPerRow: max(bytes, CVPixelBufferGetDataSize(buffer)), height: 1, requested: requested)
+    }
+
     func push(_ item: DetectorInput) throws {
         try Task.checkCancellation()
-        let budget = Self.frameBudget(bytesPerRow: CVPixelBufferGetBytesPerRow(item.image),
-                                      height: CVPixelBufferGetHeight(item.image),
-                                      requested: config.maxInFlightFrames)
+        let budget = Self.frameBudget(for: item.image, requested: config.maxInFlightFrames)
         let chunkLimit = max(1, min(config.maxChunkFrames, max(1, (budget + 1) / 2)))
         // A resolution change can shrink the budget below the number of pending
         // frames. Dispatch them before waiting or no worker can release a slot.

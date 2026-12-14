@@ -75,15 +75,11 @@ final class ZoomContinuity {
         self.orientation = orientation
         epoch = frame.sourceEpoch
         last = time
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+        guard let sampler = PixelBufferSampler(buffer), sampler.width >= 4, sampler.height >= 4 else {
             locks.removeAll()
             return nil
         }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { locks.removeAll(); return nil }
-        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
-        let row = CVPixelBufferGetBytesPerRow(buffer)
+        let w = sampler.width, h = sampler.height
         let size = FaceDetector.orientedSize(of:buffer, orientation:orientation)
         let unit = CGRect(x:0,y:0,width:1,height:1)
         func sample(_ box: CGRect) -> Patch? {
@@ -97,12 +93,13 @@ final class ZoomContinuity {
                     let (u,v) = SceneCuts.rawPosition(x,y,orientation)
                     let col = min(w-3,max(1,Int(u*Double(w))))
                     let line = min(h-3,max(1,Int(v*Double(h))))
-                    let ptr = base.advanced(by:(line-1)*row+(col-1)*4).assumingMemoryBound(to:UInt8.self)
-                    // Low-pass the grid so compression and subpixel shifts on
-                    // high-contrast edges do not look like a cut.
+                    // Same four low-pass taps on both storage formats.
                     var rgb = SIMD3<Int32>.zero
-                    for offset in [0,8,2*row,2*row+8] {
-                        rgb &+= .init(Int32(ptr[offset]),Int32(ptr[offset+1]),Int32(ptr[offset+2]))
+                    for dy in [-1, 1] {
+                        for dx in [-1, 1] {
+                            let p = sampler.bgr(x: col + dx, y: line + dy)
+                            rgb &+= SIMD3(Int32(p.x), Int32(p.y), Int32(p.z))
+                        }
                     }
                     pixels.append(rgb / 4)
                 }

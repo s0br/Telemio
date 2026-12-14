@@ -78,6 +78,7 @@ struct ReviewOptions: Codable, Equatable, Sendable {
         case .balanced: cfg.rectWorkers = 1; cfg.landmarkWorkers = min(3,available); cfg.softwareWorkers = min(4,available)
         case .fast: cfg.rectWorkers = min(2,available); cfg.landmarkWorkers = min(4,available); cfg.softwareWorkers = min(6,available)
         }
+        cfg.nativeVideo = nativeVideo
         cfg.stage1ComputePreference = device
         cfg.landmarkComputePreference = device
         return cfg
