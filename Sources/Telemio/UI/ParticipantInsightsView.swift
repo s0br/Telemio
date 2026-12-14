@@ -44,6 +44,7 @@ private struct ParticipantHistoryPanel: View {
         let scope: Scope
         let tick: Double
         let movements, tilts, samples: Int
+        let shoulderSample: Double?
     }
 
     private struct Snapshot {
@@ -67,7 +68,8 @@ private struct ParticipantHistoryPanel: View {
                           live: live, options: s.options, suggestion: suggestion?.id)
         return Refresh(scope: scope, tick: live || s.playing ? floor(s.time) : s.time,
                        movements: s.events.count, tilts: s.tilts.count,
-                       samples: live ? 0 : s.voice.points.count)
+                       samples: live ? 0 : s.voice.points.count,
+                       shoulderSample: live ? nil : s.stageFrame?.poses.first(where: { $0.track == track })?.time)
     }
 
     private var suggestion: ParticipantCue? {
@@ -131,7 +133,8 @@ private struct ParticipantHistoryPanel: View {
         let input = ParticipantInsights.Input(pin: key.scope.pin, through: s.time, live: key.scope.live,
             lines: s.lines, links: s.speakerLinks, reactions: s.reviewedReactions,
             movements: s.events, tilts: s.tilts, audio: s.voice, allowVoice: options.audioContext,
-            allowVisual: options.visualContext, possible: suggestion, frame: s.stageFrame)
+            allowVisual: options.visualContext, possible: suggestion, frame: s.stageFrame,
+            shoulderRate: options.visualContext && s.selected == track ? s.shoulderRate : nil)
         let store = s.speakerLinkFrames
         let trace = input.live ? s.trace : []
         let buffer = input.live ? s.rollingReplay : nil
@@ -197,6 +200,13 @@ private struct ParticipantHistoryPanel: View {
         }
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                if topic == nil, let rhythm = value.summary.shoulderRhythm, s.time - value.through <= 1,
+                   let frame = s.stageFrame, s.focus.pin?.face(in: frame) != nil,
+                   frame.poses.contains(where: { $0.track == track && $0.isStable && $0.matchedFace(in: frame) != nil }) {
+                    Label(rhythm, systemImage: "figure.seated.side")
+                        .font(.callout).foregroundStyle(HUDStyle.secondary)
+                        .help("Visible shoulder movement can be affected by camera motion. This is not a breathing rate.")
+                }
                 if let change = rows.first(where: { row in
                     guard let from = row.from else { return false }
                     return !live || from >= s.time - 30
@@ -256,6 +266,23 @@ private struct ParticipantHistoryPanel: View {
             }
             Text(verbatim: row.title + (row.topic.isEmpty ? "" : " · " + row.topic.capitalized))
                 .font(.headline)
+            if let summary = row.context {
+                Label(summary, systemImage: "waveform.path")
+                    .font(.callout).foregroundStyle(HUDStyle.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let earlier = row.repeatedFrom, !value.scope.live || earlier >= s.time - 30 {
+                HStack {
+                    Text("Same stated reaction on this topic").font(.caption.bold())
+                    Spacer()
+                    jump("Earlier", at: earlier, snapshot: value)
+                }.foregroundStyle(HUDStyle.reviewed)
+            }
+            if let paceChange = row.paceChange, let prior = row.paceFrom, !value.scope.live || prior >= s.time - 30 {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: paceChange).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    jump("Previous turn", at: prior, snapshot: value)
+                }.foregroundStyle(HUDStyle.secondary)
+            }
             if let quote = row.quote {
                 Text(verbatim: "“" + quote + "”").font(.callout).fixedSize(horizontal: false, vertical: true)
             }
