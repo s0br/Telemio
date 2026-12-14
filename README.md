@@ -18,6 +18,8 @@
 
 *This example uses scripted captions and synthetic voices. The interface is a native render. A labelled turn remains unlinked until a reviewer identifies the speaker in that frame.*
 
+**Reactions** in the right sidebar separates what people said from visible changes. Select a person to inspect the evidence. **Speaker?** marks an experimental match between lip motion and the recording or application audio. It lasts one turn and leaves speaker assignments unchanged. [How labels work](docs/reaction-signals.md)
+
 Try `frustrated then interested topic:setup within 20s` in **Sequences** after reviewing both turns. Follow the timestamps back to the exchange. **Meeting goals** separately tracks what each side said, which next step was accepted and what still needs clarification. Changing a reaction leaves the sales outcome alone.
 
 ## Find a moment worth replaying

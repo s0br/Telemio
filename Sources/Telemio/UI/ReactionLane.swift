@@ -264,11 +264,13 @@ struct ReactionLane: View {
         if live && s.liveEnded { return "Live context ended." }
         if s.seekPending { return "Finding this frame…" }
         if let track {
-            if !visible { return "Track out of view · reaction unknown" }
-            return "No reviewed reactions for track \(track)."
+            if !visible { return "Pinned · no current reaction evidence" }
+            return "No reviewed wording or notes for Person \(track)."
         }
         if preview || live { return "No reaction marked through this point." }
-        return s.lines.isEmpty ? "Add captions or mark your impression with +." : "No reaction marked through this point."
+        if s.lines.isEmpty { return "Add captions or mark your impression with +." }
+        return s.reviewedReactions.isEmpty ? "No expressed reactions found in these captions. Use + to add your own note." :
+            "No earlier reactions. Use History to jump to the next one."
     }
 
     private func title(_ content: ReactionLaneContent, current: ReactionEvent?) -> some View {

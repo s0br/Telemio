@@ -27,6 +27,16 @@ final class FaceDetector {
         }
         return req
     }()
+    // The 76-point pass may omit pitch on Mac. Keep the existing landmark
+    // coordinates and use a second, same-image pose request for missing angles.
+    private lazy var poseRequest: VNDetectFaceRectanglesRequest = {
+        let req = VNDetectFaceRectanglesRequest()
+        req.revision = VNDetectFaceRectanglesRequestRevision3
+        if let device = Self.preferredComputeDevice(landmarksPreference, for: req) {
+            req.setComputeDevice(device, for: .main)
+        }
+        return req
+    }()
     private lazy var software = SoftwareFaceBoxes()
     let boxesOnly: Bool
 
@@ -163,7 +173,7 @@ final class FaceDetector {
                 incomplete = true
             }
         }
-        let detections = extractDetections(results, size: size)
+        let detections = withHeadPitch(extractDetections(results, size: size), on: handler)
         if detections.count != results.count { incomplete = true }
         return LandmarkPassResult(detections: detections, minLandmarkConfidence: minConfidence,
                                   maxCentroidOffset: maxOffset, hasIncompleteLandmarks: incomplete,
@@ -173,7 +183,25 @@ final class FaceDetector {
     private func detect(_ handler: VNImageRequestHandler, size: CGSize) throws -> [Detection] {
         request.inputFaceObservations = nil
         try handler.perform([request])
-        return extractDetections(request.results ?? [], size: size)
+        return withHeadPitch(extractDetections(request.results ?? [], size: size), on: handler)
+    }
+
+    private func withHeadPitch(_ input: [Detection], on handler: VNImageRequestHandler) -> [Detection] {
+        guard input.contains(where: { $0.geometry != nil && $0.geometry?.pitch == nil }) else { return input }
+        do { try handler.perform([poseRequest]) } catch { return input }
+        guard let results = poseRequest.results, !results.isEmpty else { return input }
+        let boxes = results.map { face in
+            let b = face.boundingBox
+            return CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
+        }
+        let pairs = FacePoseJoin.matches(landmarks: input.map(\.box), poses: boxes)
+        var output = input
+        for (i, j) in pairs where output[i].geometry?.pitch == nil {
+            guard results[j].confidence >= 0.5, let pitch = results[j].pitch?.doubleValue,
+                  pitch.isFinite, abs(pitch) <= .pi / 2 else { continue }
+            output[i].geometry?.pitch = pitch * 180 / .pi
+        }
+        return output
     }
 
     private func extractDetections(_ observations: [VNFaceObservation], size: CGSize) -> [Detection] {
@@ -293,6 +321,20 @@ struct FaceMeasurements {
             return high > low && high - low <= 2 ? high - low : nil
         }
         geometry.lipWidth = width(outerLips)
+        // Vision supplies upward-positive pixel coordinates. Correct for
+        // roll and eye order before comparing both corners to the lip center.
+        if distance >= 48, outerLips.count >= 8, let width = geometry.lipWidth, width >= 0.3 {
+            let contour = outerLips.map(project)
+            if let l = contour.min(by: { $0.x < $1.x }), let r = contour.max(by: { $0.x < $1.x }) {
+                let centerX = (l.x + r.x) * 0.5
+                let middle = contour.filter { abs($0.x - centerX) < width * 0.23 }
+                if middle.count >= 2, let low = middle.map(\.y).min(), let high = middle.map(\.y).max() {
+                    let mid = (high + low) * 0.5
+                    let sign = dx < 0 ? -1.0 : 1.0
+                    geometry.cornerLift = min((l.y - mid) * sign, (r.y - mid) * sign)
+                }
+            }
+        }
         let height = aperture(outerLips)
         if height.isFinite, height <= 1 { geometry.lipHeight = height }
 
@@ -317,5 +359,36 @@ struct FaceMeasurements {
         let pose = max(0, cos(yaw)) * max(0, cos(pitch))
         let score = confidence * min(interocular / 48, 1) * pose * coverage
         return score.isFinite ? min(1, max(0, score)) : 0
+    }
+}
+
+/// A separate, current-frame observation can supply an angle, never an identity.
+/// Any competing rectangle or badly clipped face leaves pitch unassigned.
+enum FacePoseJoin {
+    private static let maxFaces = 64
+    private static let minMatchIoU: CGFloat = 0.7
+    private static let maxCompetingIoU: CGFloat = 0.45
+
+    static func matches(landmarks: [CGRect], poses: [CGRect]) -> [Int:Int] {
+        guard (1...maxFaces).contains(landmarks.count), (1...maxFaces).contains(poses.count) else { return [:] }
+        func valid(_ b: CGRect) -> Bool {
+            let x = b.origin.x, y = b.origin.y, w = b.size.width, h = b.size.height
+            guard x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0, w * h > 0 else { return false }
+            return x >= 0 && y >= 0 && x + w <= 1 && y + h <= 1
+        }
+        var candidates = [Int:Int]()
+        var rows = Array(repeating:0,count:landmarks.count)
+        var columns = Array(repeating:0,count:poses.count)
+        for (i,a) in landmarks.enumerated() where valid(a) {
+            for (j,b) in poses.enumerated() where valid(b) {
+                let iou = FocusedAnalysis.overlap(a,b)
+                if iou >= maxCompetingIoU {
+                    rows[i] += 1
+                    columns[j] += 1
+                    if iou >= minMatchIoU { candidates[i] = j }
+                }
+            }
+        }
+        return candidates.filter { rows[$0.key] == 1 && columns[$0.value] == 1 }
     }
 }

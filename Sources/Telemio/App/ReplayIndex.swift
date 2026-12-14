@@ -6,7 +6,7 @@ extension Session {
         if let cachedMoments { return cachedMoments }
         var values = tilts + voice.quietMoments
         values += events.compactMap { ReplayMoment.movement($0, through: through) }
-        values += reviewedReactions.compactMap { ReplayMoment.reaction($0, lines: lines) }
+        values += reactionMoments(reviewedReactions)
         for mark in marks {
             values.append(ReplayMoment(id: "b-" + mark.id.uuidString, kind: .note,
                                        start: mark.time, end: mark.time, title: mark.label,
@@ -19,13 +19,27 @@ extension Session {
         return ready
     }
 
+    private func reactionMoments(_ entries: [ReactionEvent]) -> [ReplayMoment] {
+        entries.compactMap { event in
+            guard var cue = ReplayMoment.reaction(event, lines: lines) else { return nil }
+            if let line = event.anchor?.resolve(in: lines) {
+                if !line.speaker.isEmpty { cue.source = line.speaker + " · Transcript" }
+                if options.audioContext {
+                    cue.context = ReactionContext.details(for: line, track: nil, epoch: nil, movements: [],
+                        audio: voice.recent(at: line.end, span: min(12, line.end - line.start) + 6))
+                }
+            }
+            return cue
+        }
+    }
+
     var timelineMoments: [ReplayMoment] {
         if options.timeline == .observations { return replayMoments }
         if let cachedCoach { return cachedCoach }
         guard mode == .recording || mode == .live else { return [] }
         let observations = mode == .live
-            ? reviewedReactions.filter { $0.end <= time && time - $0.end <= 30 }
-                .compactMap { ReplayMoment.reaction($0,lines:lines) }
+            ? reactionMoments(reviewedReactions.filter { $0.end <= time && time - $0.end <= 30 }) +
+                events.filter { time - $0.end <= 30 }.compactMap { ReplayMoment.movement($0, through: time) }
             : replayMoments
         let ready = ConversationCoach.build(turns:coachTurns, roles:SearchRoles(sellers:sellers.union([me]),buyers:buyers),
             observations:observations, options:options, duration:duration, hasTranscript:!lines.isEmpty)

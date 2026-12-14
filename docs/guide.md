@@ -25,10 +25,27 @@ Choose a recording, a window or a local Meetings library. Nothing is captured on
 
 1. Open a recording and its timed transcript together. Under **Transcript**, correct the speaker names in a batch. Play a candidate voice group before applying a label. Without captions, the player, voice measurements and visual timeline work independently. Local speech recognition depends on the language files available on the Mac.
 2. Select a face. The inspector follows that track in the current scene. **Inspect original pixels** uses a second local pass on the recorded frame when available. Compare its detail and quality with the original. It leaves the indexed timeline unchanged. If the comparison is ambiguous or the face has disappeared, select a clearer frame.
-3. Open **Reactions**. Stated and possible cues come from completed English wording. Labels include frustrated, bored, interested, annoyed, happy, curious, enthusiastic, hesitant and confused. Use the review controls to accept, dismiss or correct a cue. Press ⌥⇧⌘R to record your own interpretation, or ⌥⌘Z to undo a review edit. A reviewer tag records your judgment. Facial movements, a pitch change or a yawn by themselves never create a reaction.
+3. Click **Reactions** beside **Sales coach** in the right sidebar. Stated and possible cues come from completed English wording. Labels include frustrated, bored, interested, annoyed, happy, curious, enthusiastic, hesitant and confused. Use the review controls to accept, dismiss or correct a cue. Press ⌥⇧⌘R to record your own interpretation, or ⌥⌘Z to undo a review edit. A reviewer tag records your judgment. A visible change or a change in voice alone cannot create a feeling label.
 4. To attribute a caption, open **Voice → Speaker links**. Inspect the sampled frame, competing tracks, possible lag and audio coverage. You can link the turn manually or reject a suggestion. One link covers one turn. Crosstalk, an off-camera voice, dubbing or a cut can all mislead a synchrony check. A link does not identify someone across scenes.
 5. Replay a change. Future markers are navigation targets. A current label requires recent evidence and expires. The graph preserves gaps. Use ⇧⌘[ and ⇧⌘] to mark an interval, ⇧⌘R to repeat and ⇧⌘K to clear. The loop menu also offers half speed. Movement labels such as **Mark yawn** are review bookmarks. A shoulder cycle is a visible movement and has no respiratory interpretation.
 6. Save the review to retain your decisions. Reopen the same recording, audio track and transcript to check the linked turns. Correcting a speaker, changing words or switching media invalidates mismatched evidence. Unavailable context stays unassigned.
+
+### Reading reaction labels
+
+A face can show a label without being pinned. Select it to inspect the timestamp and evidence. **Reactions** separates wording and notes from **Visible reactions**. Recording entries replay up to 2.5 seconds on either side. Pinning filters the visible list to that track and scene. The full recording list can include later events. The picture only shows cues that have already happened.
+
+| Label | Meaning |
+| --- | --- |
+| Stated · interested | The speaker used direct language about interest. Check the quoted words. |
+| Possible · hesitant | The words could express hesitation, for example “I have reservations about pricing.” |
+| Speaker? | Mouth movement and the audio mix suggest a speaker for this one turn. The match is uncertain and does not change the speaker name. |
+| Note | A reviewer recorded an impression. |
+| Possible smile | Both lip corners rose and the mouth widened relative to that track’s baseline for at least 0.32 seconds. Speech can mimic this shape. |
+| Head turned, head tilt changed, possible nod, possible head shake or lean changed | A measured change in direction or posture. A head turn does not establish a change in attention. |
+
+Choose **Settings → Coaching** to control reaction labels and tentative speaker matching. **Labels and pin status** must be on for labels over faces. Live speaker matching also needs **App audio** and **Transcribe app audio on this Mac** at capture start. The app never enables those inputs automatically. Caption drafts and microphone audio are excluded. Wording badges expire after eight seconds of source time and visible cues after three. A paused recording keeps the same source time. If the corresponding face is missing or ambiguous, the badge disappears without unpinning the person.
+
+A timing match requires a single completed 2–12 second turn with enough clear audio and visible mouths. If multiple speakers overlap, landmarks are missing, or timing is ambiguous, use the unlinked wording in **Reactions** and review the speaker yourself. A pause and pitch change belong to the audio mix. Automatic matches do not change a goal or create a saved speaker link. This alpha uses local English rules and experimental visual thresholds. See the [reaction plan and validation criteria](reaction-signals.md).
 
 **Sequences** supports a query such as `frustrated then interested topic:setup within 20s`. It uses reviewed reactions, checks the speaker and topic, and rejects mismatched tracks or epochs. Search for `reaction:curious evidence:reviewer` to focus on reviewer comments. Including reviewed reaction metadata in a CSV or JSON file is a separate choice. Check each export before sharing.
 
@@ -48,6 +65,8 @@ Capture requests at most 30 fps with a maximum edge of 1920 pixels. The worker c
 Face IDs are temporary. A track follows image geometry. IDs can change with cuts, tile swaps, occlusion or lighting. Brow height, eye opening and mouth opening are scaled by eye separation. Percentages compare a track to an initial median with slow adaptation during quiet intervals and denominator floors. Calibration requires five valid readings across at least 1.15 seconds. Movement detection uses a noise threshold, 60 ms confirmation and 450 ms cooldown. Sustained opening requires a wide mouth aperture for 1.2 seconds after calibration. Speech can trigger it. It does not establish yawning or fatigue.
 
 Use the inspector to check left/right geometry, lip and eye changes, and available head orientation. Movement intervals can include a peak time. Blink, nod, shake and hand-near-face candidates need visual review. Pupil offsets describe image geometry only. [Evaluate labelled clips](validation.md) before quoting detection accuracy.
+
+When head pitch is missing, a second Vision request checks the same source image. Telemio keeps the original face tracks and requires an unambiguous match before attaching a pitch angle. A head tilt can also be measured from the change in angle between eye centers. These checks do not measure attention or agreement.
 
 An angle sloping down to the viewer’s right is positive. Posture sampling runs at up to 5 Hz. Select a track with clearly visible shoulders for experimental shoulder rhythm. At least 24 seconds of steady bilateral movement are required. The estimate is cycles of visible movement per minute. Camera movement can interfere. Respiratory rate is outside this alpha.
 

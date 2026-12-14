@@ -122,7 +122,39 @@ struct MouthSynchronization {
 
     mutating func clear() { tracks = [:]; audio = []; interrupted = true }
 
+    /// Only these numbers are retained while waiting for live speech to finalize.
+    struct Snapshot: Sendable {
+        struct Mouth: Sendable {
+            let id: Int
+            let box: CGRect
+            let gap: Double?
+        }
+        let time: Double
+        let sourceEpoch: UInt64?
+        let faces: [Mouth]
+
+        init(_ frame: AnalysisFrame) {
+            time = frame.time
+            sourceEpoch = frame.sourceEpoch
+            faces = frame.faces.map { face in
+                let usable = face.hasLandmarks && (0.5...1).contains(face.quality) && !face.box.isEmpty
+                return Mouth(id: face.id, box: face.box, gap: usable ? face.dynamics?.lipGap : nil)
+            }
+        }
+        func uniqueBox(for id: Int) -> CGRect? {
+            let hits = faces.filter { $0.id == id }
+            guard hits.count == 1, let hit = hits.first, !hit.box.isEmpty,
+                  !faces.contains(where: { $0.id != id && FocusedAnalysis.overlap($0.box, hit.box) >= 0.25 })
+            else { return nil }
+            return hit.box
+        }
+    }
+
     mutating func observe(_ frame: AnalysisFrame, cut: Bool) {
+        observe(Snapshot(frame), cut: cut)
+    }
+
+    mutating func observe(_ frame: Snapshot, cut: Bool) {
         guard frame.time >= window.start, frame.time < window.end, !interrupted else { return }
         if cut && frame.time > window.start + 0.001 { interrupted = true; return }
         if let lastTime, frame.time <= lastTime || frame.sourceEpoch != epoch {
@@ -136,8 +168,7 @@ struct MouthSynchronization {
         var seen = Set<Int>()
         for face in frame.faces {
             guard face.id > 0, seen.insert(face.id).inserted else { interrupted = true; return }
-            guard face.hasLandmarks, (0.5...1).contains(face.quality), !face.box.isEmpty,
-                  let gap = face.dynamics?.lipGap, (0...100).contains(gap) else { continue }
+            guard let gap = face.gap, (0...100).contains(gap) else { continue }
             if tracks[face.id] == nil {
                 guard tracks.count < 32 else { interrupted = true; return }
                 tracks[face.id] = Track(bins: Array(repeating: Bin(), count: audio.count),

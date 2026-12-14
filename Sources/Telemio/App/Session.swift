@@ -20,11 +20,19 @@ final class Session: ObservableObject {
     @Published var analyzing = false
     @Published var diagnostics = false
     private var preferences: UserDefaults?
+    let reactionFeed = ReactionFeed()
+    private var liveMatchConsent = false
+    var canSuggestSpeaker: Bool {
+        options.showReactions && options.suggestSpeakers &&
+        (mode == .recording || (mode == .live && !liveEnded && liveMatchConsent && appAudio && transcribeApp))
+    }
     @Published var options = ReviewOptions() {
         didSet {
             if let preferences { options.save(preferences) }
+            reactionFeed.reset(clearHistory: !options.showReactions || !options.suggestSpeakers)
+            reactionFeed.schedule(self)
             if goalsEnabled != options.goals { goalsEnabled = options.goals }
-            cachedCoach = nil
+            cachedMoments = nil
         }
     }
     private(set) var scanOptions = ReviewOptions()
@@ -60,7 +68,12 @@ final class Session: ObservableObject {
     var previewPress: String? { nil }
     #endif
     @Published var replayFocus: String?
-    @Published private(set) var tilts: [ReplayMoment] = [] { didSet { cachedMoments = nil } }
+    @Published private(set) var tilts: [ReplayMoment] = [] {
+        didSet {
+            cachedMoments = nil
+            reactionFeed.updateMovements(events, tilts: tilts)
+        }
+    }
     @Published private(set) var coachTurns: [ConversationCoach.Turn] = [] { didSet { cachedCoach = nil } }
     var cachedCoach: [ReplayMoment]?
     var cachedMoments: [ReplayMoment]? { didSet { cachedCoach = nil } }
@@ -90,7 +103,15 @@ final class Session: ObservableObject {
     @Published var loop = IntervalPlayback()
     @Published private var context = ReviewContext() { didSet { reactionCache = nil } }
     @Published private var extracted: [ReactionEvent] = [] { didSet { reactionCache = nil } }
-    private var reactionCache: [ReactionEvent]? { didSet { cachedMoments = nil } }
+    private var reactionCache: [ReactionEvent]? {
+        didSet {
+            cachedMoments = nil
+            if reactionCache == nil {
+                reactionFeed.reset()
+                reactionFeed.schedule(self)
+            }
+        }
+    }
     private var reactionScan: Task<Void,Never>?
     private var channelReviews: [Int:ReviewContext] = [:]
     private let participantStore: ParticipantStore?
@@ -129,12 +150,18 @@ final class Session: ObservableObject {
     private var coachingRevision = UUID()
     @Published var trace: [AnalysisFrame] = [] {
         didSet {
+            if trace.isEmpty { reactionFeed.reset(clearHistory: true) }
+            else { reactionFeed.schedule(self) }
             if pendingPick != nil { resolvePick() }
             if selected != nil { focus.observe(session: self) }
         }
     }
     @Published var events: [MotionEvent] = [] {
-        didSet { cachedTrackEvents = nil; cachedMoments = nil }
+        didSet {
+            cachedTrackEvents = nil
+            cachedMoments = nil
+            reactionFeed.updateMovements(events, tilts: tilts)
+        }
     }
     private var cachedTrackEvents: (id: Int, items: [MotionEvent])?
     private(set) var participantHistory = ParticipantHistory()
@@ -319,7 +346,7 @@ final class Session: ObservableObject {
     @Published var appAudio = false
     @Published var micAudio = false
     @Published var postureEnabled = false
-    @Published var voice = VoiceTrace() { didSet { cachedMoments = nil } }
+    @Published var voice = VoiceTrace() { didSet { cachedMoments = nil; reactionFeed.schedule(self) } }
     @Published var microphone = VoiceTrace()
     @Published var voiceStatus = ""
     @Published var transcribing = false
@@ -486,6 +513,8 @@ final class Session: ObservableObject {
     }
 
     func disconnect() {
+        liveMatchConsent = false
+        reactionFeed.reset(clearHistory: true)
         clearLoop()
         reactionScan?.cancel()
         reactionScan = nil
@@ -892,6 +921,7 @@ final class Session: ObservableObject {
         updateCoach(force: true)
         await coachingTask?.value
         await reactionScan?.value
+        await reactionFeed.settle(self)
     }
 
     func openMovie() {
@@ -1881,6 +1911,7 @@ final class Session: ObservableObject {
     func beginLiveReview(title: String) {
         let chosenGoal = goal, chosenCriterion = criterion
         reset(.live, title: title)
+        liveMatchConsent = options.showReactions && options.suggestSpeakers && appAudio && transcribeApp
         speechHasFinal = false
         goal = chosenGoal
         criterion = chosenCriterion
@@ -2059,6 +2090,8 @@ final class Session: ObservableObject {
             microphone.append(liveMic.close(), live: true)
             micAudio = false
         case .app, .speech:
+            liveMatchConsent = false
+            reactionFeed.reset(clearHistory: true)
             if input == .app {
                 voice.append(liveVoice.close(), live: true)
                 appAudio = false
@@ -2116,6 +2149,8 @@ final class Session: ObservableObject {
             updatedTrace.removeAll(keepingCapacity: true)
         }
         participantHistory.append([packet.frame], cuts: packet.cut ? [packet.frame.time] : [], events: entry.events)
+        if packet.cut { reactionFeed.reset(clearHistory: true) }
+        if canSuggestSpeaker { reactionFeed.append(packet.frame, cut: packet.cut) }
         updatedTrace.append(packet.frame)
         trace = updatedTrace
         status = "Live  ·  faces \(packet.frame.faces.count)  ·  \(Int(packet.costMS)) ms analysis"
@@ -2126,6 +2161,8 @@ final class Session: ObservableObject {
             proposedCaption = caption.text
             draftTime = caption.time
         }
+        if packet.cut { tilts = [] }
+        if !packet.tilts.isEmpty { tilts = Array((tilts + packet.tilts).suffix(64)) }
         if !entry.events.isEmpty { events = Array((events + entry.events).suffix(200)) }
     }
 

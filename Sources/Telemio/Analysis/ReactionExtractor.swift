@@ -57,6 +57,33 @@ enum ReactionExtractor {
         var resolved: Bool = false
     }
 
+    // First-person phrases with a narrow object list. Do not generalize “I'd
+    // love to help” or a routine sales request into a positive reaction.
+    private static let interest = try! NSRegularExpression(pattern:
+        #"^(?:i|we) (love to try|want to try|want to explore|am keen to try|are keen to try) (?:a |the |your |this )?([a-z]+)$"#)
+    private static let indirect = try! NSRegularExpression(pattern:
+        #"^(?:i|we) (am not following|are not following|do not understand|am on the fence about|are on the fence about|have reservations about|am unsure about|are unsure about|am keen to learn about|are keen to learn about|am fed up with|are fed up with) (?:the |your |this )?([a-z]+)$"#)
+
+    private static func phrase(_ text: String) -> Cue? {
+        let value = text.trimmingCharacters(in: CharacterSet(charactersIn: " .!"))
+            .replacingOccurrences(of: "i'd love to try ", with: "i love to try ")
+            .replacingOccurrences(of: "we'd love to try ", with: "we love to try ")
+            .replacingOccurrences(of: "don't understand ", with: "do not understand ")
+        if let g = groups(interest, value), let topic = topics[g[2]],
+           ["trial", "pilot", "demo", "product", "service", "platform", "feature", "integration"].contains(topic) {
+            return Cue(label: .interested, topic: topic, source: .tentative)
+        }
+        if let g = groups(indirect, value), let topic = topics[g[2]] {
+            let label: ReactionLabel
+            if g[1].contains("following") || g[1].contains("understand") { label = .confused }
+            else if g[1].contains("keen") { label = .curious }
+            else if g[1].contains("fed up") || g[1].contains("frustrated") { label = .frustrated }
+            else { label = .hesitant }
+            return Cue(label: label, topic: topic, source: .tentative)
+        }
+        return nil
+    }
+
     private static func parse(_ clause: String) -> Cue? {
         if let g = groups(speaker, clause) {
             let hedged = g[1] == "might be" || g[1] == "may be"
@@ -99,6 +126,15 @@ enum ReactionExtractor {
                 .replacingOccurrences(of: "i'm", with: "i am")
                 .replacingOccurrences(of: "we're", with: "we are")
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if let cue = phrase(text) {
+                let anchor = SalesAnchor(line)
+                let id = ReactionEvent.key(anchor, label: cue.label, topic: cue.topic, resolved: false)
+                if seen.insert(id).inserted {
+                    result.append(ReactionEvent(id: id, start: line.start, end: line.end,
+                                                label: cue.label, topic: cue.topic, evidence: cue.source, anchor: anchor))
+                }
+                continue
+            }
             // Avoid treating reported, negated or conditional subclauses as
             // independent statements. Ambiguous turns are left for review.
             guard exclusion.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil else { continue }
