@@ -340,6 +340,7 @@ final class Session: ObservableObject {
     // The floating overlay uses currentFrame. Only the in-app stage is throttled.
     var stageFrame: AnalysisFrame? { mode == .live ? livePreview?.frame : currentFrame }
     @Published var liveOverlayEnabled = true
+    private(set) var jevFocus: Double?
     private(set) var assistantStartsWithWording = false
     private(set) var assistantLines: [TranscriptLine] = []
     private(set) var assistantTime = 0.0
@@ -1619,7 +1620,8 @@ final class Session: ObservableObject {
         return recordingTrace(at: limit).last
     }
 
-    func choose(_ choice: DeskSheet, reviewWording: Bool = false) {
+    func choose(_ choice: DeskSheet, reviewWording: Bool = false, jevAt: Double? = nil) {
+        jevFocus = choice == .assistant ? jevAt : nil
         assistantStartsWithWording = choice == .assistant && reviewWording
         message = ""
         if mode == .recording { pause() }

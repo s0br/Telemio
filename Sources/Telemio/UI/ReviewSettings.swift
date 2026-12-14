@@ -10,6 +10,7 @@ struct ReviewSettings: View {
                 Text("Coaching").tag(0)
                 Text("Performance").tag(1)
                 Text("This Mac").tag(2)
+                Text("Jev").tag(3)
             }.pickerStyle(.segmented).labelsHidden()
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
@@ -34,6 +35,8 @@ struct ReviewSettings: View {
                         Text("Use Diagnostics for individual measurements and detector status.").foregroundStyle(.secondary)
                     } else if tab == 1 {
                         performance
+                    } else if tab == 3 {
+                        JevSettings()
                     } else {
                         hardware
                     }
@@ -41,9 +44,11 @@ struct ReviewSettings: View {
             }.frame(height:400)
             Divider()
             HStack {
-                Button("Restore defaults") { s.options = ReviewOptions(); s.check = nil }
+                if tab != 3 {
+                    Button("Restore defaults") { s.options = ReviewOptions(); s.check = nil }
+                }
                 Spacer()
-                Text("Preferences save on this Mac").foregroundStyle(.secondary)
+                Text(tab == 3 ? "Save changes using Save Jev settings" : "Preferences save on this Mac").foregroundStyle(.secondary)
             }
         }.toggleStyle(.switch).controlSize(.small)
             .onChange(of:tab) { _,value in if value == 2 && s.check == nil { s.checkMac() } }

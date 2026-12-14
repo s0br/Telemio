@@ -61,7 +61,7 @@ struct Desk: View {
             case .assistant:
               AssistantPanel(lines: s.mode == .recording ? s.lines : s.assistantLines, time: s.assistantTime,
                              recordingDuration: s.mode == .recording ? s.duration : nil,
-                             startWithWording: s.assistantStartsWithWording,
+                             startWithWording: s.assistantStartsWithWording, jevAt: s.jevFocus,
                              allowLogin: s.mode != .live || s.liveEnded, canSeek: s.mode != .live,
                              onSeek: s.seek, events: s.assistantEvents, voice: s.assistantVoice,
                              milestones: s.assistantMarkers, live: s.mode == .live,

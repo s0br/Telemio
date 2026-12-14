@@ -67,9 +67,12 @@ struct AssistantPanel: View {
     @State private var window: AssistantWindow
     @State private var justQuestion = false
     @State private var device = false
+    @State private var jev = false
+    @State private var jevSource: UUID
+    private let jevFocus: Double
     private var cutoff: Double { window.end(range) }
     private var standalone: Bool { !wording && justQuestion }
-    private var engine: String { device ? "Mac" : local ? "Server" : "ChatGPT" }
+    private var engine: String { jev ? "Jev" : device ? "Mac" : local ? "Server" : "ChatGPT" }
     let allowLogin: Bool
     let canSeek: Bool
     let onSeek: (Double) -> Void
@@ -81,11 +84,14 @@ struct AssistantPanel: View {
     private let onAccept: ((AssistantWording, UUID) -> Bool)?
 
     init(lines: [TranscriptLine], time: Double, recordingDuration: Double? = nil,
-         startWithWording: Bool = false, allowLogin: Bool = true,
+         startWithWording: Bool = false, jevAt: Double? = nil, allowLogin: Bool = true,
          canSeek: Bool = true, onSeek: @escaping (Double) -> Void,
          events: [MotionEvent] = [], voice: [VoicePoint] = [], milestones: [Milestone] = [],
          live: Bool = false, revision: UUID? = nil, onAccept: ((AssistantWording, UUID) -> Bool)? = nil) {
         self.revision = revision
+        _jevSource = State(initialValue: revision ?? UUID())
+        _jev = State(initialValue: jevAt != nil)
+        jevFocus = jevAt ?? time
         self.onAccept = onAccept
         self.events = events
         self.voice = voice
@@ -181,7 +187,12 @@ struct AssistantPanel: View {
         // Keep preview and consent in the same view lifetime as the selection.
         // A separate sheet can capture the old draft before SwiftUI re-renders.
         VStack(spacing: 0) {
-            if let current = previewed {
+            if jev && !sourceChanged {
+                JevPanel(lines: snapshot, through: window.duration ?? window.playhead, focus: jevFocus,
+                         source: jevSource, live: live, canSeek: canSeek, onSeek: onSeek) {
+                    jev = false
+                }
+            } else if let current = previewed {
                 reviewRequest(current)
             } else {
                 editor
@@ -189,7 +200,7 @@ struct AssistantPanel: View {
         }
         .padding(20).frame(width: 864, height: 610).background(HUDStyle.panel).tint(HUDStyle.aqua)
         .task(id: engine) {
-            guard !local, !device else { return }
+            guard !jev, !local, !device, !sourceChanged else { return }
             do {
                 try await loadProfiles()
                 if profile?.connected == true { run("Loading models") { try await loadModels() } }
@@ -201,6 +212,7 @@ struct AssistantPanel: View {
             if !live {
                 stop()
                 sourceChanged = true
+                jev = false
                 message = "The transcript changed. Reopen Ask AI to select current turns."
             }
         }
@@ -222,13 +234,15 @@ struct AssistantPanel: View {
                     invalidateSelection()
                     showSignals = false
                     models = []
+                    if next == "Jev" { jev = true; return }
                     device = next == "Mac"
                     if !device { local = next == "Server" }
                 })) {
                     Text("ChatGPT").tag("ChatGPT")
                     Text("On Mac").tag("Mac")
                     Text("Local server").tag("Server")
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 268).disabled(busy && !loadingModels)
+                    Text("Jev").tag("Jev")
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 314).disabled((busy && !loadingModels) || sourceChanged)
                     .accessibilityIdentifier("assistant.provider")
                 Spacer()
                 if busy {
@@ -703,7 +717,7 @@ struct AssistantPanel: View {
         let requested = account
         let catalog = try await AssistantClient.live.models(id: requested)
         try Task.checkCancellation()
-        guard !device, !local, requested == account, !catalog.isEmpty else { return }
+        guard !jev, !device, !local, requested == account, !catalog.isEmpty else { return }
         models = catalog
         if !catalog.contains(where: { $0.id == modelID }) { modelID = catalog[0].id }
         validateEffort()

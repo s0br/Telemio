@@ -128,6 +128,35 @@ For ChatGPT or a local server, select captions and optionally include measured s
 
 For wording suggestions, choose **Reactions → Review wording on Mac** or **Ask AI → Wording**. Select the relevant transcript lines. A topic is optional on the Mac and required for the other providers. Use a term that appears in the captions. Inspect the provider, model, reasoning choice and outgoing request. Changing the request invalidates approval. A returned suggestion must cite a selected turn and quote it exactly. Check that the interpretation fits, then accept it separately. A failed or cancelled request leaves local playback and existing annotations available.
 
+## Jev sales review
+
+**Use Jev for one turn at a time.** Use Ask AI’s other providers for free-form writing or long meeting summaries. Jev returns a choice from a short list. Telemio supplies the follow-up question locally.
+
+1. Open a captioned recording. From **Sales coach**, right-click a moment and choose **Review words near this moment with Jev**. The **Jev** button starts near the playhead. **Ask AI → Jev** opens the same review. Live review uses a snapshot of completed captions from the last 30 seconds.
+2. Check the selected words. **Preview prompt** works without an account or network request. Add the previous and next caption only when you need context, for example to see which proposal “Yes, that works” refers to. Check for identifying information in the words.
+3. Open **Settings → Jev**. Create a key in the [TypeSafe console](https://console.typesafe.ai), paste just the key, enable manual reviews and save. Saving makes no API call. Replace it by saving a new key, or choose **Remove key** to delete the local copy and disable Jev. Revoke the key separately at TypeSafe if needed.
+4. Choose **Review request…** to see the exact JSON and the estimated reservation. Check permission and select **Send once to Jev**. A cached result appears without another request. Return to the timestamp to verify the words.
+
+### How the prompt works
+
+Each request sends one target and up to two neighboring turns in a shared text state. The [Choice questions](https://docs.typesafe.ai/primitives/choice) distinguish the target’s words from context. The model can choose “unclear” for each question.
+
+| Question | Example | What to check |
+| --- | --- | --- |
+| Sales exchange | “How much does it cost?” vs. “That exceeds our budget.” | A request for information and an objection merit different follow-ups. |
+| Topic | “Legal needs to review the terms.” | Check whether approval, timing or another requirement is explicit. |
+| Stated reaction, optional | “I’m concerned about migration.” | The selected speaker must describe their own reaction. Jev and the local wording check must agree. |
+
+The app withholds weak choices. Display thresholds of 0.75 for sales and topic and 0.85 for reaction are initial review settings in code, without a measured accuracy guarantee. No automatic assignment to a face, saved annotation, goal completion or deal status follows from a result.
+
+### Usage limits
+
+- **No background requests.** Loading, indexing, scrubbing, playback, key changes and previews cost no Jev calls. A reviewed request batches all questions. The app makes no automatic retry or provider fallback.
+- **Local caps.** The defaults allow 10 attempts per UTC day and reserve up to 100,000 input tokens per UTC month. The ledger is shared by Telemio builds and keys under the same macOS user. Changing keys or removing one preserves usage. The caps cannot control other apps, devices or the provider’s invoice.
+- **Accounting.** The body is limited to 8,192 bytes. Each caption is limited to 2,048 UTF-8 bytes. Oversize input is rejected. Before sending, the app reserves the JSON byte count plus 512 tokens as a conservative estimate. A valid reply replaces the reservation with TypeSafe’s input token count. Actual usage can differ from the estimate. Unconfirmed requests keep their reservation through month end.
+- **Reuse.** Telemio holds up to 64 results in memory. Identical request bytes within the same transcript revision and settings can reuse a result. Changing captions, options or settings, or restarting the app, can require another call.
+- **Example.** At the published [TypeSafe price](https://typesafe.ai/pricing) of $0.042 per million input tokens, 100,000 reported tokens cost about $0.0042. Output tokens are currently free. Check your console for account-wide usage and current pricing.
+
 ## Storage
 
 New installations start with unencrypted reviews at `~/Library/Application Support/Telemio/reviews.json`. If you upgrade from LieToMe, Telemio uses the existing reviews file in place until a Telemio archive exists. Titles, notes, bookmarks, outcome, verified action details, turn references and milestone labels can be sensitive. Automatic quote text, frames and audio stay out of that file. **Saved reviews → Local history privacy** lets you protect reviews and saved searches independently using this Mac’s Keychain. Choose **Encrypt**, check the new data, then choose **Remove original** to clean up the old plaintext. The original remains until you take that separate step. There is no automatic recovery if the key is lost. Saved participant annotations have a separate encrypted store. Exported transcripts and snapshots are unencrypted. A snapshot includes the video frame and source name. Check it before sharing.

@@ -61,7 +61,7 @@ ReviewStore SavedSearchStore SourceIdentity TranscriptParser
 """.split(),
     "Sources/Telemio/Assistant": """
 AssistantApproval AssistantClient DeviceAssistant AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
-LocalModel
+JevClient JevReview JevPanel LocalModel
 """.split(),
     "Sources/Telemio/Coaching": """
 ConversationCoach
@@ -72,7 +72,7 @@ AudioAudit AudioReader ConversionProcess FFmpegAudio FFmpegVideo FrameExport Liv
 LiveSource PlaybackAudio RollingReplay VideoReader WebMImport
 """.split(),
     "Sources/Telemio/UI": """
-ReplayRail ParticipantOverlay ReviewSettings
+ReplayRail ParticipantOverlay ReviewSettings JevSettings
 CorrelationPanel FaceHUD FacialSignals HUDLayout IntervalControls LiveParticipantCrop
 ManualSpeakerLink MomentExplorer MomentumStrip ParticipantDetail ParticipantTimeline ReactionEditor
 ReactionLane ReviewTimeline RollingReplayView SavedSearchMenu SignalStrip SourceChooser
@@ -89,7 +89,7 @@ GoalEvidenceRegressionTests HUDLayoutTests HUDTests HardwareTimingTests Inspecto
 IntegrationCoverageTests KinematicTests LiveContractTests LiveHardwareOptimizationTests
 LiveLifecycleTests LiveMetricsTests LiveSourceTests LiveTranscriberTests LocalModelTests
 LocalTranscriberTests MediaTests MeetingsFixtureTests MomentExplorerTests MotionTests
-AssistantReviewTests FocusAndSceneReviewTests HistoryProtectionReviewTests TranscriptEdgeReviewTests
+AssistantReviewTests JevTests FocusAndSceneReviewTests HistoryProtectionReviewTests TranscriptEdgeReviewTests
 MotionTimingTests ParticipantDetailTests ParticipantHistoryTests PerformancePipelineTests
 PlanA1Tests PlanA2Tests PlanA3Tests PlanA4Tests PlanA5Tests PlanB1Tests PlanB2Tests PlanB3Tests
 PlanB4Tests PlanB5Tests PlanC1Tests PlanC2Tests PlanC3Tests PlanC4Tests PlanC5Tests PlanD1Tests

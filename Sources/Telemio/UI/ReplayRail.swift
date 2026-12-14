@@ -85,6 +85,12 @@ struct ReplayRail: View {
                 }
                 Spacer()
                 if !preview {
+                    if coaching && !showWords && !s.lines.isEmpty && !s.liveEnded {
+                        Button("Jev") { s.choose(.assistant, jevAt: s.time) }
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(HUDStyle.aqua)
+                            .deskControl("coach.jev", "Review this turn with Jev")
+                            .help("Review the words near the playhead with Jev")
+                    }
                     Button { showWords.toggle() } label: {
                         Label(showWords ? "Timeline" : "Reactions", systemImage: showWords ? "list.bullet" : "quote.bubble")
                             .font(.system(size:12,weight:.semibold)).foregroundStyle(HUDStyle.aqua)
@@ -272,6 +278,11 @@ struct ReplayRail: View {
                 .overlay(alignment:.top) { Rectangle().fill(.white.opacity(0.08)).frame(height:1) }.contentShape(Rectangle())
         }.buttonStyle(.plain).allowsHitTesting(s.mode == .recording).accessibilityIdentifier("moment.replay." + cue.id)
             .accessibilityLabel((s.mode == .recording ? "Replay " : "") + cue.title + " at " + HUDTime.precise(cue.start) + ". " + cue.detail + " " + (cue.suggestion ?? ""))
+            .contextMenu {
+                if !preview && coaching && !s.lines.isEmpty && s.mode == .recording {
+                    Button("Review words near this moment with Jev") { s.choose(.assistant, jevAt: cue.start) }
+                }
+            }
             .help(cue.traceDetail ?? (s.mode == .recording ? "Play once with up to 2.5 seconds on either side" : "From live captions"))
     }
 }
