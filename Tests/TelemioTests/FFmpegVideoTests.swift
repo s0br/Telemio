@@ -81,3 +81,13 @@ final class FFmpegVideoTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 }
+
+extension FFmpegVideoTests {
+    func testPacketAndPlayerAgreeAtExactSeekBoundary() throws {
+        var parser = FFmpegVideo.Header()
+        _ = try parser.parse("#tb 0: 1/12800")
+        _ = try parser.parse("#dimensions 0: 2x2")
+        XCTAssertEqual(try parser.parse("0,0,17920,512,16,0"), 1.4)
+        XCTAssertEqual(try parser.parse("0,0,17921,512,16,0"), 17921.0 / 12800)
+    }
+}

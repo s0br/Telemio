@@ -13,6 +13,8 @@ enum AssistantError: String, LocalizedError {
     case limit = "Request limit reached. Check your ChatGPT usage."
     case request = "OpenAI declined the request. Try another model or reasoning level."
     case response = "OpenAI didn’t return a complete answer."
+    case citation = "The answer referred to evidence outside your selection. No reference was opened."
+    case wording = "The model did not return verifiable wording for the selected turns and topic. Nothing was added."
     case context = "Select a shorter excerpt and a question to continue."
     var errorDescription: String? { rawValue }
 }

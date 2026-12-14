@@ -4,6 +4,7 @@ import Vision
 final class CaptionReader {
     private let request = VNRecognizeTextRequest()
     private var previous = ""
+    private(set) var cleared = false
 
     init() {
         request.recognitionLevel = .fast
@@ -15,11 +16,13 @@ final class CaptionReader {
 
     func read(_ buffer: CVPixelBuffer) throws -> String? {
         try VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request])
-        let lines = (request.results ?? []).compactMap { observation -> Line? in
+        guard let observations = request.results else { cleared = false; return nil }
+        let lines = observations.compactMap { observation -> Line? in
             guard let candidate = observation.topCandidates(1).first else { return nil }
             return Line(text: candidate.string, box: observation.boundingBox, confidence: candidate.confidence)
         }
-        return draft(from: lines)
+        // An unreadable observation is not evidence that the caption vanished.
+        return draft(from: lines, blank: observations.isEmpty)
     }
 
     struct Line {
@@ -37,7 +40,12 @@ final class CaptionReader {
         "brow height", "eye opening", "mouth opening", "no milestones yet"
     ]
 
-    func draft(from lines: [Line]) -> String? {
+    func draft(from lines: [Line], blank: Bool? = nil) -> String? {
+        cleared = blank ?? lines.isEmpty
+        if cleared {
+            previous = ""
+            return nil
+        }
         // Skip short tile labels and peripheral UI. Keep at most the last two
         // adjacent lines in one column, without assigning the text to a speaker.
         let candidates = lines.filter { line in
@@ -61,7 +69,14 @@ final class CaptionReader {
         let words = quote.split(whereSeparator: \.isWhitespace)
         guard words.count >= 3 else { return nil }
         let clean = words.joined(separator: " ")
-        let key = clean.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        // OCR often changes a comma, a curly apostrophe or spacing on a
+        // static caption. Compare normalized tokens, preserving the original draft.
+        let key = words.map {
+            String($0).lowercased()
+                .replacingOccurrences(of: "’", with: "'")
+                .trimmingCharacters(in: .punctuationCharacters)
+        }.filter { !$0.isEmpty }.joined(separator: " ")
+        guard !key.isEmpty else { return nil }
         guard previous != key, !previous.hasSuffix(" " + key) else { return nil }
         previous = key
         return clean

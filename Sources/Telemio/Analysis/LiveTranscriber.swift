@@ -24,6 +24,8 @@ final class LiveTranscriber: @unchecked Sendable {
     private var window = Window()
     private var pending: [Packet] = []
     private var pendingFrames = 0
+    private var inputOrder = InputOrder()
+    private var onFinished: (@MainActor () -> Void)?
 
     @MainActor
     static func start(onLines: @escaping Lines, onError: @escaping Message,
@@ -39,10 +41,12 @@ final class LiveTranscriber: @unchecked Sendable {
         guard status == .authorized else { throw LocalTranscriber.Failure.denied }
         let locale = Locale.current
         guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.locale.language.languageCode == locale.language.languageCode,
-              recognizer.supportsOnDeviceRecognition else { throw LocalTranscriber.Failure.unsupported }
-        guard recognizer.isAvailable,
-              let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
+              let language = locale.language.languageCode,
+              recognizer.locale.language.languageCode == language else { throw LocalTranscriber.Failure.unsupported }
+        try LocalTranscriber.requireLocalSpeech(authorized: status == .authorized,
+                                               supported: recognizer.supportsOnDeviceRecognition,
+                                               available: recognizer.isAvailable)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
             throw LocalTranscriber.Failure.unavailable
         }
         return LiveTranscriber(recognizer, format, onLines, onError, onDraft)
@@ -65,21 +69,49 @@ final class LiveTranscriber: @unchecked Sendable {
     func feed(_ samples: [Float], at time: Double) {
         guard let packet = Packet(samples, at: time) else { return }
         worker.sync {
-            guard !stopped, !cancelled else { return }
+            guard !stopped, !cancelled, inputOrder.admit(packet) else { return }
             consume(packet)
+        }
+    }
+
+    /// Duplicate callbacks during a request handoff must never enqueue the
+    /// same audio twice. A forward jump is still a real gap for Window.
+    /// A source replacement gets a new transcriber and a fresh media clock.
+    struct InputOrder {
+        private var last = -Double.infinity
+        mutating func admit(_ packet: Packet) -> Bool {
+            guard packet.time > last else { return false }
+            last = packet.time
+            return true
         }
     }
 
     /// Flush the final utterance without blocking capture shutdown. Keep this
     /// instance alive until leaving the review to receive any final callbacks.
-    func finish() {
+    func finish(_ completion: @escaping @MainActor () -> Void) {
         worker.async { [self] in
             stopped = true
+            onFinished = completion
             endUtterance()
+            publishCompletionIfDrained()
         }
     }
 
-    func cancel() { worker.async { [self] in invalidate() } }
+    /// Same serial worker and main-queue FIFO as onLines, including the
+    /// last buffered utterance. Silence and failed recognition must release
+    /// the save barrier too.
+    private func publishCompletionIfDrained() {
+        guard stopped, request == nil, pending.isEmpty, let callback = onFinished else { return }
+        onFinished = nil
+        DispatchQueue.main.async { callback() }
+    }
+
+    func cancel() {
+        worker.async { [self] in
+            onFinished = nil
+            invalidate()
+        }
+    }
 
     private func invalidate() {
         cancelled = true
@@ -97,6 +129,7 @@ final class LiveTranscriber: @unchecked Sendable {
             onDraft("")
             onError(message)
         }
+        publishCompletionIfDrained()
     }
 
     struct Packet {
@@ -246,6 +279,18 @@ final class LiveTranscriber: @unchecked Sendable {
         pending = []
         pendingFrames = 0
         for packet in buffered { consume(packet) }
-        if stopped { endUtterance() }
+        if stopped {
+            endUtterance()
+            publishCompletionIfDrained()
+        }
     }
 }
+
+/// Narrow boundary for testing delayed recognition without access to a mic,
+/// audio stream, Speech permissions, or platform recognizer.
+protocol LiveSpeechTask: AnyObject, Sendable {
+    func feed(_ samples: [Float], at time: Double)
+    func finish(_ completion: @escaping @MainActor () -> Void)
+    func cancel()
+}
+extension LiveTranscriber: LiveSpeechTask {}

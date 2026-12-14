@@ -3,10 +3,11 @@ import Foundation
 /// English transcript rules. Levels describe the latest explicit evidence,
 /// not a probability of closing. No video features enter this calculation.
 enum MeetingCoach {
-    static let goals = ["Agree a next step", "Qualify budget", "Start a pilot", "Reach a decision"]
+    static let goals = GoalRule.allCases.map(\.rawValue)
 
     static func snapshot(lines: [TranscriptLine], at time: Double, goal: String,
-                         mySpeaker: String?, sellers: Set<String> = [], buyers: Set<String>? = nil) -> CoachSnapshot {
+                         mySpeaker: String?, sellers: Set<String> = [], buyers: Set<String>? = nil,
+                         criterion: GoalCriterion? = nil) -> CoachSnapshot {
         let me = mySpeaker.flatMap(speakerID)
         var team = Set(sellers.compactMap(speakerID))
         if let me { team.insert(me) }
@@ -37,16 +38,46 @@ enum MeetingCoach {
                 continue
             }
             durations[who, default: 0] += line.end - line.start
-            guard let signal = progress.observe(line, seller: team.contains(who)) else { continue }
-            progress.record(signal)
-            result.milestones.append(Milestone(time: line.end, label: signal.rawValue,
-                                               evidence: "\(line.speaker): “\(line.text)”", level: signal.level))
+            let seller = team.contains(who)
+            let signal = progress.observe(line, seller: seller)
+            if let signal { progress.record(signal) }
+            if let item = progress.commitment, signal != nil, item.evidence.last == SalesAnchor(line) {
+                progress.ledger.record(item, buyer: seller ? progress.responsibleSpeaker : who,
+                                       seller: seller ? who : progress.sellerOffer?.speaker)
+            } else if case .acceptance(let offer, _) = progress.pending?.reply {
+                progress.ledger.record(offer, buyer: nil, seller: who)
+            }
+            if let criterion, !goals.contains(goal), criterion.matches(line, seller: seller, accepted: signal == .action || signal == .dated) {
+                result.criterionEvidence.append(SalesAnchor(line))
+            }
+            guard let signal else { continue }
+            let turn = SalesAnchor(line)
+            func mark(_ value: Signal) -> Milestone {
+                Milestone(time: line.end, label: value.rawValue,
+                          evidence: "\(line.speaker): “\(line.text)”", level: value.level, turn: turn)
+            }
+            result.milestones.append(mark(signal))
+            // One turn may state both. A blocker, question or hypothetical
+            // takes precedence and cannot be promoted by this secondary rule.
+            if signal == .need, interest(normalize(line.text)) {
+                result.milestones.append(mark(.interest))
+            }
         }
         if let me, let own = durations[me] {
             result.talkShare = own / durations.values.reduce(0, +)
         }
         if skipped { result.flags.append("Unassigned speech excluded.") }
-        result.commitment = progress.candidate(for: goal)
+        result.actions = progress.ledger.actions
+        result.commitment = progress.ledger.current(progress.candidate(for: goal))
+        if progress.conflict { result.flags.append("Conflicting replies. Review the speakers and action.") }
+        if criterion != nil && !MeetingCoach.goals.contains(goal) {
+            result.hasCounterparty = durations.keys.contains { !team.contains($0) }
+            let matches = Set(result.criterionEvidence)
+            result.commitment = result.actions.last { $0.evidence.contains(where: matches.contains) }
+            result.status = matches.isEmpty ? "Evidence pending" : "Evidence to review"
+            result.prompt = matches.isEmpty ? "Which words would confirm this goal?" : "Check the matched turns before confirming a result."
+            return result
+        }
         guard durations.keys.contains(where: { !team.contains($0) }) else {
             result.status = clients?.isEmpty == true ? "Choose the buyer side" : "Awaiting buyer speech"
             if progress.commitment?.stage == .proposed {
@@ -80,9 +111,11 @@ enum MeetingCoach {
 
     private enum Signal: String {
         case withdrawn = "Buyer declined or paused"
+        case sellerWithdrawal = "Seller withdrew a step"
         case budgetBlock = "Budget objection"
         case blocker = "Buyer raised a concern"
-        case interest = "Buyer need or interest"
+        case need = "Buyer stated a need"
+        case interest = "Buyer expressed interest"
         case pricing = "Pricing question"
         case budget = "Buyer stated a budget"
         case pilot = "Pilot requested"
@@ -95,8 +128,8 @@ enum MeetingCoach {
 
         var level: Int {
             switch self {
-            case .withdrawn, .budgetBlock, .blocker, .conditional: return 0
-            case .interest: return 1
+            case .withdrawn, .sellerWithdrawal, .budgetBlock, .blocker, .conditional: return 0
+            case .need, .interest: return 1
             case .pricing, .budget, .pilot, .proposal, .offer: return 2
             case .decision, .action: return 3
             case .dated: return 4
@@ -131,6 +164,7 @@ enum MeetingCoach {
         if pricingQuestion(text) { return .pricing }
         if decision(text) { return .decision }
         if budget(text) { return .budget }
+        if need(text) { return .need }
         if interest(text) { return .interest }
         return nil
     }
@@ -139,14 +173,19 @@ enum MeetingCoach {
     private struct Progress {
         enum Reply {
             case acceptance(SalesCommitment, SalesAction)
+            case sellerConfirmation(SalesCommitment)
             case deadline(SalesCommitment, String)
         }
+        var ledger = ActionLedger()
+        var conflict = false
+        var simultaneous = false
         var pending: (end: Double, reply: Reply)?
         var canAmend = false
         var commitment: SalesCommitment?
         var pilotCommitment: SalesCommitment?
         var pilotAction = false
         var responsibleSpeaker: String?
+        var sellerOffer: (speaker: String, action: SalesAction)?
         var last: Signal?
         var budgetKnown = false
         var decisionMade = false
@@ -158,8 +197,33 @@ enum MeetingCoach {
             return commitment
         }
 
+        /// Restrict a short correction to the owner of the immediately preceding action.
+        /// Changing a shared date reopens the proposal until the other side agrees.
+        mutating func amend(_ line: TranscriptLine, seller: Bool) -> Signal? {
+            guard var current = commitment, current.stage == .accepted,
+                  let who = speakerID(line.speaker) else { return nil }
+            let joint = sellerOffer?.action.actor == .joint
+            if seller {
+                guard let offer = sellerOffer, who == offer.speaker, offer.action.actor != .buyer else { return nil }
+            } else {
+                guard who == responsibleSpeaker,
+                      joint || sellerOffer == nil || sellerOffer?.action.actor == .buyer else { return nil }
+            }
+            guard !current.deadline.isEmpty, let date = SalesAction.correctedDate(line.text, replacing: current.deadline),
+                  normalize(current.deadline) != normalize(date) else { return nil }
+            current.deadline = date
+            current.evidence.append(SalesAnchor(line))
+            if joint, let offer = sellerOffer {
+                current.stage = .proposed
+                pending = (line.end, seller ? .acceptance(current, offer.action) : .sellerConfirmation(current))
+            }
+            commitment = current
+            return joint ? (seller ? .offer : .proposal) : .dated
+        }
+
         mutating func observe(_ line: TranscriptLine, seller: Bool) -> Signal? {
             let text = normalize(line.text)
+            simultaneous = false
             // A reply must be adjacent and close to its prompt. Overlapping
             // speech cannot prove a listener heard a complete proposal.
             let reply = pending.flatMap { (0...30).contains(line.start - $0.end) ? $0.reply : nil }
@@ -168,9 +232,32 @@ enum MeetingCoach {
                 (0...30).contains(line.start - $0.end)
             } == true
             canAmend = false
+            if let retraction = SalesAction.retractedAction(line.text), let who = speakerID(line.speaker) {
+                guard var prior = ledger.withdrawal(retraction, who: who, seller: seller),
+                      let last = prior.evidence.last, last.end <= line.start else { return nil }
+                prior.stage = .declined
+                prior.deadline = ""
+                prior.owner = ""
+                prior.evidence.append(SalesAnchor(line))
+                commitment = prior
+                pilotAction = retraction.pilot
+                if pilotAction { pilotCommitment = prior }
+                responsibleSpeaker = nil
+                sellerOffer = nil
+                return seller ? .sellerWithdrawal : .withdrawn
+            }
+            if adjacent, let change = amend(line, seller: seller) { return change }
             if seller {
+                if case .sellerConfirmation(var current) = reply,
+                   sellerOffer?.speaker == speakerID(line.speaker), accepts(text) {
+                    current.stage = .accepted
+                    current.evidence.append(SalesAnchor(line))
+                    commitment = current
+                    return .dated
+                }
                 if adjacent, askDate(text), var current = commitment, current.deadline.isEmpty,
-                   current.stage == .accepted, let responsibleSpeaker {
+                   current.stage == .accepted, let responsibleSpeaker,
+                   sellerOffer == nil || sellerOffer?.action.actor == .buyer {
                     current.evidence.append(SalesAnchor(line))
                     pending = (line.end, .deadline(current, responsibleSpeaker))
                     return nil
@@ -178,7 +265,9 @@ enum MeetingCoach {
                 if let question = text.firstIndex(of: "?"), question != text.index(before: text.endIndex) {
                     return nil
                 }
-                guard !uncertain(text), let offer = SalesAction.parse(line.text) else { return nil }
+                guard !uncertain(text), !dependency(text), let offer = SalesAction.parse(line.text),
+                      let who = speakerID(line.speaker) else { return nil }
+                sellerOffer = (who, offer)
                 let candidate = offer.candidate(from: line, seller: true)
                 pending = (line.end, .acceptance(candidate, offer))
                 // A seller promising to do something is not evidence of a buyer decision.
@@ -190,8 +279,27 @@ enum MeetingCoach {
             }
 
             let signal = classify(text)
+            if dependency(text), !text.contains("?"), signal != .withdrawn, signal != .budgetBlock,
+               let action = SalesAction.parse(line.text), !action.proposal {
+                var candidate = action.candidate(from: line, seller: false)
+                candidate.stage = .conditional
+                commitment = candidate
+                pilotAction = action.pilot
+                if pilotAction { pilotCommitment = candidate }
+                responsibleSpeaker = nil
+                sellerOffer = nil
+                return .conditional
+            }
+            if let responsibleSpeaker, speakerID(line.speaker) != responsibleSpeaker,
+               reply == nil, (signal == .withdrawn || signal == .blocker || signal == .budgetBlock ||
+                              (adjacent && (reject(text) || qualify(text)))) {
+                conflict = true
+                ledger.dispute(commitment, at: SalesAnchor(line))
+                commitment = ledger.current(commitment)
+                return nil
+            }
             if signal == .withdrawn || signal == .blocker || signal == .budgetBlock ||
-                (!text.contains("?") && (reject(text) || qualify(text)) &&
+                (!text.contains("?") && (reject(text) || qualify(text) || dependency(text)) &&
                  (reply != nil || adjacent)) {
                 let declined = signal == .withdrawn || reject(text)
                 var current = commitment ?? SalesCommitment()
@@ -203,10 +311,11 @@ enum MeetingCoach {
                 current.evidence.append(SalesAnchor(line))
                 if declined { current.deadline = ""; current.owner = "" }
                 commitment = current
-                pilotCommitment = pilotAction ? current : nil
+                if pilotAction { pilotCommitment = current }
                 responsibleSpeaker = nil
                 return declined ? .withdrawn : (signal ?? .conditional)
             }
+            if dependency(text) { return nil }
             if signal == .pilot {
                 // Requesting a trial doesn't establish a responsible person.
                 commitment = SalesCommitment(stage: .proposed, action: "Start pilot",
@@ -229,6 +338,9 @@ enum MeetingCoach {
                 commitment = candidate
                 pilotAction = offer.pilot
                 responsibleSpeaker = speakerID(line.speaker)
+                if !confirmed, offer.actor == .joint {
+                    pending = (line.end, .sellerConfirmation(candidate))
+                }
                 return confirmed ? .dated : .proposal
             }
             if text.contains("?"), !uncertain(text), let proposal = SalesAction.parse(line.text), proposal.proposal {
@@ -254,9 +366,28 @@ enum MeetingCoach {
                 responsibleSpeaker = speakerID(line.speaker)
                 return candidate.deadline.isEmpty ? .action : .dated
             }
+            let promises = SalesAction.concurrentPromises(line.text)
+            if promises.count > 1 {
+                simultaneous = true
+                sellerOffer = nil
+                responsibleSpeaker = speakerID(line.speaker)
+                for (index, action) in promises.enumerated() {
+                    var candidate = action.candidate(from: line, seller: false)
+                    candidate.segment = index == 0 ? nil : index
+                    ledger.record(candidate, buyer: responsibleSpeaker, seller: nil)
+                    commitment = candidate
+                    pilotAction = action.pilot
+                    if pilotAction {
+                        pilotCommitment = candidate
+                        pilot = candidate.deadline.isEmpty ? .action : .dated
+                    }
+                }
+                return promises.last?.deadline.isEmpty == true ? .action : .dated
+            }
             let clauses = line.text.components(separatedBy: CharacterSet(charactersIn: ".!;"))
             if let action = SalesAction.parse(line.text) ?? clauses.reversed().compactMap(SalesAction.parse).first {
                 let candidate = action.candidate(from: line, seller: false)
+                sellerOffer = nil
                 commitment = candidate
                 pilotAction = action.pilot
                 responsibleSpeaker = speakerID(line.speaker)
@@ -268,12 +399,18 @@ enum MeetingCoach {
 
         mutating func record(_ signal: Signal) {
             last = signal
-            canAmend = signal == .action || signal == .dated
+            canAmend = !simultaneous && (signal == .action || signal == .dated)
             switch signal {
+            case .sellerWithdrawal:
+                step = nil
+                if pilotAction {
+                    pilot = nil
+                    pilotCommitment = commitment
+                }
             case .withdrawn, .budgetBlock, .blocker, .conditional:
                 if signal == .withdrawn || signal == .budgetBlock { budgetKnown = false }
                 step = nil
-                pilot = nil
+                if pilotAction { pilot = nil }
                 decisionMade = false
             case .budget: budgetKnown = true
             case .decision: decisionMade = true
@@ -292,19 +429,25 @@ enum MeetingCoach {
                     pilot = signal
                     pilotCommitment = commitment
                 }
-            case .interest, .pricing: break
+            case .need, .interest, .pricing: break
             }
         }
 
         func guidance(goal: String) -> (status: String, prompt: String) {
+            let target = normalize(goal)
+            if pilotGoal(target), !pilotAction, let pilotCommitment, pilotCommitment.stage == .accepted {
+                return pilotCommitment.deadline.isEmpty
+                    ? ("Pilot date open", "When can we schedule the pilot kickoff?")
+                    : ("Pilot action dated", "What should the pilot demonstrate, and who will evaluate it?")
+            }
             switch last {
             case .withdrawn: return ("Buyer paused", "Would you prefer to stop here or revisit this later?")
+            case .sellerWithdrawal: return ("Seller withdrew a step", "What can we commit to instead?")
             case .budgetBlock: return ("Budget objection", "What cost or scope would fit your budget?")
             case .blocker: return ("Concern raised", "What would need to change to address that concern?")
             case .conditional: return ("Conditional", "What needs to happen before we can confirm this step?")
             default: break
             }
-            let target = normalize(goal)
             if budgetGoal(target) {
                 return budgetKnown
                     ? ("Budget stated", "Who approves spending within that budget?")
@@ -352,7 +495,8 @@ enum MeetingCoach {
             case .pricing: question = "Which scope should we price, and what range would work?"
             case .decision: question = "Who will act on that decision, and by when?"
             case .budget: question = "What scope would you prioritize within that budget?"
-            case .interest: question = "What would a successful outcome look like for your team?"
+            case .need: question = "What would a successful outcome look like for your team?"
+            case .interest: question = "What problem would you like to solve?"
             default: question = "What would make a next step worthwhile for you?"
             }
             return ("Next step open", question)
@@ -404,6 +548,9 @@ enum MeetingCoach {
     private static let qualify = Pattern(
         #"^(?:(?:actually|yes|sure|that works)[,.!]? )?(?:only if|provided|unless|if|subject to|maybe|it depends|pending|possibly|tentatively|assuming)"#,
         #"(?:yes|sure|that works|sounds good).{0,40} (?:but|if|unless|after approval|subject to)"#)
+    private static let dependency = Pattern(
+        #"as long as|subject to"#,
+        #"(?:after|once|upon) (?:we (?:get|have) |our )?(?:legal|security|procurement|finance|board|management|approval|sign.off)"#)
     private static let pilotRequest = Pattern(
         #"(?:can we|could we|may we|can you|could you|please|(?:i|we)(?:'d| would) like|(?:i|we) want) (?:to )?"# +
         #"(?:run |start |try |do |set up |schedule |arrange |offer |get |have )?(?:a |an |the )?"# +
@@ -419,9 +566,14 @@ enum MeetingCoach {
         #"(?:our|my|the) budget (?:is|of|for this is) (?:around |about |up to )?[$€£]?\d[\d,.]*[km]?"#,
         #"(?:our|my|the) budget (?:is |has been )?(?:approved|available)"#,
         #"(?:we|i) (?:have|allocated|budgeted) (?:a |an |the )?(?:approved )?(?:budget|funding|[$€£]?\d[\d,.]*[km]? (?:budget|available|allocated|to spend))"#)
+    private static let need = Pattern(
+        #"(?:i|we) (?:need|require|struggle with|have a problem)"#,
+        #"(?:we're|i'm|we are|i am) (?:looking for|struggling with)"#,
+        #"(?:our|my) (?:challenge|problem|priority|goal|requirement) is"#)
     private static let interest = Pattern(
-        #"(?:i|we) (?:need|want|are looking for|struggle with|have a problem)"#,
-        #"(?:we're|i'm|we are|i am) (?:interested|looking for|struggling)|our (?:challenge|problem|priority|goal) is"#)
+        #"(?:we're|i'm|we are|i am) (?:very |really |quite )?(?:interested|curious)"#,
+        #"(?:i|we)(?: want|'d like| would like) (?:to |a |an |the |more )"#,
+        #"(?:this|that|it) (?:interests (?:us|me)|sounds interesting)"#)
     private static let budgetGoal = Pattern("budget|pricing|cost|funding")
     private static let pilotGoal = Pattern("pilot|trial|proof of concept|poc")
     private static let decisionGoal = Pattern("decision|decide|approval|close|sign")

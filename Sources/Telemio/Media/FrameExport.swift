@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreMedia
 import CoreVideo
 import Foundation
 import ImageIO
@@ -13,6 +14,18 @@ enum FrameExport {
         case missing = "No video frame exists at or before this time."
         case bitmap = "Could not render the selected frame."
         var errorDescription: String? { rawValue }
+    }
+
+    // AV timestamps such as 6002/90000 are not integral multiples of 1/60000.
+    // Round an indexed target toward the start of its own display interval.
+    static func requestTime(_ seconds: Double, indexed: Bool) -> CMTime {
+        let scale = 600_000_000.0
+        let rounded = (seconds * scale).rounded(indexed ? .up : .down) / scale
+        return CMTime(seconds: rounded, preferredTimescale: 600_000_000)
+    }
+
+    static func matches(_ actual: Double, _ target: Double) -> Bool {
+        actual.isFinite && target.isFinite && abs(actual - target) <= max(1e-7, 4 * max(actual.ulp, target.ulp))
     }
 
     static func read(_ url: URL, at time: Double) async throws -> (image: CGImage, time: Double) {
@@ -35,7 +48,7 @@ enum FrameExport {
         return (try render(buffer, orientation: orientation), pts)
     }
 
-    private static func render(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) throws -> CGImage {
+    static func render(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) throws -> CGImage {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { throw Failure.bitmap }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }

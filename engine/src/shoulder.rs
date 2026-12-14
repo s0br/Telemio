@@ -14,6 +14,18 @@ pub struct Point {
     height: f64,
 }
 
+abi_layout!(
+    Point,
+    56,
+    time = 0,
+    left = 8,
+    right = 16,
+    x = 24,
+    width = 32,
+    head = 40,
+    height = 48
+);
+
 const CAPACITY: usize = 128;
 const MIN_POINTS: usize = 72;
 
@@ -78,6 +90,11 @@ fn estimate(samples: &[Point]) -> Option<f64> {
             if !(0.15..=0.65).contains(&(p.time - last.time))
                 || (p.left - last.left).abs().max((p.right - last.right).abs())
                     > first.height * 0.09
+                // A brief framing jump may be inside the absolute 25-second
+                // bounds. Do not let a returning camera inherit a prior phase.
+                || (p.x - last.x).abs() > first.width * 0.10
+                || (p.width - last.width).abs() > first.width * 0.11
+                || (p.height - last.height).abs() > first.height * 0.13
             {
                 return None;
             }
@@ -130,7 +147,9 @@ fn estimate(samples: &[Point]) -> Option<f64> {
     let split = rows.partition_point(|r| r.t < 0.);
     for part in [&rows[..split], &rows[split..]] {
         let power = part.iter().map(|r| r.movement.powi(2)).sum::<f64>();
-        if power < total * 0.25 || fit(part, rate).0 < power * 0.50 {
+        // A short interval of camera motion can disappear in the full-window fit.
+        let (periodic, common) = fit(part, rate);
+        if power < total * 0.25 || periodic < power * 0.50 || common > periodic * 0.36 {
             return None;
         }
     }
@@ -211,6 +230,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_common_motion_confined_to_either_half() {
+        for first in [true, false] {
+            let mut points = trace(15.);
+            for (i, p) in points.iter_mut().enumerate() {
+                if (i < 50) == first {
+                    p.head += 0.85 * 0.005 * ((p.time - 1200.) * TAU * 15. / 60.).sin();
+                }
+            }
+            assert!(rate(&points).is_nan());
+        }
+    }
+
+    #[test]
     fn no_rate_from_static_out_of_band_noise_or_nonstationary_motion() {
         for outside in [0., 6., 36.] {
             assert!(rate(&trace(outside)).is_nan());
@@ -229,6 +261,19 @@ mod tests {
         }
         assert!(rate(&noise).is_nan());
         assert!(rate(&switched).is_nan());
+    }
+
+    #[test]
+    fn rejects_single_frame_pans_and_scale_pulses_inside_global_bounds() {
+        for variant in 0..3 {
+            let mut points = trace(16.);
+            match variant {
+                0 => points[60].x += 0.03,
+                1 => points[60].width *= 1.13,
+                _ => points[60].height *= 0.84,
+            }
+            assert!(rate(&points).is_nan(), "variant {variant}");
+        }
     }
 
     #[test]

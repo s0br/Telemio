@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "steps": [
+    {"op":"open","value":"pattern","expect":{"mode":"recording","frames":50,"captions":4,"bookmarks":0}},
+    {"op":"relink","expect":{"mode":"recording"}},
+    {"op":"play","expect":{"playing":true}},
+    {"op":"pause","expect":{"playing":false}},
+    {"op":"seek","seconds":1.54,"expect":{"playhead":1.54,"framePTS":1.5,"reactions":[]}},
+    {"op":"select","index":0,"expect":{"selected":0}},
+    {"op":"search","value":"budget","expect":{"matches":1,"leadIn":1.5}},
+    {"op":"assign","index":0,"value":"Me","expect":{"role":"Me"}},
+    {"op":"assign","index":1,"value":"Buyer","expect":{"role":"Buyer","hasBuyer":true}},
+    {"op":"goal","value":"Agree a next step","expect":{"goal":"Agree a next step","hasBuyer":true}},
+    {"op":"correct","index":2,"expect":{"reactions":[]}},
+    {"op":"search","value":"pilot","expect":{"matches":1,"leadIn":1.5}},
+    {"op":"seek","seconds":3.5,"expect":{"framePTS":3.5,"reactions":["frustrated","interested"]}},
+    {"op":"react","value":"interested","expect":{"accepted":["interested"]}},
+    {"op":"loop","value":"interested","expect":{"loop":true,"wrapped":true}},
+    {"op":"pause","expect":{"loop":false,"playing":false}},
+    {"op":"seek","seconds":3.5,"expect":{"accepted":["interested"]}},
+    {"op":"save","expect":{"bookmarks":1}},
+    {"op":"reopen","expect":{"playhead":3.5,"bookmarks":1,"accepted":["interested"]}},
+    {"op":"replace","value":"alternate","expect":{"captions":0,"bookmarks":0,"reactions":[],"loop":false}},
+    {"op":"stop","expect":{"mode":"idle","playing":false,"selected":0}}
+  ]
+}

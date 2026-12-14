@@ -118,6 +118,18 @@ final class RollingReplayTests: XCTestCase {
         replay.stop()
     }
 
+    func testLateIncreasingPacketDoesNotRestartRetention() {
+        let clock = Clock()
+        let replay = RollingReplay(appAudio: true, microphone: false, clock: { clock.read() })
+        replay.appendAppAudio(Array(repeating: 0.5, count: 1600), at: 0)
+        clock.advance(14)
+        replay.appendAppAudio(Array(repeating: 0.25, count: 1600), at: 0.1)
+        XCTAssertEqual(replay.audio(.app, at: 0, count: 1), [0.5])
+        clock.advance(2)
+        XCTAssertEqual(replay.audio(.app, at: 0, count: 1), [0])
+        XCTAssertEqual(replay.audio(.app, at: 0.1, count: 1), [0])
+    }
+
     func testSeparateAudioOffsetsOverlappingPacketsGapsAndPruning() {
         let replay = RollingReplay(appAudio: true, microphone: true, clock: { 0 })
         let interval = 1.0 / Double(RollingReplay.sampleRate)

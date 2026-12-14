@@ -11,6 +11,15 @@ dist/Telemio.app/Contents/MacOS/Telemio --validate /path/to/video.mp4 /path/to/a
 
 The command prints a JSON report to standard output. It uses the recording analyzer and requests upper-body tracking when needed. It sends no data to a service and writes no media, annotations or results. To keep a report, redirect standard output to a local file you control.
 
+## Review wording and track links
+
+Use `--validate-wording TRANSCRIPT LABELS.json` for expressed wording. A reference contains `schemaVersion` 1, `labelProvenance` set to `independent_human_dual_blind` only when that review was actually performed, and `wording` rows with zero-based turn indices and label arrays. Empty arrays are reviewed negatives. An optional `accepted` array compares reviewer decisions separately. No internal emotional state is a reference label.
+
+Use `--validate-links REFERENCE.json OBSERVED.json` for anonymous timed links. Each file contains `schemaVersion` 1 and `links` rows with start and end seconds, epoch and positive call-local speaker and track numbers when known. The reference carries label provenance and a tolerance in seconds. Leave uncertain links unassigned. Report precision and coverage separately. A run without independent labels cannot establish real-world accuracy.
+
+For shoulder comparisons, optional `referenceTrace` samples on the reference window use source seconds and normalized midpoint y values. These describe visible motion only. Keep private reference streams and adjudication notes outside the published source.
+
+
 ## Annotation format
 
 The following numbers illustrate the file format. Replace them with independent observations from the same recording.
@@ -47,3 +56,32 @@ Precision is matched / predictions. Recall is matched / referenceCount. The repo
 `availableFrames` counts frames containing usable input for a category on at least one track. A box-only detector cannot support facial measurements. Unsupported categories carry the reference count and an explicit status without fabricated scores. When coverage is partial, misses outside the usable frames still count. Record coverage alongside accuracy. Inspect separate results for lighting changes, oblique views, small tiles, cuts and ordinary speech.
 
 The shoulder summary includes only windows with an actual estimate in its average absolute error. Report `shoulderWindowsMeasured` alongside the total number of requested windows. A single run cannot establish performance across devices or people.
+
+## Independent tile labels and review agreement
+
+For a grid, prefer a normalized tile over an internal track number. Coordinates start at the top left of the upright video. Use a tile on every event of the same category and omit `track`. The validator uses the displayed frame at onset, up to 150 ms old. Exactly one face must have at least 75% of its box inside the tile. A missing or ambiguous assignment marks that category `unmapped` and withholds its accuracy scores. Global cuts separate matching epochs. Track IDs are never reused in a scan.
+
+The optional `reviewers` object holds two independent blind annotations of the same subset. Use `events` for the final adjudicated decisions. Fix the subset, tolerance and conditions before looking at detections. Record the held-out call split and the adjudication process separately. This example illustrates the schema.
+
+```json
+{
+  "categories": ["blink"],
+  "events": [{"category":"blink","start":1.02,"tile":{"x":0,"y":0,"width":0.5,"height":1}}],
+  "reviewers": {
+    "first": [{"category":"blink","start":1.00,"tile":{"x":0,"y":0,"width":0.5,"height":1}}],
+    "second": [{"category":"blink","start":1.04,"tile":{"x":0,"y":0,"width":0.5,"height":1}}]
+  },
+  "conditions": [
+    {"kind":"speech","start":0,"end":2},
+    {"kind":"control","start":2,"end":4}
+  ]
+}
+```
+
+Reviewer agreement pairs each first-set onset with the earliest unused compatible second-set onset in tolerance. If the two reviewers used tiles, their intersection over union must reach 0.5. The onset F1 score is twice the match count divided by the combined label count. Empty sets on both sides or incompatible scope leave agreement undefined. Scores for the analyzer always use the adjudicated labels.
+
+Condition windows are sorted, non-overlapping and half open. Use `control`, `speech`, `laughter`, `drinking`, `partialFace`, `lowLight`, `smallTile`, `oblique`, `cameraMotion` or `cut`. An onset belongs to the window containing its start. Each window has separate coverage and one-to-one scores. A prediction and label on opposite sides of a boundary may match only in the full-call report.
+
+Each category now includes per-track visible, eligible and abstained frame counts, distinct associated pose samples and calibrated seconds. Seconds sum adjacent eligible measurements **per track**. Dropouts, long gaps and source cuts break continuity. Repeated poses add no time. Eligible minutes are calibrated seconds divided by 60. A zero time denominator leaves false positives per eligible minute undefined. The p50 and p95 onset errors use nearest ranks. Legacy explicitly declared negative controls still count false positives. Omitted categories are never treated as controls.
+
+Signal exports retain start, end and observed peak times. They add a temporary source epoch, typed event category, confirmation time and optional observed recovery. A held movement reports the strongest sample through confirmation. A complete blink or other return cycle is confirmed on its return frame. The full recording overview can navigate confirmed markers across the completed scan. Playhead-limited context excludes markers whose confirmation lies ahead of it.

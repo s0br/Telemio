@@ -6,6 +6,53 @@ import AVFoundation
 enum TelemioApp {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
+        if args.first == "--check-device" {
+            guard args.count <= 2, let pref = FaceDetector.ComputePreference(rawValue: args.dropFirst().first ?? "automatic")
+            else { exit(2) }
+            let report = MacCheck.run(preference: pref)
+            guard let data = try? JSONEncoder().encode(report) else { exit(1) }
+            print(String(decoding: data, as: UTF8.self))
+            exit(report.landmarks.count ?? 0 > 0 && report.shoulders.count ?? 0 > 0 ? 0 : 3)
+        }
+        if args.first == "--benchmark-pair" || args.first == "--metrics" {
+            Task { @MainActor in
+                let options = Array(args.dropFirst())
+                let cold = await MetricsCommand.run(options)
+                if args.first == "--metrics" { print(cold.json); exit(cold.code) }
+                guard cold.code == 0 else { print(cold.json); exit(cold.code) }
+                // A fresh Session in the same process retains framework caches only.
+                let warm = await MetricsCommand.run(options)
+                print(#"{"schemaVersion":1,"kind":"benchmark","cold":\#(cold.json),"warm":\#(warm.json)}"#)
+                exit(warm.code)
+            }
+            // AVPlayer callbacks and Session delivery require the main run loop.
+            while true { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)) }
+        }
+        if args.first == "--validate-captions" || args.first == "--validate-coaching" ||
+            args.first == "--validate-wording" || args.first == "--validate-links" {
+            do {
+                print(String(decoding: try TranscriptValidation.run(args), as: UTF8.self))
+                exit(0)
+            } catch {
+                print(#"{"schemaVersion":1,"kind":"validationError","error":"invalidOrUnsupportedInput"}"#)
+                exit(2)
+            }
+        }
+        if args.first == "--validate-voice" {
+            guard args.count == 3 else { print(#"{"kind":"voiceValidation","error":"arguments"}"#); exit(2) }
+            Task.detached {
+                do {
+                    let json = try await VoiceValidation.run(video: URL(fileURLWithPath: args[1]),
+                                                             annotations: URL(fileURLWithPath: args[2]))
+                    print(json)
+                    exit(0)
+                } catch {
+                    print(#"{"kind":"voiceValidation","error":"invalidLabelsOrUnavailableInput"}"#)
+                    exit(1)
+                }
+            }
+            dispatchMain()
+        }
         if args.count == 2 && args[0] == "--probe-timing" {
             let url = URL(fileURLWithPath: args[1])
             Task.detached {
@@ -32,7 +79,7 @@ enum TelemioApp {
                         + " pitchedWindows=\(pitched) meanHz=\(pitch)")
                     exit(0)
                 } catch {
-                    print("Timing check failed: \(error.localizedDescription)")
+                    print("Timing check failed. Check local audio and video tracks.")
                     exit(1)
                 }
             }
@@ -48,7 +95,8 @@ enum TelemioApp {
                     } else {
                         let captions = try args.count >= 3 ? TranscriptParser.parse(URL(fileURLWithPath: args[2])) : []
                         var points: [VoicePoint] = []
-                        try await VoiceScan.run(url) { points.append(contentsOf: $0) }
+                        let audit = AudioAudit()
+                        try await VoiceScan.run(url, audit: audit) { points.append(contentsOf: $0) }
                         guard let end = points.last?.time else { throw AudioReader.Failure.noAudio }
                         let report = AcousticReport.build(points: points, lines: captions, through: end)
                         if args.count >= 4 {
@@ -68,11 +116,12 @@ enum TelemioApp {
                         print(String(format: "through=%.3f", end)
                               + " windows=\(report.pointsCount) stableWindows=\(report.qualityWindows)"
                               + " turns=\(report.turns.count) moments=\(report.moments.count)"
-                              + " captions=\(captions.count) labeledSpeakers=\(report.speakers.count)")
+                              + " captions=\(captions.count) labeledSpeakers=\(report.speakers.count)"
+                              + audit.fields(for: points))
                     }
                     exit(0)
                 } catch {
-                    print(error.localizedDescription)
+                    print("Analysis or validation failed. Check local inputs and the output destination.")
                     exit(1)
                 }
             }
@@ -102,20 +151,32 @@ enum TelemioApp {
                     print("frames=\(count) maxFaces=\(faces) firstPeakAt=\(peakAt) boxesOnly=\(boxesOnly) movements=\(events) meanAnalysisMS=\(ms / Double(max(count,1))) elapsed=\(elapsed)")
                     exit(0)
                 } catch {
-                    print("Analysis failed: \(error.localizedDescription)")
+                    print("Analysis failed. Check the input format and local read access.")
                     exit(1)
                 }
             }
             dispatchMain()
         }
-        if args.first == "--snapshot" {
-            guard (4...5).contains(args.count), let instant = Double(args[2]), instant.isFinite, instant >= 0,
+        if args.first == "--snapshot" || args.first == "--snapshot-track" {
+            let focused = args.first == "--snapshot-track"
+            let count = focused ? 5 : 4
+            guard (count...(count + 1)).contains(args.count), let instant = Double(args[2]), instant.isFinite, instant >= 0,
                   args[3].lowercased().hasSuffix(".png") else { exit(2) }
             let input = URL(fileURLWithPath: args[1]), output = URL(fileURLWithPath: args[3])
             Task { @MainActor in
                 let session = Session(readHistory: false)
                 do {
-                    try await session.prepareExport(input, at: instant, captions: args.count == 5 ? URL(fileURLWithPath: args[4]) : nil)
+                    try await session.prepareExport(input, at: instant, captions: args.count > count ? URL(fileURLWithPath: args[count]) : nil)
+                    if focused {
+                        let faces = session.currentFrame?.faces ?? []
+                        let id = args[4] == "auto" ? faces.max { $0.box.width < $1.box.width }?.id : Int(args[4])
+                        guard let id, faces.contains(where: { $0.id == id }) else {
+                            print("The requested track is unavailable at this time.")
+                            session.shutdown()
+                            exit(3)
+                        }
+                        session.inspectTrack(id)
+                    }
                     let view = Desk(s: session, preview: true).frame(width: 1536, height: 1030)
                     let renderer = ImageRenderer(content: view)
                     renderer.scale = 1
@@ -123,11 +184,11 @@ enum TelemioApp {
                           let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
                     else { throw CocoaError(.fileWriteUnknown) }
                     try png.write(to: output, options: .withoutOverwriting)
-                    print("\(session.status)  ·  \(session.voice.points.count) audio windows  ·  frame at \(session.time) s")
+                    print("\(session.voice.points.count) audio windows  ·  frame at \(session.time) s")
                     session.shutdown()
                     exit(0)
                 } catch {
-                    print(error.localizedDescription)
+                    print("Snapshot failed. Check local inputs and choose a new PNG filename.")
                     exit(1)
                 }
             }
@@ -149,8 +210,32 @@ enum TelemioApp {
             session.shutdown()
             return
         }
+        #if DEBUG
+        if args.first == "--moment-take" {
+            Task { @MainActor in
+                do { try await ReviewTake.moments(args); exit(0) }
+                catch { print("Moment take stopped", error); exit(1) }
+            }
+            while true { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)) }
+        }
+        if args.first == "--review-take" {
+            Task { @MainActor in
+                do { try await ReviewTake.run(args); exit(0) }
+                catch { print("Native review take failed. Check timing, local inputs and output path."); exit(1) }
+            }
+            while true { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)) }
+        }
+        if args == ["--scenario"] {
+            Task { @MainActor in exit(await ScenarioDriver.run()) }
+            while true { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2)) }
+        }
+        let journey = WorkflowJourney.launchIfRequested(args)
+        #endif
         let application = NSApplication.shared
         let delegate = Desktop()
+        #if DEBUG
+        delegate.journey = journey
+        #endif
         application.setActivationPolicy(.regular)
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }
@@ -159,14 +244,26 @@ enum TelemioApp {
 
 @MainActor
 private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    #if DEBUG
+    var journey: WorkflowJourney?
+    #endif
     var desk: Session?
+    private var finder = FinderOpenQueue()
     var window: NSWindow?
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if journey == nil { Task.detached(priority: .utility) { PrivateWorkspace.recover() } }
+        let session = journey?.session ?? Session()
+        #else
+        Task.detached(priority: .utility) { PrivateWorkspace.recover() }
         let session = Session()
+        #endif
+        session.usePreferences(.standard)
         desk = session
         let commands = NSMenu()
         let menu = NSMenu()
         menu.addItem(withTitle: "About Telemio", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Hide Telemio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         menu.addItem(withTitle: "Quit Telemio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -204,9 +301,13 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-
+        #if DEBUG
+        if let journey { Task { await journey.finish(window) } }
+        #endif
+        for batch in finder.drain() { session.acceptDrop(batch) }
     }
 
+    @objc func showSettings() { if desk?.sheet == nil { desk?.choose(.settings) } }
     @objc func stopLive() { desk?.stopLive() }
     @objc func openFile() { if desk?.mode != .live, desk?.sheet == nil { desk?.openMovie() } }
     @objc func home() {
@@ -218,10 +319,10 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         desk.choose(.live)
     }
     func application(_ sender: NSApplication, open urls: [URL]) {
-        guard let url = urls.first, url.isFileURL, let desk, desk.sheet == nil, desk.mode != .live else { return }
-        let captions = urls.first { $0.isFileURL && ["srt", "vtt", "json"].contains($0.pathExtension.lowercased()) }
-        guard let movie = urls.first(where: { $0.isFileURL && $0 != captions }) else { return }
-        desk.openSource(movie, captions: captions)
+        #if DEBUG
+        guard journey == nil else { return }
+        #endif
+        for batch in finder.receive(urls, ready: desk != nil) { desk?.acceptDrop(batch) }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) { desk?.shutdown() }

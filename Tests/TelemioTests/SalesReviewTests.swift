@@ -4,6 +4,51 @@ import XCTest
 
 final class SalesReviewTests: XCTestCase {
     @MainActor
+    func testNoteAndHistoryEditsNeverConfirmAChangedTranscript() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = ReviewStore(directory: dir)
+        let turn = TranscriptLine(start: 1, end: 2, speaker: "Sam", text: "Send a quote")
+        let step = SalesCommitment(action: "Quote", evidence: [SalesAnchor(turn)], verified: true)
+        let saved = Review(sourceID: "call", title: "Call", commitment: step,
+                           transcriptDigest: SourceIdentity.transcript([turn]), additionalActions: [step])
+        try store.save(saved)
+        let s = Session(store: store)
+        defer { s.shutdown(); try? FileManager.default.removeItem(at: dir) }
+        s.load(Recording(title: "Call", url: dir.appendingPathComponent("clip.mov"),
+                         transcript: [turn], sourceID: saved.id))
+        s.goalsEnabled = false
+        s.lines = [turn, TranscriptLine(start: 2, end: 3, speaker: "Sam", text: "Wait")]
+        s.note = "Notes only"
+        s.save()
+        s.goalsEnabled = true
+        XCTAssertTrue(s.decisionNeedsReview)
+        XCTAssertTrue(s.additionalNeedsReview)
+        XCTAssertFalse(s.canShowSavedEvidence)
+        var edit = try XCTUnwrap(store.history().first)
+        XCTAssertEqual(edit.notes, "Notes only")
+        XCTAssertEqual(edit.transcriptDigest, saved.transcriptDigest)
+        XCTAssertEqual(edit.steps, saved.steps)
+        edit.notes = "Archive edit"
+        s.persist(edit)
+        XCTAssertTrue(s.decisionNeedsReview)
+        XCTAssertTrue(s.additionalNeedsReview)
+        XCTAssertFalse(s.canShowSavedEvidence)
+        XCTAssertEqual(try store.history().first?.transcriptDigest, saved.transcriptDigest)
+    }
+
+    func testBlankConfirmedActionsAreNotArchived() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ReviewStore(directory: dir)
+        let blank = SalesCommitment(action: " \n\t", verified: true)
+        try store.save(Review(sourceID: "call", title: "Call", commitment: blank, additionalActions: [blank]))
+        let saved = try XCTUnwrap(store.history().first)
+        XCTAssertTrue(saved.steps.isEmpty)
+        XCTAssertNil(saved.feedback)
+        XCTAssertTrue(saved.readyToSave)
+    }
+
+    @MainActor
     func testUnassignedAndPartialRemappingKeepStoredMilestones() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = ReviewStore(directory: dir)

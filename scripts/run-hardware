@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""Score one explicitly chosen hardware trial using redacted evidence. Never opens a capture device."""
+import argparse
+import json
+import math
+import statistics
+import sys
+import uuid
+from pathlib import Path
+
+MATRIX = json.loads(Path(__file__).with_name("hardware-matrix.json").read_text())
+LIMITS = MATRIX["criteria"]
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("invalid evidence")
+
+
+def integer(value, minimum=0):
+    require(type(value) is int and minimum <= value < 2**63)
+    return value
+
+
+def number(value):
+    require(type(value) in (float, int) and math.isfinite(value) and 0 <= value < 2**63)
+    return value
+
+
+def checked_id(value):
+    return str(uuid.UUID(value))
+
+
+def supported(case, os_major, architecture):
+    if architecture != MATRIX["architecture"] or os_major < MATRIX["os"]["minimum"]:
+        return "unsupportedPlatform"
+    if "mic" in case["features"] and os_major < MATRIX["os"]["microphoneMinimum"]:
+        return "microphoneRequiresMacOS15"
+    return None
+
+
+def rows(path):
+    # Accept NDJSON or a single formatted export. Never echo arbitrary fields,
+    # exception strings, file paths or the contents of malformed input.
+    if str(path) == "-":
+        stream = sys.stdin.buffer
+    else:
+        require(path.is_file())
+        stream = path.open("rb")
+    try:
+        first = stream.readline(65537)
+        require(first and len(first) <= 65536)
+        if first.strip() == b"{":
+            yield json.loads(first + stream.read(65536))
+            return
+        for index in range(7203):
+            if not first:
+                return
+            require(len(first) <= 65536)
+            yield json.loads(first)
+            first = stream.readline(65537)
+        require(not first)
+    finally:
+        if stream is not sys.stdin.buffer:
+            stream.close()
+
+
+def split_runs(stream, manual):
+    sessions = []
+    active = []
+    for row in stream:
+        require(row["schemaVersion"] == 1 and len(sessions) <= 2)
+        if manual:
+            require(row["kind"] == "live" and not sessions)
+            sessions.append(([{"metrics": row, "elapsedSeconds": row.get("elapsedSeconds", 0)}], "manual"))
+            continue
+        run = checked_id(row["runID"])
+        if active:
+            require(run == checked_id(active[0]["runID"]))
+        elif sessions:
+            require(run != checked_id(sessions[0][0][0]["runID"]))
+        if row["kind"] == "liveEnd":
+            require(active and row["reason"] in ("operator", "interrupted"))
+            sessions.append((active, row["reason"]))
+            active = []
+            continue
+        require(row["kind"] == "liveSample")
+        second = integer(row["second"], 1)
+        require(second <= 3600 and second == int(number(row["elapsedSeconds"])))
+        if active:
+            require(second > active[-1]["second"] and row["stimulus"] == active[0]["stimulus"])
+        active.append(row)
+    if active:
+        sessions.append((active, "missing"))
+    return sessions
+
+
+def packet_check(packet):
+    values = [integer(packet[k]) for k in ("delivered", "skipped", "busyDrops", "inFlight")]
+    require(values[-1] <= 8 and sum(values) == integer(packet["offered"]))
+    return values[0]
+
+
+INSTRUCTIONS = """Supervised Telemio hardware lab
+
+Use an isolated, permitted fixture on Apple silicon. Never capture private windows.
+Choose a trial, OS cohort, scale and participant count using --matrix. Cold means
+the first capture after launch. For warm, discard an unscored run first.
+
+Terminal A, choose ONE stimulus
+  ./scripts/fixture-window.sh --tiles 7                grid, move, recovery
+  ./scripts/fixture-window.sh --tiles 7 --move         motion, automatic window motion
+  ./scripts/fixture-window.sh --flash-click            flash, display, separation
+  ./scripts/fixture-window.sh --file /absolute/approved.mov --audio
+For muted movie profiles omit --audio. Use an approved continuous movie longer
+than setup plus the trial. For flashes expect a small bright target once per
+second with a 200 Hz pulse. Use headphones at a comfortable volume. For
+separation only, play ./scripts/fixture-window.sh --mic-tone on a SECOND Mac
+near the first Mac's microphone to provide the independent 320 Hz input.
+
+Terminal B
+  umask 077
+  run=$(mktemp -d)
+  ./scripts/fixture-window.sh --monitor > "$run/live.ndjson"
+
+Choose Go live, select the fixture, verify permission and enable only the
+matrix inputs. For HUD profiles leave HUD and overlay on. Bring the fixture to
+the front. Keep it visible for the stated duration. For move, drag to a second
+display at second 8, wait 8 seconds, then drag back. For recovery close the
+fixture after 30 seconds, wait for interruption and repeat on a fresh fixture
+in the same monitor. Stop explicitly. Quit after liveEnd flushes. For hour
+run uninterrupted for at least 3,600 seconds with verified speech and motion.
+
+Copy the liveEnd runID into "$run/conditions.json" using this format. Use
+both IDs in time order for recovery. Record actual initial power, low power
+mode, displays, trial and audio route. Set observed true only after personally
+observing the selected source, isolation, consent and workload throughout.
+  {"schemaVersion":1,"runIDs":["UUID"],"observed":true,"trial":"cold",
+   "power":"AC","lowPowerMode":false,"displays":1,"route":"off"}
+Use route off for no audio, mic for microphone only, headphones for movie or
+flash audio and headphones+320Hz for separation. Check the initial OS, power
+and display scale reported by the app. Keep the build revision and stimulus
+digest privately. Do not submit synthetic or reused data as a physical run.
+
+  ./scripts/run-hardware --profile grid --source fixture --trial cold \\
+    --scale 2 --count 7 --cohort minimum --confirm \\
+    --conditions "$run/conditions.json" --input "$run/live.ndjson"
+
+Set --count 1 for flash, separation and display. Add --confirm-recovery only
+for deliberate closure and recovery. Use --cohort current on the current OS.
+For display, film ONLY the fixture and its top-left overlay marker together
+with an independent camera at >=120 fps. Count the first bright center frame
+and the first bright overlay frame for each of >=10 consecutive pulses.
+Add --external-display "$run/display.json" with the actual run ID and pairs
+  {"schemaVersion":1,"runID":"UUID","cameraFPS":240,"pairs":[[30,47],[270,288]]}
+Specify frame numbers, not milliseconds. The two example pairs are insufficient.
+Physical display results describe camera observations only. The internal
+timings end at UI receipt and drawing. Missing observations remain blocked.
+"""
+
+
+def conditions(record, args, scores):
+    """Allow-list operator evidence, binding it to precisely this capture."""
+    require(type(record) is dict and record["schemaVersion"] == 1)
+    require(type(record["observed"]) is bool and type(record["lowPowerMode"]) is bool)
+    require(type(record["runIDs"]) is list and 1 <= len(record["runIDs"]) <= 2)
+    ids = [checked_id(v) for v in record["runIDs"]]
+    require(record["trial"] in MATRIX["trial"] and record["power"] in ("AC", "UPS", "battery"))
+    screens = integer(record["displays"], 1)
+    require(screens <= 32 and record["route"] in ("off", "mic", "headphones", "headphones+320Hz"))
+    case = MATRIX["profiles"][args.profile]
+    expected = ("headphones+320Hz" if args.profile == "separation" else
+                "headphones" if "audio" in case["features"] else
+                "mic" if "mic" in case["features"] else "off")
+    valid = (record["observed"] and record["trial"] == args.trial and record["route"] == expected
+             and (not case.get("displayMoves") or screens >= 2)
+             and ids == [s.get("sampleRunID") for s in scores]
+             and all(s.get("power", {}).get("initial") == record["power"]
+                     and s.get("initialLowPower") == record["lowPowerMode"] for s in scores))
+    return valid, {k: record[k] for k in ("trial", "power", "lowPowerMode", "displays", "route", "observed")}
+
+
+def external_display(data, run_id):
+    require(data["schemaVersion"] == 1 and checked_id(data["runID"]) == run_id)
+    fps = number(data["cameraFPS"])
+    pairs = data["pairs"]
+    require(LIMITS["minimumCameraFPS"] <= fps <= 10000 and type(pairs) is list
+            and LIMITS["minimumDisplayPairs"] <= len(pairs) <= 3600)
+    times = []
+    last = None
+    for pair in pairs:
+        require(type(pair) is list and len(pair) == 2)
+        start, finish = map(integer, pair)
+        require(0 <= finish - start < fps)
+        if last is not None:
+            require(0.8 * fps <= start - last <= 1.2 * fps)
+        last = start
+        times.append(1000 * (finish - start) / fps)
+    times.sort()
+    return dict(method="externalCamera", count=len(times), cameraFPS=fps, resolutionMS=1000 / fps,
+                p50MS=times[(len(times) - 1) // 2], p95MS=times[math.ceil(0.95 * len(times)) - 1])
+
+
+def read_record(path):
+    require(path.is_file() and 0 < path.stat().st_size <= 131072)
+    with path.open("rb") as f:
+        return json.loads(f.read(131073))
+
+
+class Monitor:
+    """Validate actual capture snapshots. No backfilling missing UI or audio."""
+    def __init__(self):
+        self.previous = {}
+        self.peak_video = self.peak_pending = self.peak_audio = 0
+        self.health, self.channels, self.sync = {}, {}, None
+        self.initial_scale = None
+        self.last_move_ui = None
+
+    def cumulative(self, source, keys, prefix=""):
+        result = {}
+        for key in keys:
+            value = integer(source[key])
+            require(value >= self.previous.get(prefix + key, 0))
+            self.previous[prefix + key] = value
+            result[key] = value
+        return result
+
+    def observe(self, row, elapsed, check, blocks):
+        m = row["metrics"]
+        c = m["capture"]
+        d = c["delivery"]
+        health = row.get("health")
+        if not health:
+            blocks.add("missingCaptureHealth")
+            return
+        if self.initial_scale is None:
+            self.initial_scale = number(c["displayScale"])
+        stats = self.cumulative(health, ["observations", "clockSamples", "clockRegressions",
+                                        "windowMoves", "displayMoves", "hiddenSamples", "resizes"])
+        n = stats["observations"]
+        require(n <= row["second"] and stats["clockSamples"] <= n and stats["hiddenSamples"] <= n)
+        require(type(health["visible"]) is bool)
+        if stats["displayMoves"] > self.health.get("displayMoves", 0):
+            self.last_move_ui = m["uiAnalysisCount"]
+        drift = number(health["maximumClockDriftMS"])
+        require(drift >= self.health.get("maximumClockDriftMS", 0))
+        self.health = dict(stats, visible=health["visible"], maximumClockDriftMS=drift)
+        check(not stats["clockRegressions"] and drift <= LIMITS["maximumClockDriftMS"], "sourceClock")
+        if m.get("elapsedSeconds") is None:
+            blocks.add("missingSourceClock")
+        else:
+            source_time = number(m["elapsedSeconds"])
+            if self.previous.get("sourceTime", 0) > source_time:
+                blocks.add("captureClockReversed")
+            if "offset" not in self.previous:
+                self.previous["offset"] = source_time - elapsed
+            check(abs(source_time - elapsed - self.previous["offset"]) * 1000 <= LIMITS["maximumClockDriftMS"],
+                  "sourceClock")
+            self.previous["sourceTime"] = source_time
+        if all(k in d for k in ("videoInFlight", "peakVideoInFlight", "pendingTimingDepth")):
+            depth = integer(d["pendingTimingDepth"])
+            video = integer(d["peakVideoInFlight"])
+            require(integer(d["videoInFlight"]) <= video)
+            self.peak_video = max(self.peak_video, video)
+            self.peak_pending = max(self.peak_pending, depth)
+            check(video <= 1 and depth <= LIMITS["maximumPendingTiming"], "videoQueueBound")
+        else:
+            blocks.add("missingQueueHealth")
+        mailbox = m.get("mailbox")
+        if mailbox:
+            counts = self.cumulative(mailbox, ["offered", "replaced", "received", "stale"], "mail.")
+            require(type(mailbox["pending"]) is bool)
+            require(counts["offered"] == counts["replaced"] + counts["received"]
+                    + counts["stale"] + int(mailbox["pending"]))
+            check(counts["received"] == m["uiAnalysisCount"], "receiptAccounting")
+        else:
+            blocks.add("missingMailbox")
+        if "sinceLastUIReceiptMS" in d:
+            check(number(d["sinceLastUIReceiptMS"]) <= LIMITS["maximumUIStallSeconds"] * 1000, "stalledUI")
+        elif elapsed >= 3:
+            blocks.add("missingReceiptAge")
+        for channel, key in [("app", "appAudio"), ("mic", "microphone")]:
+            if key not in m:
+                continue
+            packets = c.get(key + "Packets")
+            if not packets or channel not in health:
+                blocks.add("missingAudioHealth." + channel)
+                continue
+            self.peak_audio = max(self.peak_audio, integer(packets["inFlight"]))
+            self.cumulative(packets, ["offered", "delivered", "skipped", "busyDrops"], channel + ".packets.")
+            values = self.cumulative(health[channel], ["windows", "audible", "pitched", "tone200", "tone320",
+                                                        "wrongSource", "gaps"], channel + ".")
+            n = values["windows"]
+            require(values["tone200"] + values["tone320"] <= values["pitched"] <= n and values["audible"] <= n)
+            require(values["gaps"] <= n and values["wrongSource"] <= n)
+            check(values["wrongSource"] == 0, "mixedAudio." + channel)
+            self.channels[channel] = values
+        if "sync" in health:
+            raw = health["sync"]
+            values = self.cumulative(raw, ["flashes", "clicks", "pairs", "within150MS"], "sync.")
+            require(values["within150MS"] <= values["pairs"] <= min(values["flashes"], values["clicks"]))
+            if values["pairs"]:
+                mean = raw["meanSignedMS"]
+                require(type(mean) in (int, float) and math.isfinite(mean) and abs(mean) <= 400)
+                error = raw["absoluteMS"]
+                require(integer(error["count"]) == values["pairs"] and integer(error["over1000MS"]) == 0)
+                values.update(meanSignedMS=mean, p95AbsoluteUpperMS=integer(error["p95UpperMS"]))
+            self.sync = values
+
+    def finish(self, case, profile, elapsed, ui, check, blocks):
+        h = self.health
+        check(self.peak_video > 0, "noVideoWorker", blocks)
+        check(h.get("clockSamples", 0) >= int(elapsed) * LIMITS["minimumMonitorFraction"], "insufficientCaptureClock", blocks)
+        check(h.get("visible") and h.get("hiddenSamples", 0) <= 1, "fixtureVisibility", blocks)
+        check(h.get("windowMoves", 0) >= case.get("minimumMoves", 0), "windowMotionMissing", blocks)
+        moves = h.get("displayMoves", 0)
+        check(moves >= case.get("displayMoves", 0), "displayMovesMissing", blocks)
+        if self.last_move_ui is not None:
+            check(ui > self.last_move_ui, "noReceiptsAfterMove", blocks)
+            check(profile == "move", "unexpectedDisplayChange", blocks)
+        for key, feature in [("app", "audio"), ("mic", "mic")]:
+            if feature not in case["features"]:
+                continue
+            a = self.channels.get(key, {})
+            check(a.get("windows", 0) >= elapsed * LIMITS["minimumAudioWindowsPerSecond"], "audioCoverage." + key, blocks)
+            check(a.get("audible", 0) >= elapsed * LIMITS["minimumAudibleWindowsPerSecond"], "silentAudio." + key, blocks)
+            check(a.get("windows", 0) <= 10 * (elapsed + 2), "audioClock." + key)
+            if case["stimulus"] == "flash-click":
+                target, other = ("tone200", "tone320") if key == "app" else ("tone320", "tone200")
+                voiced = a.get("pitched", 0)
+                check(voiced >= elapsed, "missingTone." + key, blocks)
+                if voiced:
+                    check(a[target] >= voiced * LIMITS["minimumToneCoverage"], "wrongTone." + key)
+                    check(a[other] <= voiced * LIMITS["maximumCrossToneFraction"], "crossTalk." + key)
+        if case["stimulus"] == "flash-click":
+            sync = self.sync or {}
+            n = sync.get("pairs", 0)
+            check(n >= LIMITS["minimumSyncPairs"], "insufficientFlashClick", blocks)
+            if n:
+                check(n >= max(sync["flashes"], sync["clicks"], elapsed) * LIMITS["minimumPulseFraction"], "flashClickMisses")
+                check(sync["within150MS"] >= n * LIMITS["minimumSyncWithin150MS"], "flashClickTiming")
+        return dict(health=h, audio=self.channels, flashClick=self.sync,
+                    peakQueues=dict(video=self.peak_video, pendingTiming=self.peak_pending, audio=self.peak_audio))
+
+
+def score(samples, ended, profile, count, scale, cohort, manual=False):
+    case = MATRIX["profiles"][profile]
+    requested = set(case["features"])
+    failures, blocks = set(), set()
+    def check(test, name, issue=failures):
+        if not test:
+            issue.add(name)
+    first = samples[0]
+    if not manual:
+        stimulus = case["stimulus"]
+        if stimulus == "tiles":
+            stimulus = f"tiles-{count}"
+        check(first["stimulus"] == stimulus, "fixtureMismatch", blocks)
+        check(ended != "missing", "missingStopEvent", blocks)
+    else:
+        blocks.add("noContinuousFixtureMonitor")
+    thermal, power, rss, peaks, low_power = [], [], [], [], []
+    prior = None
+    monitor = Monitor()
+    max_stall, last_advance, max_gap = 0, 0, 0
+    first_os = None
+    observed = set()
+    peak_faces = 0
+    for row in samples:
+        elapsed = number(row["elapsedSeconds"])
+        m = row["metrics"]
+        require(m["kind"] == "live" and m["schemaVersion"] == 1)
+        r = m["resources"]
+        os_key = (integer(r["osMajor"], 1), integer(r["osMinor"]), r["architecture"])
+        if first_os is None:
+            first_os = os_key
+        require(os_key == first_os)
+        unsupported = supported(case, os_key[0], os_key[2])
+        if unsupported:
+            return {"status": "ineligible", "reasons": [unsupported]}
+        check((cohort == "minimum") == (os_key[0] == MATRIX["os"]["minimum"]), "wrongOSGroup", blocks)
+        require(m["thermal"] in ("nominal", "fair", "serious", "critical", "unknown"))
+        require(r["power"] in ("AC", "UPS", "battery", "unknown") and type(r["lowPowerMode"]) is bool)
+        thermal.append(m["thermal"])
+        power.append(r["power"])
+        low_power.append(r["lowPowerMode"])
+        if "residentBytes" in r and "peakResidentBytes" in r:
+            rss.append(integer(r["residentBytes"], 1))
+            peaks.append(integer(r["peakResidentBytes"], 1))
+        else:
+            blocks.add("memoryUnavailable")
+        f = m["features"]
+        require(all(type(f[k]) is bool for k in ("pose", "hud", "overlay", "speech", "speechHasFinal")))
+        require(type(m["replayEnabled"]) is bool)
+        states = dict(hud=f["hud"] and f["overlay"], pose=f["pose"], speech=f["speech"],
+                      audio="appAudio" in m, mic="microphone" in m, replay=m["replayEnabled"])
+        # Allow the operator three seconds to switch HUD visibility after the picker.
+        if elapsed >= 3:
+            check({k for k, enabled in states.items() if enabled} == requested, "inputConfiguration", blocks)
+        c = m["capture"]
+        density = number(c["displayScale"])
+        check(density == scale or (profile == "move" and prior is not None and density in MATRIX["displayScale"]),
+              "displayScaleMismatch", blocks)
+        if not manual:
+            monitor.observe(row, elapsed, check, blocks)
+        d = c["delivery"]
+        whole = d["wholeRunPTS"]
+        input_count, busy, workers, ui, timed, comparable, within, overflow = counters = [
+            integer(x) for x in (c["input"], c["busyDrops"], d["workerCompletions"], m["uiAnalysisCount"],
+                                 d["timedReceipts"], whole["count"], whole["within100MS"], whole["over1000MS"])]
+        require(within + overflow <= comparable <= timed <= ui <= input_count and busy <= input_count)
+        # Worker completion can lag a mailbox receipt on a different queue.
+        require(workers <= input_count)
+        check(workers + busy <= input_count and ui <= workers + 1, "workerAccounting")
+        if prior:
+            require(all(now >= then for now, then in zip(counters, prior)))
+            max_gap = max(max_gap, elapsed - previous_elapsed)
+        if prior is None or prior[3] != ui:
+            if prior:
+                max_stall = max(max_stall, previous_elapsed - last_advance)
+            last_advance = elapsed
+        max_stall = max(max_stall, elapsed - last_advance)
+        previous_elapsed, prior = elapsed, counters
+        if integer(d.get("receiptToOverlayDrawMS", {}).get("count", 0)) > 0:
+            observed.add("hud")
+        video = m.get("recentVideo", {})
+        peak_faces = max(peak_faces, integer(video.get("peakFaces", 0)))
+        if integer(video.get("framesWithPoses", 0)):
+            observed.add("pose")
+        if f["speechHasFinal"]:
+            observed.add("speech")
+        for feature, stream, packets in [("mic", "microphone", "microphonePackets"),
+                                         ("audio", "appAudio", "appAudioPackets")]:
+            if packets in c and packet_check(c[packets]) and integer(m.get(stream, {}).get("windows", 0)):
+                observed.add(feature)
+        if "replay" in m:
+            replay = m["replay"]
+            frames = integer(replay["retainedFrames"])
+            check(frames <= 151 and number(replay["mediaSpanSeconds"]) <= 15.000001, "replayBound")
+            if frames:
+                observed.add("replay")
+    check(elapsed >= case["seconds"], "shortRun", blocks)
+    extra = {}
+    if not manual:
+        check(samples[0]["second"] <= 2, "missingRunStart", blocks)
+        extra = monitor.finish(case, profile, elapsed, ui, check, blocks)
+        if case["stimulus"] == "flash-click":
+            check(count == 1, "flashCount", blocks)
+        if profile == "move":
+            check(density == scale, "displayReturnMissing", blocks)
+    check("unknown" not in power + thermal, "resourceStateUnknown", blocks)
+    if not manual:
+        check(len(samples) >= int(elapsed) * LIMITS["minimumMonitorFraction"], "monitorGaps", blocks)
+        check(max_stall <= LIMITS["maximumUIStallSeconds"], "stalledUI")
+        check(max_gap <= LIMITS["maximumUIStallSeconds"] + 0.5, "monitorStall", blocks)
+    for name in requested - observed:
+        blocks.add("noEvidence." + name)
+    if case["stimulus"].startswith("movie-"):
+        check(peak_faces >= count, "participantCoverage", blocks)
+    check(ui >= LIMITS["minimumUIReceipts"], "tooFewReceipts", blocks)
+    check(ui and comparable / ui >= LIMITS["minimumComparableFraction"], "clockCoverage", blocks)
+    if comparable:
+        check(100 * within >= 95 * comparable, "ptsP95")
+        for rank in (50, 95):
+            name = f"p{rank}UpperMS"
+            if 100 * (comparable - overflow) >= rank * comparable:
+                upper = integer(whole[name])
+                require(upper <= 1000 and (upper <= LIMITS["p95UpperMS"]) == (100 * within >= rank * comparable))
+            else:
+                require(name not in whole)
+    fps = input_count / elapsed if elapsed else None
+    drop_rate = busy / input_count if input_count else None
+    keep_rate = ui / input_count if input_count else None
+    if fps is not None and input_count:
+        check(fps >= LIMITS["minimumInputFPS"], "inputCadence")
+        check(drop_rate <= LIMITS["maximumBusyDropFraction"], "busyDrops")
+        check(keep_rate >= LIMITS["minimumUIFraction"], "discardedBeforeUI")
+    growth = None
+    if profile == "hour" and len(rss) >= 300:
+        growth = (statistics.median(rss[-120:]) - statistics.median(rss[60:180])) / 2**20
+        check(growth <= LIMITS["maximumHourRSSGrowthMiB"], "residentGrowth")
+    def state(series):
+        return dict(initial=series[0], last=series[-1], samples={k: series.count(k) for k in sorted(set(series))},
+                    transitions=sum(a != b for a, b in zip(series, series[1:])))
+    timing = {}
+    for key in ("framePTSToUIMS", "callbackToUIMS", "analysisToUIMS", "callbackToAnalysisMS",
+                "receiptToOverlayDrawMS", "callbackToOverlayDrawMS", "analysisMS"):
+        dist = m.get(key) if key == "analysisMS" else d.get(key)
+        if dist is not None:
+            values = dict(count=integer(dist["count"], 1), p50=number(dist["p50"]), p95=number(dist["p95"]))
+            require(values["p50"] <= values["p95"])
+            timing[key] = values
+        if "Overlay" not in key or "hud" in requested:
+            check(timing.get(key, {}).get("count", 0) >= LIMITS["minimumStageSamples"], "timingCoverage." + key, blocks)
+    omissions = d.get("omissions", {})
+    mailbox = m.get("mailbox", {})
+    return dict(status="blocked" if blocks else "fail" if failures else "pass",
+                sampleRunID=checked_id(first["runID"]) if not manual else None,
+                sourceGapsOver100MS=integer(omissions["timestampGapsOver100MS"]) if omissions else None,
+                mailboxReplaced=integer(mailbox["replaced"]) if mailbox else None,
+                mailboxStale=integer(mailbox["stale"]) if mailbox else None,
+                blocked=sorted(blocks), failed=sorted(failures), os=list(first_os), end=ended,
+                seconds=elapsed, snapshots=len(samples), largestSampleGapSeconds=max_gap if not manual else None,
+                observedStallSeconds=max_stall if not manual else None,
+                input=input_count, busyDrops=busy, workers=workers, ui=ui, timed=timed,
+                inputFPS=fps, uiFPS=ui / elapsed if elapsed else None, workerFPS=workers / elapsed if elapsed else None,
+                busyDropFraction=drop_rate, uiFraction=keep_rate,
+                comparableFraction=comparable / ui if ui else None, peakFaces=peak_faces,
+                pts=dict(count=comparable, within100MS=within, over1000MS=overflow,
+                         p50UpperMS=whole.get("p50UpperMS") if comparable else None,
+                         p95UpperMS=whole.get("p95UpperMS") if comparable else None),
+                recentTimingMS=timing, thermal=state(thermal), power=state(power), lowPowerSamples=sum(low_power),
+                peakResidentBytes=max(peaks, default=None), hourGrowthMiB=growth,
+                initialLowPower=low_power[0], **extra)
+
+
+def evaluate(stream, args):
+    manual = args.source != "fixture"
+    case = MATRIX["profiles"][args.profile]
+    if manual and case["stimulus"] == "tiles":
+        return dict(status="ineligible", reasons=["fixtureOnly"])
+    runs = split_runs(stream, manual)
+    recovery = case.get("requiresRestart", False)
+    if len(runs) != (2 if recovery else 1):
+        return dict(status="blocked", reasons=["missingOrMixedRuns"])
+    scores = [score(data, end, args.profile, args.count, args.scale, args.cohort, manual) for data, end in runs]
+    reasons = []
+    if not args.confirm:
+        reasons.append("confirmPermittedSourceAndConditions")
+    if recovery and not args.confirm_recovery:
+        reasons.append("confirmClosedAndReopened")
+    if not manual and [end for data, end in runs] != (["interrupted", "operator"] if recovery else ["operator"]):
+        reasons.append("unexpectedTermination")
+    details = {}
+    if not manual:
+        operator = getattr(args, "conditions", None)
+        if operator:
+            valid, evidence = conditions(operator, args, scores)
+            details["conditions"] = evidence
+            if not valid:
+                reasons.append("operatorConditionsMismatch")
+        else:
+            reasons.append("missingOperatorConditions")
+        camera = getattr(args, "external_display", None)
+        if camera:
+            require(case.get("externalDisplay") and len(scores) == 1)
+            measured = external_display(camera, scores[0]["sampleRunID"])
+            require(measured["count"] <= (scores[0].get("flashClick") or {}).get("flashes", 0))
+            details["physicalDisplayLatency"] = measured
+        elif case.get("externalDisplay"):
+            reasons.append("missingExternalDisplayMeasurement")
+    states = [s["status"] for s in scores] + (["blocked"] if reasons else [])
+    status = next(k for k in ["ineligible", "blocked", "fail", "pass"] if k in states)
+    return dict(status=status, reasons=reasons, runs=scores, **details)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--matrix", action="store_true")
+    parser.add_argument("--instructions", action="store_true", help="print supervised trial instructions")
+    parser.add_argument("--conditions", type=Path, help="operator conditions for this run")
+    parser.add_argument("--external-display", type=Path, help="independent camera frame pairs for display profile")
+    parser.add_argument("--input", type=Path, help="fixture NDJSON or explicit metrics export, use - for stdin")
+    parser.add_argument("--profile", choices=MATRIX["profiles"])
+    parser.add_argument("--trial", choices=MATRIX["trial"])
+    parser.add_argument("--scale", type=int, choices=MATRIX["displayScale"])
+    parser.add_argument("--count", type=int, choices=MATRIX["participantsOrTiles"])
+    parser.add_argument("--source", choices=MATRIX["sources"])
+    parser.add_argument("--cohort", choices=MATRIX["os"]["cohorts"])
+    parser.add_argument("--confirm", action="store_true", help="attest to source consent, isolation, workload and conditions")
+    parser.add_argument("--confirm-recovery", action="store_true", help="manually closed and reopened the permitted source")
+    args = parser.parse_args()
+    if args.instructions:
+        print(INSTRUCTIONS)
+        return 0
+    if args.matrix:
+        print(json.dumps(MATRIX, indent=2))
+        return 0
+    keys = ["trial", "scale", "count", "source", "cohort", "profile"]
+    if not args.input or any(getattr(args, k) is None for k in keys):
+        parser.error("choose --matrix or provide all trial dimensions and --input")
+    report = dict(schemaVersion=1, kind="hardwareResult", runID=str(uuid.uuid4()),
+                  case={key: getattr(args, key) for key in keys}, criteria=LIMITS,
+                  build="debug" if args.source == "fixture" else "operatorExport",
+                  physicalDisplayLatency="unmeasured")
+    try:
+        if args.conditions:
+            args.conditions = read_record(args.conditions)
+        if args.external_display:
+            args.external_display = read_record(args.external_display)
+        report.update(evaluate(rows(args.input), args))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        report.update(status="blocked", reasons=["missingOrInvalidEvidence"])
+    print(json.dumps(report, allow_nan=False, indent=2, sort_keys=True))
+    return 0 if report["status"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

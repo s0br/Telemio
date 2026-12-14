@@ -25,10 +25,11 @@ struct LocalModel: Sendable {
         self.model = alias
     }
 
-    func request(_ source: AssistantExcerpt, question: String, signals: AssistantSignals?) throws -> URLRequest {
-        let content = try source.payload(question: question, signals: signals)
+    func request(_ source: AssistantExcerpt, question: String, signals: AssistantSignals?,
+                 topic: String? = nil) throws -> URLRequest {
+        let content = try source.payload(question: question, signals: signals, topic: topic)
         let messages = [
-            ["role": "system", "content": AssistantExcerpt.instructions],
+            ["role": "system", "content": topic == nil ? AssistantExcerpt.instructions : AssistantWording.instructions],
             ["role": "user", "content": content]
         ]
         let body: [String: Any] = ["model": model, "messages": messages, "stream": false, "max_tokens": 1024]
@@ -37,7 +38,7 @@ struct LocalModel: Sendable {
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
         return request
     }
 
@@ -59,19 +60,21 @@ struct LocalModel: Sendable {
             }
             let choices: [Choice]
         }
-        guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
+        guard data.count <= 8_388_608, let reply = try? JSONDecoder().decode(Reply.self, from: data),
+              reply.choices.count == 1,
               let choice = reply.choices.first, choice.finish_reason == "stop",
               !choice.message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               choice.message.content.utf8.count <= 131_072 else { throw Failure.incomplete }
         return choice.message.content
     }
 
-    func ask(_ source: AssistantExcerpt, question: String, signals: AssistantSignals?) async throws -> String {
-        let prompt = try request(source, question: question, signals: signals)
+    static func complete(_ send: () async throws -> Data) async throws -> String {
         let bytes: Data
         do {
-            bytes = try await AIHTTP.read(prompt, local: true)
+            bytes = try await send()
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch AssistantError.response {
             throw Failure.incomplete

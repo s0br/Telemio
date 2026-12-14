@@ -7,11 +7,30 @@ Choose a recording, a window or a local Meetings library. Nothing is captured on
 ## Review a recording
 
 - Open a movie with ⌘O. You can also drop a movie and a WebVTT, SRT or timed JSON file together.
-- Click a face or choose its track. The detailed HUD places two real measurements and short traces next to each track where there is room. Switch to compact view for crowded grids. Click the sidebar icon for detailed geometry and recent changes. Use **Signals** to toggle the overlay and the inspector. **Upper body** restarts the video scan while keeping playback and the audio trace.
+- Open **Settings** with ⌘, from either screen. **Coaching** controls the timeline, goals and independent face boxes and labels. A person number is a temporary track. Names require a confirmed speaker link and matching evidence. Click a face to pin the inspector. Use × to release the pin. A new track in the same position requires a new click to select its measurements.
+- **Sales coach** shows a question to try, the source wording and a timed replay. English-language rules look for topics such as pricing, approval, implementation, measurement and next steps. If no transcript is attached, choose **Transcribe on Mac** or import timed captions. Only assigned roles are described as buyer or seller. A pause is measured on the whole mix. A visual change near a question can flag a moment to review, without attributing the words to the person on screen. A gesture cannot establish intent, interest or agreement.
+- Use the arrows by **Sales coach** to switch to **Observations** for individual movements. **Diagnostics** contains signal values, detector detail and tracking performance.
+- **Performance** sets a bounded worker pool for the next recording. Choose **Automatic** to let Vision schedule each supported stage. CPU, GPU and Neural Engine preferences apply to the recording index where supported. Device selection cannot guarantee utilization or speed. Upper body runs separately. The current recording has its own upper-body switch.
+- **This Mac** checks the bundled [NASA Goddard interview](https://commons.wikimedia.org/wiki/File:Interview_with_Antti_Pulkkinen_3.ogv) frame and shows counts for the loaded recording separately. A completed request can yield no usable shoulders. A usable shoulder reading must be associated with one current track. The check uses a local still and never opens a camera.
+
 - Press Space to play or pause, use the arrow keys to step a frame or slow playback to 0.25×. The clock includes milliseconds. **Compare** retrieves the current frame and a frame one second earlier. Close to the beginning both may be the same.
-- The timeline shows the entire recording. Gold bars show peak 100 ms RMS level per display column. Cyan shows the pitch range. Both share the video clock. Labelled speakers get separate caption lanes. Turn off **Signals → Separate speaker lanes** to collapse them. The sidebar shows the previous 12 seconds of audio and three seconds of movement for the selected or sole face. Click the audio plot to seek.
+- The default timeline shows replay ranges over the waveform. In **Diagnostics**, gold bars show peak 100 ms RMS level per display column. Cyan shows the pitch range. Both share the video clock. Labelled speakers get separate caption lanes. Turn off **Signals → Separate speaker lanes** to collapse them. With no selection, the sidebar shows the previous 12 seconds of audio and three seconds of movement for a lone face. Click the audio plot to seek.
+- **Pinned zoom** follows a selected track in the original recording. During a face detection gap the app can follow visible movement for up to ten seconds if the picture stays consistent in every intervening frame. **Zoom only** means the crop is moving without new readings from the selected track. **Separate track** means the detector has given the area a different number. The new measurements stay separate. If the picture becomes ambiguous, **Held at** shows the last available crop and its age. Seek back to the original track to see its readings again. Live capture uses only the current paired preview and clears the picture when that preview expires.
+- In **Signal history**, choose 10 seconds, 30 seconds or two minutes. Each graph scales independently to show movement. Blank sections mean a measurement was unavailable. The audio lane contains the full selected audio mix, including other speakers. Click a graph or drag and release to pause and seek every lane together. Gold dots mark confirmed movement onsets. Select a change under **Near the playhead** to jump to its onset. A track number belongs to this recording and can change after a cut or a long absence.
+- During live capture, selecting a face in Telemio shows the last 10 or 30 seconds of measurements. This view cannot seek live video. Stopping capture clears the live graph index.
 - Click a movement marker in the inspector to start one second before it. **Moments** (⌘F) searches captions, events and bookmarks. Include the next five seconds to see what follows a line. With audio, a caption may show median pitch and peak level for its interval. At least three pitch estimates are required.
 - Use ⌘B to mark the playhead. Edit marks in Moments. **Review & outcome → Save review** (or **Notes** with goals off) stores the position, bookmarks and notes locally. Use the history button to edit or delete saved reviews. Save before switching sources. The File menu returns to the source chooser with ⌘0.
+
+## Review one change
+
+1. Open a recording and its timed transcript together. Under **Transcript**, correct the speaker names in a batch. Play a candidate voice group before applying a label. Without captions, the player, voice measurements and visual timeline work independently. Local speech recognition depends on the language files available on the Mac.
+2. Select a face. The inspector follows that track in the current scene. **Inspect original pixels** uses a second local pass on the recorded frame when available. Compare its detail and quality with the original. It leaves the indexed timeline unchanged. If the comparison is ambiguous or the face has disappeared, select a clearer frame.
+3. Open **Reactions**. Stated and possible cues come from completed English wording. Labels include frustrated, bored, interested, annoyed, happy, curious, enthusiastic, hesitant and confused. Use the review controls to accept, dismiss or correct a cue. Press ⌥⇧⌘R to record your own interpretation, or ⌥⌘Z to undo a review edit. A reviewer tag records your judgment. Facial movements, a pitch change or a yawn by themselves never create a reaction.
+4. To attribute a caption, open **Voice → Speaker links**. Inspect the sampled frame, competing tracks, possible lag and audio coverage. You can link the turn manually or reject a suggestion. One link covers one turn. Crosstalk, an off-camera voice, dubbing or a cut can all mislead a synchrony check. A link does not identify someone across scenes.
+5. Replay a change. Future markers are navigation targets. A current label requires recent evidence and expires. The graph preserves gaps. Use ⇧⌘[ and ⇧⌘] to mark an interval, ⇧⌘R to repeat and ⇧⌘K to clear. The loop menu also offers half speed. Movement labels such as **Mark yawn** are review bookmarks. A shoulder cycle is a visible movement and has no respiratory interpretation.
+6. Save the review to retain your decisions. Reopen the same recording, audio track and transcript to check the linked turns. Correcting a speaker, changing words or switching media invalidates mismatched evidence. Unavailable context stays unassigned.
+
+**Sequences** supports a query such as `frustrated then interested topic:setup within 20s`. It uses reviewed reactions, checks the speaker and topic, and rejects mismatched tracks or epochs. Search for `reaction:curious evidence:reviewer` to focus on reviewer comments. Including reviewed reaction metadata in a CSV or JSON file is a separate choice. Check each export before sharing.
 
 ## Live windows
 
@@ -36,13 +55,18 @@ Audio is converted to mono 16 kHz and analyzed in 100 ms windows. Pitch is limit
 
 ## Media compatibility
 
-Open a local MOV, MP4 or M4V file. To use a WebM, select or drop it and choose a **new** MP4 path. Local FFmpeg converts the video to H.264 and available audio to AAC, leaving the WebM intact. You can cancel conversion. The completed playback copy remains at the destination you choose. AVFoundation handles playback and comparison. If native decoding fails before the first sample, the analyzer can use an existing FFmpeg at `/opt/homebrew/bin/ffmpeg` or `/usr/local/bin/ffmpeg`. Video fallback uses in-memory pipes and source timestamps. Audio fallback uses a private temporary unencrypted PCM file, about 115 MB per hour. The app requests cleanup on completion, error or cancellation. A forced quit may leave temporary files. Analysis fallback cannot make an unsupported codec playable in AVPlayer.
+Open a local MOV, MP4 or M4V file. To use a WebM, select or drop it and choose a **new** MP4 path. Local FFmpeg converts the video to H.264 and available audio to AAC, leaving the WebM intact. You can cancel conversion. The completed playback copy remains at the destination you choose. AVFoundation handles playback and comparison. If native decoding fails before the first sample, the analyzer can use an existing FFmpeg at `/opt/homebrew/bin/ffmpeg` or `/usr/local/bin/ffmpeg`. Video fallback uses in-memory pipes and source timestamps. Audio fallback uses a private temporary unencrypted PCM file, about 115 MB per hour. The app requests cleanup on completion, error or cancellation. A forced quit may leave temporary files. See [retention and recovery](privacy.md) for cleanup rules. Analysis fallback cannot make an unsupported codec playable in AVPlayer.
 
 When Apple Vision cannot allocate a required IOSurface, the CPU fallback can provide **Boxes only**. In this mode graph labels such as **Center X** and **Box width** show position and size as percentages of the image. There are no landmark measurements. Detection can miss faces. Long or high-resolution recordings may require substantial processing time and memory.
 
 ## Optional transcript tools
 
-Add captions or choose **Transcribe on Mac** to request on-device recognition of the first audio track in the current system language. Verify segment boundaries and label speakers with the pencil in Transcript. Export JSON to retain edits. Edits otherwise last for the current session. VTT voice tags and labels such as `Sam: Hello` work. Meetings JSON uses media-relative seconds in `s` and `e`, text in `t` and optional `sp` or `spk`.
+At the end of a live session, let speech finish before saving. Draft text never counts as a confirmed turn. An interrupted finalization can leave the last line missing. Check the transcript against the recording when available.
+
+The transcript editor supports speaker changes across multiple cues, timing edits, splits, merges and undo. Check the JSON preview before exporting. Voice Lab shows tentative groups. Accept or reject each cue and review the chosen names before applying them. Reconfirm roles after assigning names. The app does not assign a face to a voice.
+
+
+For recordings with multiple audio tracks, choose **Signals → Audio track**. Switching pauses playback and restarts audio analysis. Caption edits and speaker roles are held separately in memory until you close the recording. Add captions or choose **Transcribe on Mac** to request on-device recognition of the selected audio track in the current system language. Verify segment boundaries and label speakers with the pencil in Transcript. Export JSON to retain edits. Edits otherwise last for the current session. VTT voice tags and labels such as `Sam: Hello` work. Meetings JSON uses media-relative seconds in `s` and `e`, text in `t` and optional `sp` or `spk`.
 
 ## Voice and sequence search
 
@@ -50,15 +74,25 @@ Open **Voice → Voice groups** to listen to candidate segments in a recording. 
 
 **Delivery** uses speaker-labelled caption durations, words, gaps and overlaps to estimate speaking pace, pace changes, handoffs and repeated words. **Changes** locates shifts in pitch and level. Jitter, shimmer and harmonicity require periodic, stable audio. Compression, music and overlapping voices limit their usefulness. The audio timeline represents the mix even with separate caption lanes.
 
-In **Sequences**, try `pause > 2s then higher pitch`, `"budget" + blink` or `goal + pitch`. Adjust the search interval or limit it to a track. Select a recording result for a one-second lead-in. The CSV and JSON exports contain labelled measurements and timestamps without source names, transcript excerpts or the search string. A correlation is a replay cue.
+In **Sequences**, try `pause > 2s then higher pitch`, `"budget" + blink` or `goal + pitch`. “Then” requires strictly increasing onset times. A plus sign searches within the chosen window. Use `blink during "budget"` to require overlapping intervals. At a caption boundary, a blink that starts exactly when the caption ends falls outside that caption.
+
+- Try `role:buyer "pilot" + blink track 2 from 0:10 to 1:20`. Role filters apply to assigned captions only. Use `buyer`, `seller` or `unassigned`. A label never identifies a face or gives the speaker ownership of an audio signal.
+- Try `source:mic higher pitch` or `source:app pause` in live review. A pause requires measured quiet with audio on both sides. A caption gap describes text coverage only. A sequence cannot mix the microphone with app audio or bridge two visual tracks.
+- Select a recording result for a one-second lead-in, clipped at the start of the recording or search range. Bookmark it to mark the exact onset. Save the review before closing to retain those bookmarks.
+- **Saved → Save new search** asks before saving query text, including quoted words, and controls in `~/Library/Application Support/Telemio/searches.json`. No search history is recorded automatically. Choose a preset to restore it. Change its settings and choose **Update selected search**, or choose **Delete selected search** to remove it. Presets stay on the Mac until deleted, independently of review history.
+- JSON and CSV contain labelled measurements, timestamps, temporary track numbers, input types and assigned caption roles. File names, speaker names, caption text and queries stay out of these reports. Only an explicit transcript export includes the transcript. Timing alone cannot establish cause or agreement.
 
 ## Meeting goals and learning
 
-1. Select a goal before opening a recording or choosing a live window. **Goal** offers four presets and a custom objective. Custom text is a review prompt. Automated English rules are tailored to the presets. Turn the strip off in **Signals** at any time.
+1. Select a goal before opening a recording or choosing a live window. **Goal** offers four presets and a custom objective. For a custom goal, define an optional literal phrase, the speaker side and whether a related action must appear. Without criteria it remains a manual prompt. English presets explain their evidence rules. Turn the strip off in **Signals** at any time.
 2. Assign **Me**, **My team** and **Buyer**. Keep observers unassigned. For live speech use **Review line** to confirm and correct an existing line or enter a quote. The strip uses completed words up to the playhead. Talk share uses labelled caption durations and is omitted for live quotes.
 3. Replay the evidence for a proposal, buyer response, qualification or reversal. The progress graph follows the order and level of explicit milestones. A question is a suggestion, never a sales forecast. Only transcript content and mapped roles drive these rules.
-4. **Review & outcome** covers the whole recording or confirmed live lines. Edit the next step, owner and literal date. Check the evidence before confirming details for local storage. A saved reference uses the turn timing and a digest of speaker and words. Reopen the same movie and load the same labelled transcript to resolve it. Changed words or names no longer match. Use **Save review** before switching sources.
-5. Set the actual result independently of the proposed step. In **Saved reviews**, update a result after follow-up. The report compares early milestones once three distinct wins and three losses have usable markers. With enough reviews it separates earlier calls from the latest third. Results describe this collection only.
+4. **Review & outcome** covers the whole recording or confirmed live lines. Review separate actions and their proposals, replies, corrections and reversals. Edit the owner and literal deadline. Record a resolved time and time zone only when known. Check each exchange before confirming it for local storage. A saved reference uses the turn timing and a digest of speaker and words. Use history to locate a byte-identical copy of the recording and attach the reviewed, speaker-labelled transcript. Verify the selected audio track before seeking. Changed words or names no longer match. Use **Save review** before switching sources.
+5. Set the actual result independently of the proposed step. In **Saved reviews**, update a result after follow-up. Record follow-up and flag conflicting evidence separately. The comparison deduplicates verified sources and shows exclusions. Earlier and later groups each need at least three wins and three losses with usable markers and a distinct date boundary. Results describe the observed reviews only.
+
+A stated need and an expression of interest are separate markers. Neither creates a promise. Click through the proposal, other party’s reply, later qualifications and any retraction. A suggested deadline preserves the actual words, including “Friday at ten”. A calendar time requires independent confirmation. Review each action separately when two promises share one turn. Corrections, exclusions and saved outcomes support retrospective comparisons.
+
+Use the follow-up export in **Review & outcome** for reviewed actions only. Inspect the destination and plain-text fields before exporting. The local JSON includes a key for deduplication. Changing an unanchored manual action or its owner may change that key. Telemio never submits it to a CRM or sends an invitation.
 
 ## Optional assistant
 
@@ -68,11 +102,15 @@ For ChatGPT, sign in through the system browser before capturing. The app keeps 
 
 **Meetings** connects to a read-only local service at `http://127.0.0.1:8797` by default. The selected media is temporarily copied locally, with an 8 GiB limit. Unsynchronized wall-clock captions are omitted. A crash may leave a temporary copy.
 
+To request wording suggestions, choose the relevant transcript lines and a topic. Inspect the provider, model, reasoning choice and outgoing request. Changing the request invalidates approval. A returned suggestion must cite a selected turn and quote it exactly. Check that the interpretation fits, then accept it separately. A failed or cancelled request leaves local playback and existing annotations available.
+
 ## Storage
 
-New installations save reviews as plain text at `~/Library/Application Support/Telemio/reviews.json`. If you upgrade from LieToMe, Telemio uses the existing reviews file in place until a Telemio archive exists. Titles, notes, bookmarks, outcome, verified action details, turn references and milestone labels can be sensitive. Automatic quote text, frames and audio stay out of that file. Exported transcripts and snapshots are unencrypted. A snapshot includes the video frame and source name. Check it before sharing.
+New installations start with unencrypted reviews at `~/Library/Application Support/Telemio/reviews.json`. If you upgrade from LieToMe, Telemio uses the existing reviews file in place until a Telemio archive exists. Titles, notes, bookmarks, outcome, verified action details, turn references and milestone labels can be sensitive. Automatic quote text, frames and audio stay out of that file. **Saved reviews → Local history privacy** lets you protect reviews and saved searches independently using this Mac’s Keychain. Choose **Encrypt**, check the new data, then choose **Remove original** to clean up the old plaintext. The original remains until you take that separate step. There is no automatic recovery if the key is lost. Saved participant annotations have a separate encrypted store. Exported transcripts and snapshots are unencrypted. A snapshot includes the video frame and source name. Check it before sharing.
 
 ## Command line
+
+For structured scan metrics, automated seeks and live export, see the [metrics interface](metrics.md). See [test coverage](coverage.md) for the separate Swift report.
 
 Run these commands from a built checkout. Substitute your own path. The snapshot command writes a new PNG and will not overwrite a file.
 
@@ -80,12 +118,13 @@ Run these commands from a built checkout. Substitute your own path. The snapshot
 app=dist/Telemio.app/Contents/MacOS/Telemio
 "$app" --analyze /path/to/recording.mp4
 "$app" --snapshot /path/to/recording.mp4 16.4 /tmp/replay.png /path/to/captions.srt
+"$app" --snapshot-track /path/to/recording.mp4 16.4 /tmp/track.png auto /path/to/captions.srt
 "$app" --analyze-audio /path/to/recording.mp4
 "$app" --analyze-audio /path/to/recording.mp4 /path/to/captions.srt /tmp/changes.csv "pause > 2s then higher pitch"
 "$app" --preview /tmp/source-chooser.png
 ```
 
-The caption path is optional for snapshots. Snapshot analysis stops at the displayed frame while audio covers the recording. Audio reports accept an optional CSV or JSON destination after the transcript path. The final search expression is optional. Outputs use new filenames.
+The caption path is optional for snapshots. For a focused snapshot, use a visible track number or use `auto` to select the widest detected face at that instant. The command exits with code 3 if no requested track is available. Snapshot analysis stops at the displayed frame while audio covers the recording. Audio reports accept an optional CSV or JSON destination after the transcript path. The final search expression is optional. Outputs use new filenames.
 
 The snapshot renders the native SwiftUI replay view using the decoded frame at or before the requested second, the detector results and the measured audio from that file. Menus are represented by their labels and the movement list is shortened for a fixed-size image. The source chooser uses a decorative waveform in the Telemio wordmark.
 

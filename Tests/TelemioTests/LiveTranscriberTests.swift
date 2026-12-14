@@ -2,6 +2,29 @@ import XCTest
 @testable import Telemio
 
 final class LiveTranscriberTests: XCTestCase {
+    func testStopWarnsOnlyForUnfinishedAppAudioDuringRecognition() {
+        let app = AudioPacketGate()
+        let mic = AudioPacketGate()
+        XCTAssertTrue(mic.admit())
+        func snapshot() -> LiveMetrics.Capture {
+            .init(input: 0, busyDrops: 0, delivery: CaptureTiming().snapshot(at: 1),
+                  appAudioPackets: app.snapshot(), microphonePackets: mic.snapshot())
+        }
+        XCTAssertEqual(Session.liveStopMessage(reason: nil, recognizing: true, capture: snapshot()), "")
+        XCTAssertTrue(app.admit())
+        let frozen = snapshot()
+        app.finish(delivered: false)
+        XCTAssertEqual(Session.liveStopMessage(reason: nil, recognizing: false, capture: frozen), "")
+        XCTAssertEqual(Session.liveStopMessage(reason: nil, recognizing: true, capture: snapshot()), "")
+        let warning = Session.liveStopMessage(reason: nil, recognizing: true, capture: frozen)
+        XCTAssertTrue(warning.contains("missing final words"))
+        let interrupted = Session.liveStopMessage(reason: "Access revoked.", recognizing: true, capture: frozen)
+        XCTAssertTrue(interrupted.contains("Access revoked."))
+        XCTAssertTrue(interrupted.contains(warning))
+        XCTAssertEqual(Session.liveStopMessage(reason: nil, recognizing: true, capture: nil), "")
+        mic.finish(delivered: false)
+    }
+
     func testOptInRequestNeverAllowsNetworkRecognition() {
         let request = LiveTranscriber.localRequest()
         XCTAssertTrue(request.requiresOnDeviceRecognition)

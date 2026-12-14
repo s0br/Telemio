@@ -1,4 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+extension VoicePoint {
+    var displayLevel: Double? {
+        guard !flags.contains(.invalid), let levelDB, levelDB.isFinite else { return nil }
+        return levelDB
+    }
+}
 
 /// All readings come from one source mix, independent of face and speaker selections.
 struct SignalStrip: View {
@@ -11,9 +19,9 @@ struct SignalStrip: View {
 
     var body: some View {
         let window = trace.recent(at: time, span: span)
-        let last = window.last.flatMap { time - $0.time < 0.25 ? $0 : nil }
-        let hz = last?.pitchHz.map { String(format: "%.0f Hz", $0) } ?? "— Hz"
-        let db = last?.levelDB.map { String(format: "%.0f dBFS", $0) } ?? "— dBFS"
+        let last = window.last.flatMap { (0..<0.25).contains(time - $0.time) ? $0 : nil }
+        let hz = last?.usablePitch.map { String(format: "%.0f Hz", $0) } ?? "— Hz"
+        let db = last?.displayLevel.map { String(format: "%.0f dBFS", $0) } ?? "— dBFS"
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "waveform").foregroundStyle(HUDStyle.aqua)
@@ -26,6 +34,7 @@ struct SignalStrip: View {
                 Text(db).foregroundStyle(HUDStyle.gold)
                 Spacer(minLength: 0)
             }.font(.system(size: compact ? 12 : 14, weight: .medium, design: .monospaced))
+                .lineLimit(1).minimumScaleFactor(0.85)
             if !compact {
                 GeometryReader { proxy in
                     Canvas { ctx, size in
@@ -34,21 +43,21 @@ struct SignalStrip: View {
                             let x = w * CGFloat(i) / 4
                             ctx.hudLine(CGPoint(x: x, y: 0), CGPoint(x: x, y: h), .white.opacity(0.09))
                         }
-                        var previous: (point: CGPoint, time: Double)?
+                        var previous: (point: CGPoint, sample: VoicePoint)?
                         for sample in window {
                             let x = w * (1 - (time - sample.time) / span)
-                            if let db = sample.levelDB, db.isFinite {
+                            if let db = sample.displayLevel {
                                 let y = h * (1 - max(0, min(1, (db + 65) / 65)) * 0.85)
                                 ctx.hudLine(.init(x: x, y: h), .init(x: x, y: y), HUDStyle.gold.opacity(0.54),
                                             width: max(1, w / 175))
                             }
-                            guard let hz = sample.pitchHz, hz.isFinite else { previous = nil; continue }
+                            guard let hz = sample.usablePitch else { previous = nil; continue }
                             let y = 2 + (h - 4) * (1 - min(1, max(0, (hz - 65) / 335)))
                             let p = CGPoint(x: x, y: y)
-                            if let previous, sample.time - previous.time < 0.15 {
+                            if let previous, sample.follows(previous.sample) {
                                 ctx.hudLine(previous.point, p, HUDStyle.aqua, width: 1.6)
                             } else { ctx.hudDot(p, 1, HUDStyle.aqua) }
-                            previous = (p, sample.time)
+                            previous = (p, sample)
                         }
                     }
                     .contentShape(Rectangle())
@@ -59,29 +68,44 @@ struct SignalStrip: View {
                 }.frame(height: 48)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue("Mix pitch " + (last?.usablePitch == nil ? "unavailable" : hz)
+            + ", level " + (last?.displayLevel == nil ? "unavailable" : db))
         .help("Pitch estimate in cyan, RMS level in gold. Gaps indicate unavailable measurements. The signal can contain several voices or music.")
     }
 }
 
 struct SignalInspector: View {
     @ObservedObject var s: Session
+    var showRecordingAudio = true
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if s.mode != .live {
+            if s.mode != .live && showRecordingAudio {
                 SignalStrip(title: s.voiceStatus, trace: s.voice, time: s.time) { t in
                     s.pause()
                     s.seek(t)
                 }
-            } else {
+            } else if s.mode == .live {
                 if s.appAudio { SignalStrip(title: "App mix", trace: s.voice, time: s.time) }
                 if s.micAudio { SignalStrip(title: "Microphone", trace: s.microphone, time: s.time) }
                 Text(s.performance.summary + (s.deliveryTiming.isEmpty ? "" : "\n" + s.deliveryTiming))
                     .font(.system(size: 10).monospacedDigit()).foregroundStyle(HUDStyle.secondary)
-                    .help("Video analysis cost for the last 300 displayed packets. Busy drops exclude OS drops and UI coalescing.")
+                    .help("Video analysis cost for the last 300 displayed packets. Busy drops exclude OS drops and UI coalescing. Stop capture to export these metrics.")
+                if s.liveEnded, let metrics = s.finalLiveMetrics {
+                    Button("Export live metrics…", systemImage: "square.and.arrow.up") {
+                        export(metrics)
+                    }.controlSize(.small)
+                    .help("Save aggregate performance, coverage and buffer counts as JSON. No media or conversation text.")
+                }
             }
             if s.postureEnabled, !s.liveEnded {
-                let matches = (s.currentFrame?.poses ?? []).filter { s.selected == nil || $0.track == s.selected }
+                let matches = s.currentFrame.map { frame in
+                    frame.poses.filter { pose in
+                        pose.isStable && pose.matchedFace(in: frame) != nil &&
+                            (s.selected == nil || pose.track == s.selected)
+                    }
+                } ?? []
                 HStack {
                     Label("Shoulder tilt", systemImage: "figure.stand").foregroundStyle(HUDStyle.secondary)
                     Spacer()
@@ -101,5 +125,15 @@ struct SignalInspector: View {
                 }
             }
         }.padding(.horizontal, 15).padding(.vertical, 12)
+    }
+
+    private func export(_ metrics: LiveMetrics) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "Telemio-Live-Metrics.json"
+        panel.message = "Save the aggregate diagnostics at stop. Excludes window titles, media, captions and speaker names."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try metrics.json().write(to: url, options: .atomic) }
+        catch { s.message = "Could not export live metrics. " + error.localizedDescription }
     }
 }

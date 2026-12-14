@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {"id":"clock-tone","fixture":"tone","required":true,"audio":true,"roles":{"Lee":"seller","Ari":"buyer"},"seek":[[1.4,1.4,0.4],[0.7,0.7,0.0]],"expect":{"frames":20,"audioWindows":20,"captions":2,"labelledCaptions":2,"lastPTS":1.9,"peakFaces":0}},
+    {"id":"silent-grid","fixture":"grid","required":true,"seek":[[1.5,1.5,0.5]],"expect":{"frames":24,"audioWindows":0,"captions":0,"lastPTS":1.91666666667,"peakFaces":0}},
+    {"id":"variable-rate","fixture":"vfr","required":true,"seek":[[1.63,1.6,0.6],[0.41,0.4,0]],"expect":{"frames":12,"audioWindows":0,"lastPTS":1.9}},
+    {"id":"second-track","fixture":"multitrack","required":true,"audio":true,"audioTrack":2,"seek":[[1.4,1.4,0.4]],"expect":{"frames":20,"audioWindows":10,"firstWindowEnd":0.6}},
+    {"id":"missing-signal","fixture":"tone","required":true,"landmarks":true,"expectedFailure":"landmarks","expect":{"frames":20,"peakFaces":0}},
+    {"id":"independent-clip","mediaEnv":"TELEMIO_EVAL_CLIP","digestEnv":"TELEMIO_EVAL_SHA256","annotationsEnv":"TELEMIO_EVAL_LABELS","landmarks":true,"audio":true,"required":false,"timeout":3600,"expect":{"minLandmarkFrames":1}}
+  ]
+}

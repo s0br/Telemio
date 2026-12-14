@@ -10,6 +10,11 @@ struct Detection: Sendable {
     let eye: Double
     let mouth: Double
     var geometry: FaceGeometry? = nil
+    var coarseTilt: TiltWindow.EyeLine? = nil
+}
+
+extension CodingUserInfoKey {
+    static let replayGeometry = CodingUserInfoKey(rawValue: "Telemio.replayGeometry")!
 }
 
 struct FaceSample: Codable, Sendable, Identifiable {
@@ -36,11 +41,29 @@ struct FaceSample: Codable, Sendable, Identifiable {
 
         // Keep the original points array on disk, including for older readers.
         init(from decoder: Decoder) throws {
-            self.init(wrappedValue: try [CGPoint](from: decoder))
+            if decoder.userInfo[.replayGeometry] as? Bool == true {
+                let bytes = try decoder.singleValueContainer().decode(Data.self)
+                let stride = MemoryLayout<SIMD2<UInt16>>.stride
+                guard bytes.count % stride == 0 else { throw CocoaError(.fileReadCorruptFile) }
+                var buffer = [SIMD2<UInt16>](repeating: .zero, count: bytes.count / stride)
+                _ = buffer.withUnsafeMutableBytes { bytes.copyBytes(to: $0) }
+                self.init(pairs: buffer)
+            } else {
+                self.init(wrappedValue: try [CGPoint](from: decoder))
+            }
+        }
+
+        private init(pairs: [SIMD2<UInt16>]) {
+            self.pairs = pairs
         }
 
         func encode(to encoder: Encoder) throws {
-            try wrappedValue.encode(to: encoder)
+            if encoder.userInfo[.replayGeometry] as? Bool == true {
+                var container = encoder.singleValueContainer()
+                try container.encode(pairs.withUnsafeBytes { Data($0) })
+            } else {
+                try wrappedValue.encode(to: encoder)
+            }
         }
     }
 
@@ -54,21 +77,15 @@ struct FaceSample: Codable, Sendable, Identifiable {
     let eye: Double?
     let mouth: Double?
     var dynamics: FaceDynamics? = nil
+
 }
 
 struct AnalysisFrame: Codable, Sendable {
     let time: Double
     let faces: [FaceSample]
     var poses: [PostureSample] = []
-}
-
-struct MotionEvent: Codable, Sendable {
-    let track: Int
-    let start: Double
-    let end: Double
-    let label: String
-    let change: Double
-    var peakTime: Double? = nil
+    var sourceEpoch: UInt64? = nil
+    var zoomRegions: [ZoomRegion]? = nil
 }
 
 struct TranscriptLine: Codable, Sendable, Equatable {
@@ -83,10 +100,13 @@ struct Milestone: Codable, Sendable, Equatable {
     let label: String
     let evidence: String
     let level: Int
+    var turn: SalesAnchor? = nil
 }
 
 struct CoachSnapshot: Sendable {
     var commitment: SalesCommitment? = nil
+    var actions: [SalesCommitment] = []
+    var criterionEvidence: [SalesAnchor] = []
     var status = "Awaiting transcript"
     var prompt = ""
     var milestones: [Milestone] = []
@@ -100,4 +120,5 @@ struct Recording: Sendable {
     let url: URL
     var transcript: [TranscriptLine] = []
     var sourceID: String? = nil
+    var workspace: PrivateWorkspace? = nil
 }

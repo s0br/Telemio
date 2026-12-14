@@ -63,6 +63,7 @@ struct MomentIndex: Sendable {
         var lastEnd: [String: Double] = [:]
         var totals: [String: Double] = [:]
         for (i, cue) in cues.enumerated() {
+            if Task.isCancelled { return }
             let speaker = cue.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
             rows.append(Row(id: "c\(i)", time: cue.start, kind: .captions,
                             name: speaker.isEmpty ? "Unlabelled" : speaker, detail: cue.text,
@@ -110,8 +111,7 @@ struct MomentIndex: Sendable {
             }
         }
 
-        for (i, event) in events.enumerated() where event.start.isFinite && event.start >= 0
-            && event.end.isFinite && event.end >= event.start && event.end <= duration && event.change.isFinite {
+        for (i, event) in events.enumerated() where event.isConfirmed(through: duration) && event.end <= duration {
             rows.append(Row(id: "m\(i)", time: event.start, kind: .motion, name: "Track \(event.track)",
                             detail: event.label + "  " + HUDMetric.percent(event.change)))
         }
@@ -133,7 +133,8 @@ struct MomentIndex: Sendable {
         if search.isEmpty { return scope == .all ? rows : rows.filter(scoped) }
         let searchClock = search.contains(":")
         func hit(_ row: Row) -> Bool {
-            row.name.localizedStandardContains(search)
+            guard !Task.isCancelled else { return false }
+            return row.name.localizedStandardContains(search)
                 || row.detail.localizedStandardContains(search)
                 || (searchClock && HUDTime.clock(row.time).contains(search))
         }
@@ -159,6 +160,7 @@ struct MomentExplorer: View {
     let live: Bool
     let onSeek: (Double) -> Void
     var audio = VoiceTrace()
+    var audioTrack = 1
 
     @Environment(\.dismiss) private var dismiss
     @State private var scope: MomentIndex.Scope = .all
@@ -168,6 +170,7 @@ struct MomentExplorer: View {
     @State private var pendingDelete: UUID?
     @State private var index = MomentIndex(lines: [], events: [], marks: [], duration: 0, live: false)
     @State private var matches: [MomentIndex.Row] = []
+    @State private var filtering: Task<Void, Never>?
     @FocusState private var searchFocused: Bool
     @FocusState private var labelFocused: Bool
 
@@ -198,7 +201,7 @@ struct MomentExplorer: View {
                     Button { searchFocused = true } label: { Image(systemName: "magnifyingglass") }
                         .buttonStyle(.plain).keyboardShortcut("f").help("Find a moment (⌘F)")
                     TextField("Search words, speaker or time", text: $query)
-                        .textFieldStyle(.plain).focused($searchFocused)
+                        .textFieldStyle(.plain).focused($searchFocused).accessibilityIdentifier("search.query")
                         .onSubmit { if !live, let first = matches.first { jump(first) } }
                     if !query.isEmpty {
                         Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -220,13 +223,15 @@ struct MomentExplorer: View {
         .background(HUDStyle.panel).tint(HUDStyle.aqua).preferredColorScheme(.dark)
         .task(id: revision) {
             let lines = lines, events = events, marks = marks, duration = duration, live = live, audio = audio
-            let updated = await Task.detached(priority: .userInitiated) {
+            let task = Task.detached(priority: .userInitiated) {
                 MomentIndex(lines: lines, events: events, marks: marks, duration: duration, live: live, audio: audio)
-            }.value
+            }
+            let updated = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
             guard !Task.isCancelled else { return }
             index = updated
             refresh()
         }
+        .onDisappear { filtering?.cancel() }
         .onChange(of: query) {
             if query.isEmpty { following = false }
             refresh()
@@ -245,11 +250,25 @@ struct MomentExplorer: View {
         }
     }
 
-    private func refresh() { matches = index.matches(scope, query: query, includeFollowing: following) }
+    private func refresh() {
+        filtering?.cancel()
+        let index = index, scope = scope, query = query, following = following
+        matches = []
+        filtering = Task {
+            if !query.isEmpty { try? await Task.sleep(for: .milliseconds(75)) }
+            guard !Task.isCancelled else { return }
+            let task = Task.detached(priority: .userInitiated) {
+                index.matches(scope, query: query, includeFollowing: following)
+            }
+            let result = await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+            guard !Task.isCancelled else { return }
+            matches = result
+        }
+    }
 
     private func jump(_ row: MomentIndex.Row) {
-        guard !live else { return }
-        onSeek(row.leadIn)
+        guard !live, let target = HUDTime.replayTarget(row.time, duration: duration) else { return }
+        onSeek(target)
         dismiss()
     }
 
@@ -323,11 +342,11 @@ struct MomentExplorer: View {
                         Text(row.detail).multilineTextAlignment(.leading).foregroundStyle(.white.opacity(0.91))
                         if let detail = row.acoustics {
                             Text(detail).font(.caption.monospacedDigit()).foregroundStyle(HUDStyle.secondary)
-                                .help("All sounds on track 1 in this caption interval. Pitch is the median of periodic windows. Level is the highest 100 ms RMS.")
+                                .help("All sounds on track \(audioTrack) in this caption interval. Pitch is the median of periodic windows. Level is the highest 100 ms RMS.")
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.foregroundStyle(row.kind.tint).contentShape(Rectangle())
-            }.buttonStyle(.plain).disabled(live)
+            }.buttonStyle(.plain).disabled(live).accessibilityIdentifier("search.hit.\(row.id)")
             if let id = row.markID {
                 Button { edit(marks.first { $0.id == id }) } label: { Image(systemName: "pencil") }
                     .buttonStyle(.plain).help("Rename bookmark")

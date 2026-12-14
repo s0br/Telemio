@@ -8,6 +8,25 @@ final class ResearchValidationTests: XCTestCase {
         MotionEvent(track: track, start: t, end: t + 0.16, label: label, change: -60)
     }
 
+    func testIndependentReviewersNeedSameTileEvenWhenOnsetsAreIdentical() throws {
+        // One quarter tile nested in half a screen has exactly 0.5 intersection over union.
+        let left = Validation.Tile(x: 0, y: 0, width: 0.5, height: 1)
+        let nested = Validation.Tile(x: 0, y: 0, width: 0.25, height: 1)
+        let right = Validation.Tile(x: 0.5, y: 0, width: 0.5, height: 1)
+        let reviewers = Validation.Reviewers(first: [
+            .init(category: .blink, start: 1, tile: left),
+            .init(category: .blink, start: 2, tile: left)
+        ], second: [
+            .init(category: .blink, start: 1, tile: right),
+            .init(category: .blink, start: 2, tile: right),
+            .init(category: .blink, start: 2.05, tile: nested)
+        ])
+        let agreement = reviewers.agreement(for: .blink, tolerance: 0.1)
+        XCTAssertEqual(agreement.matched, 1)
+        XCTAssertEqual(agreement.onsetF1, 0.4)
+        XCTAssertEqual(try XCTUnwrap(agreement.meanAbsoluteDifferenceMS), 50, accuracy: 1e-6)
+    }
+
     func testOnsetsUseDisjointPairsAndDefinedDenominators() throws {
         let reference = Validation.Reference(events: [
             .init(category: .blink, start: 2), .init(category: .blink, start: 1),

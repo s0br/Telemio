@@ -23,7 +23,7 @@ struct FacialSignals: View {
                     if !faces.isEmpty {
                         Divider()
                         ForEach(faces.sorted { $0.id < $1.id }) { face in
-                            Button("Track \(face.id)") { s.selected = face.id }
+                            Button("Track \(face.id)") { s.inspectTrack(face.id) }
                         }
                     }
                 } label: {
@@ -59,7 +59,7 @@ struct FacialSignals: View {
         if s.analyzing && s.through < s.time { return "Scanning video…" }
         guard let face else { return s.selected == nil ? "Waiting for a face" : "Track out of view" }
         if isBox(face) { return "Unavailable · face box only" }
-        if face.quality < 0.5 { return "Low landmark quality" }
+        if !face.quality.isFinite || face.quality < 0.5 { return "Low landmark quality" }
         if HUDMetric.ranked(face).isEmpty { return "Calibrating baseline…" }
         return "Change from baseline"
     }
@@ -74,11 +74,11 @@ struct FacialSignals: View {
     }
 
     private func samples(for track: Int?, at now: Double) -> [Sample] {
-        guard let track else { return [] }
+        guard let track, let current = s.currentFrame else { return [] }
         // Preserve missing observations. Filtering them out bridges short
         // occlusions and can make an interrupted movement look continuous.
         return s.trace.compactMap { frame in
-            guard (0...3).contains(now - frame.time) else { return nil }
+            guard (0...3).contains(now - frame.time), frame.sourceEpoch == current.sourceEpoch else { return nil }
             let face = frame.faces.first { $0.id == track }
             return Sample(time: frame.time, face: face)
         }

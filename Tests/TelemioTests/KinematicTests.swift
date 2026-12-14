@@ -199,3 +199,57 @@ final class KinematicTests: XCTestCase {
         XCTAssertTrue(markers.allSatisfy { $0.track == 2 && $0.change.isFinite })
     }
 }
+
+extension KinematicTests {
+    func testInterruptedOrRepeatedShortOpeningsDoNotBecomeSustainedEvents() {
+        // Geometry controls for short syllabic openings, bursts, partial views,
+        // and an unavailable aperture during an otherwise sustained opening.
+        for variant in 0...3 {
+            let engine = MotionEngine()
+            var markers: [MotionEvent] = []
+            for tick in 0...135 {
+                var open = (60..<96).contains(tick)
+                if variant == 0 { open = open && tick % 6 < 3 }
+                if variant == 1 { open = open && tick % 16 < 11 }
+                let quality = variant == 2 && tick == 78 ? 0.53 : 0.95
+                let aperture = variant == 3 && tick == 78 ? Double.nan : (open ? 0.21 : 0.01)
+                let signal = face(geometry, mouth: aperture, quality: quality)
+                markers += engine.process([signal], at: Double(tick) / 20).events
+            }
+            XCTAssertFalse(markers.contains { $0.label == "Sustained opening" || $0.label == "Mouth opening cycle" },
+                           "variant \(variant)")
+        }
+    }
+
+    func testQualityLossBreaksPendingFacialCyclesBeforeRecovery() {
+        let engine = MotionEngine()
+        var markers: [MotionEvent] = []
+        for tick in 0...150 {
+            var g = geometry
+            if (50..<55).contains(tick) { g.leftEye = 0.012; g.rightEye = 0.01 }
+            if (72..<77).contains(tick) { g.pitch = -17 }
+            if (94..<99).contains(tick) { g.yaw = 17 }
+            if (105..<110).contains(tick) { g.yaw = -19 }
+            let quality = [54, 76, 102].contains(tick) ? 0.1 : 0.95
+            markers += engine.process([face(g, quality: quality)], at: Double(tick) / 20).events
+        }
+        XCTAssertFalse(markers.contains { $0.label == "Blink" || $0.label.hasPrefix("Head nod") || $0.label.hasPrefix("Head shake") })
+    }
+
+    func testPoseLossInterruptsWristApproachAndPostureChangeBetweenReadings() {
+        for variant in 0...2 {
+            let body = BodyDynamics()
+            let far = CGPoint(x: 0.35, y: 0.62), near = CGPoint(x: 0.51, y: 0.26)
+            for i in 0..<7 { XCTAssertTrue(body.process(frame(Double(i) / 5, wrist: far)).isEmpty) }
+            let start = frame(1.4, width: 0.26, wrist: near, tilt: 0.12)
+            XCTAssertTrue(body.process(start).isEmpty)
+            let face = FaceSample(id: 2, box: start.faces[0].box, points: [], quality: variant == 0 ? 0.15 : 1,
+                                  brow: nil, eye: nil, mouth: nil)
+            let poses = variant == 1 ? [] : (variant == 2 ? start.poses + start.poses : start.poses)
+            XCTAssertTrue(body.process(AnalysisFrame(time: 1.5, faces: [face], poses: poses)).isEmpty)
+            for i in 8...13 {
+                XCTAssertTrue(body.process(frame(Double(i) / 5, width: 0.26, wrist: near, tilt: 0.12)).isEmpty)
+            }
+        }
+    }
+}

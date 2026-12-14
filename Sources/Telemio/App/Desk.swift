@@ -5,6 +5,9 @@ struct Desk: View {
   @ObservedObject var s: Session
   var preview = false
   @State private var expandSpeakers = true
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @FocusState private var focused: DeskSheet?
+  @State private var returnFocus: DeskSheet?
   private let ink = Color(white: 0.048)
   private let muted = HUDStyle.secondary
 
@@ -15,7 +18,14 @@ struct Desk: View {
       content.buttonStyle(.plain)
     } else {
       content
-        .sheet(item: $s.sheet, onDismiss: s.dismiss) { choice in
+        .onChange(of: s.sheet) { _, presented in
+          if let presented { returnFocus = presented }
+        }
+        .sheet(item: $s.sheet, onDismiss: {
+          s.dismiss()
+          focused = returnFocus
+          returnFocus = nil
+        }) { choice in
           VStack(spacing: 0) {
             if s.mode == .live && !s.liveEnded {
               HStack {
@@ -24,6 +34,7 @@ struct Desk: View {
                 if s.micAudio { Label("Mic on", systemImage: "mic.fill") }
                 Spacer()
                 Button("Stop capture") { s.stopLive() }
+                  .deskControl("capture.stop.sheet", "Stop live capture")
                   .buttonStyle(.borderedProminent).tint(.red)
               }.padding(10).background(HUDStyle.panel)
             }
@@ -31,13 +42,18 @@ struct Desk: View {
             case .moments:
               MomentExplorer(lines: s.lines, events: s.events, marks: $s.marks, time: s.time,
                              duration: s.duration, live: s.mode == .live, onSeek: s.seek,
-                             audio: s.mode == .live ? VoiceTrace() : s.voice)
+                             audio: s.mode == .live ? VoiceTrace() : s.voice, audioTrack: s.audioTrackIndex + 1)
             case .sequences:
-              CorrelationPanel(lines: s.lines, events: s.events, voice: (s.mode == .live && !s.appAudio ? s.microphone : s.voice).points,
+              CorrelationPanel(lines: s.lines, events: s.events, voice: s.voice.points,
+                               microphone: s.mode == .live ? s.microphone.points : [], audioTrack: s.audioTrackIndex + 1,
+                               roles: SearchRoles(sellers: s.sellers.union([s.me]), buyers: s.buyers),
+                               transcriptRevision: s.transcriptRevision, marks: $s.marks,
                                milestones: s.goalsEnabled ? s.reviewedSnapshot.milestones : [],
-                               time: s.mode == .recording ? s.duration : s.time, live: s.mode == .live, onSeek: s.seek)
+                               time: s.mode == .recording ? s.duration : s.time, live: s.mode == .live, onSeek: s.seek,
+                               reactions: s.searchReactions)
             case .voices:
-              VoiceLab(lines: s.lines, trace: s.mode == .live && !s.appAudio ? s.microphone : s.voice,
+              VoiceLab(s: s, sourceLabel: s.mode == .recording ? "Audio track \(s.audioTrackIndex + 1)" :
+                       (s.appAudio ? "App mix" : (s.micAudio ? "Microphone" : "No audio selected")), lines: s.lines, trace: s.mode == .live && !s.appAudio ? s.microphone : s.voice,
                        time: s.mode == .recording ? s.duration : s.time, canSeek: s.mode == .recording,
                        onSeek: s.seek, onApply: s.applySpeakerLabels)
             case .replay:
@@ -46,21 +62,15 @@ struct Desk: View {
               AssistantPanel(lines: s.assistantLines, time: s.assistantTime,
                              allowLogin: s.mode != .live || s.liveEnded, canSeek: s.mode != .live,
                              onSeek: s.seek, events: s.assistantEvents, voice: s.assistantVoice,
-                             milestones: s.assistantMarkers, live: s.mode == .live)
+                             milestones: s.assistantMarkers, live: s.mode == .live,
+                             revision: s.transcriptRevision, onAccept: s.acceptAssistantWording)
             default:
               DeskPanel(s: s, choice: choice)
             }
           }.preferredColorScheme(.dark)
         }
         .dropDestination(for: URL.self) { files, _ in
-          guard s.mode != .live, s.sheet == nil, let url = files.first, url.isFileURL else { return false }
-          let isText: (URL) -> Bool = { ["srt", "vtt", "json"].contains($0.pathExtension.lowercased()) }
-          if let movie = files.first(where: { !isText($0) && $0.isFileURL }) {
-            s.openSource(movie, captions: files.first { $0.isFileURL && isText($0) })
-          } else if s.mode == .recording {
-            s.captions(url)
-          } else { return false }
-          return true
+          s.acceptDrop(files)
         }
 
     }
@@ -74,8 +84,15 @@ struct Desk: View {
           ProgressView().controlSize(.small)
           Text("Converting WebM to a local MP4…")
           Spacer()
-          Button("Cancel conversion", action: s.cancelConversion)
+          Button("Cancel conversion", action: s.cancelConversion).accessibilityIdentifier("convert.cancel")
         }.padding(10).background(HUDStyle.panel)
+      }
+      if !preview && s.sheet == nil && s.cleanupWarning {
+        HStack {
+          Label(MeetingsClient.Failure.cleanup.localizedDescription, systemImage: "exclamationmark.triangle")
+          Spacer()
+          Button("Dismiss") { s.cleanupWarning = false }
+        }.font(.callout).padding(10).background(HUDStyle.gold.opacity(0.12))
       }
       if s.sheet == nil && !s.message.isEmpty {
         HStack {
@@ -86,7 +103,7 @@ struct Desk: View {
             s.message = ""
           } label: {
             Image(systemName: "xmark")
-          }.buttonStyle(.plain)
+          }.buttonStyle(.plain).deskControl("status.dismiss", "Dismiss message")
         }.padding(10).background(HUDStyle.gold.opacity(0.09))
       }
       if s.mode == .idle {
@@ -99,7 +116,7 @@ struct Desk: View {
             if s.mode == .live {
               if !s.liveEnded { liveNotes }
               else if !s.lines.isEmpty {
-                Button("Edit or export transcript") { s.choose(.transcript) }.padding(12)
+                Button("Edit or export transcript") { s.choose(.transcript) }.accessibilityIdentifier("desk.transcript").focused($focused, equals: .transcript).padding(12)
               }
             } else { captionBar }
             if s.goalsEnabled {
@@ -108,15 +125,20 @@ struct Desk: View {
                 .frame(height: 100).padding(.vertical, 5)
             }
             if s.mode == .recording {
+              if !s.diagnostics { MomentRuler(s: s) } else {
               ReviewTimeline(duration: s.duration, time: s.time, events: s.events, lines: s.lines,
                              milestones: s.goalsEnabled ? s.coach.milestones : [], selected: s.selected,
-                             onSeek: s.seek, marks: s.marks, voice: s.voice, expandSpeakers: expandSpeakers)
+                             onSeek: s.seek, marks: s.marks, voice: s.voice, expandSpeakers: expandSpeakers, audioTrack: s.audioTrackIndex + 1)
+              }
               transport
             }
           }.padding(.horizontal, 14).padding(.bottom, 6)
-          if s.showEvents {
+          if !s.diagnostics && s.reviewPanel && !s.liveEnded {
             Divider()
-            inspector.frame(width: 294)
+            ReplayRail(s:s, preview:preview).frame(width:326)
+          } else if s.diagnostics && s.showEvents {
+            Divider()
+            inspector.frame(width: s.selected == nil ? 294 : 318)
           }
         }
       }
@@ -124,13 +146,14 @@ struct Desk: View {
     .frame(minWidth: 980, minHeight: 690)
     .foregroundStyle(.white).background(ink).tint(HUDStyle.aqua)
     .preferredColorScheme(.dark)
+    .transaction { if reduceMotion { $0.disablesAnimations = true } }
   }
 
   private var header: some View {
     HStack(spacing: 9) {
       if s.mode != .live {
         Button { s.closeSource() } label: { Image(systemName: "chevron.left") }
-          .help("Return to sources").buttonStyle(.plain)
+          .deskControl("source.home", "Return to sources").help("Return to sources").buttonStyle(.plain)
       }
       PulseGlyph().frame(width: 24, height: 24)
       Text("Telemio").font(.system(size: 21, weight: .semibold)).tracking(-0.6)
@@ -140,13 +163,13 @@ struct Desk: View {
         .lineLimit(1).truncationMode(.middle)
       Spacer()
       Group {
-        Button("Sequences", systemImage: "point.3.connected.trianglepath.dotted") { s.choose(.sequences) }
+        Button("Sequences", systemImage: "point.3.connected.trianglepath.dotted") { s.choose(.sequences) }.accessibilityIdentifier("desk.sequences").focused($focused, equals: .sequences)
           .help("Find patterns across movement, voice and words. Export an analysis report.")
-        Button("Voice", systemImage: "waveform") { s.choose(.voices) }
+        Button("Voice", systemImage: "waveform") { s.choose(.voices) }.accessibilityIdentifier("desk.voices").focused($focused, equals: .voices)
           .help("Pitch, voice quality, speaker groups and delivery")
-        Button("Moments", systemImage: "text.magnifyingglass") { s.choose(.moments) }
+        Button("Moments", systemImage: "text.magnifyingglass") { s.choose(.moments) }.accessibilityIdentifier("desk.moments").focused($focused, equals: .moments)
           .keyboardShortcut("f")
-        Button("Ask AI", systemImage: "sparkles") { s.choose(.assistant) }
+        Button("Ask AI", systemImage: "sparkles") { s.choose(.assistant) }.accessibilityIdentifier("desk.assistant").focused($focused, equals: .assistant)
           .help("Review captions or measurements with a local model or ChatGPT")
         if s.mode == .live && s.liveEnded {
           Button("Leave session") { s.closeSource() }
@@ -156,6 +179,7 @@ struct Desk: View {
           }
           Toggle("Overlay", isOn: $s.liveOverlayEnabled).toggleStyle(.switch).controlSize(.small)
           Button("Stop capture", systemImage: "stop.fill") { s.stopLive() }
+            .deskControl("capture.stop", "Stop live capture").layoutPriority(10)
             .buttonStyle(.borderedProminent).tint(.red)
         } else {
           Button("Open video", systemImage: "folder", action: s.openMovie)
@@ -166,16 +190,20 @@ struct Desk: View {
           }
           .buttonStyle(DeskButton(accent: true))
         }
+        Button("Settings", systemImage: "gearshape") { s.choose(.settings) }
+          .deskControl("desk.settings", "Settings").focused($focused, equals: .settings).help("Settings  ⌘,")
         Button {
           s.choose(.history)
         } label: {
           Image(systemName: "clock.arrow.circlepath")
-        }.help("Saved reviews")
+        }.deskControl("desk.history", "Saved reviews").focused($focused, equals: .history).help("Saved reviews")
         if s.mode != .idle {
           Button {
-            s.showEvents.toggle()
-            s.showSignals = s.showEvents
-          } label: { Image(systemName: "sidebar.right") }.help("Toggle signal inspector")
+            if s.diagnostics {
+              s.showEvents.toggle()
+              s.showSignals = s.showEvents
+            } else { s.reviewPanel.toggle() }
+          } label: { Image(systemName: "sidebar.right") }.deskControl("desk.inspector", "Toggle sidebar").help("Toggle sidebar")
         }
       }.buttonStyle(DeskButton())
     }.padding(.horizontal, 17).frame(height: 50).background(HUDStyle.panel)
@@ -188,8 +216,16 @@ struct Desk: View {
           ? Color.red : HUDStyle.aqua
       )
       .frame(width: 7, height: 7)
-      Text(s.status).font(.system(size: 12, weight: .medium)).lineLimit(1).foregroundStyle(muted)
-        .monospacedDigit()
+      if s.diagnostics || s.mode == .live {
+        Text(s.mode == .live && !s.diagnostics ? (s.liveEnded ? "Capture ended" : "Live capture") : s.status)
+          .font(.system(size: 12, weight: .medium)).lineLimit(1).foregroundStyle(muted).monospacedDigit()
+      } else {
+        Text(s.loop.isActive ? (s.playing ? "Replaying selection" : "Selection paused") : (s.playing ? "Playing" : "Paused"))
+        if s.analyzing {
+          Text("Background index  \(Int(min(1,s.through / max(0.01,s.duration))*100))%")
+            .foregroundStyle(muted).monospacedDigit().lineLimit(1)
+        }
+      }
       Spacer()
       if s.mode == .live && !s.liveEnded {
         if s.appAudio { Label("App audio", systemImage: "waveform").foregroundStyle(HUDStyle.aqua) }
@@ -197,56 +233,85 @@ struct Desk: View {
       }
       Button(action: s.bookmark) {
         Label(s.marks.isEmpty ? "Mark" : "\(s.marks.count)", systemImage: "bookmark")
-      }.keyboardShortcut("b").help("Bookmark the playhead. Edit in Moments.")
+      }.deskControl("desk.mark", "Bookmark current time").keyboardShortcut("b").help("Bookmark the playhead. Edit in Moments.")
       if !preview {
       Menu {
+        Toggle("Participant boxes", isOn: $s.options.frames)
+        Toggle("Participant labels", isOn: $s.options.labels)
         Toggle("Meeting goals", isOn: $s.goalsEnabled)
         if s.mode == .recording {
-          Toggle("Separate speaker lanes", isOn: $expandSpeakers)
+          if s.audioTrackCount > 1 {
+            Picker("Audio track", selection: Binding(get: { s.audioTrackIndex }, set: s.selectAudioTrack)) {
+              ForEach(0..<s.audioTrackCount, id: \.self) { i in
+                Text("Track \(i + 1)").tag(i)
+              }
+            }
+          }
+          if s.diagnostics { Toggle("Separate speaker lanes", isOn: $expandSpeakers) }
         }
+        if s.diagnostics {
         Button(s.showSignals && s.showEvents ? "Hide signal graphs" : "Show signal graphs") {
           s.showSignals = !(s.showSignals && s.showEvents)
           if s.showSignals { s.showEvents = true }
         }
+        }
         if s.mode != .live {
-          Toggle(s.mode == .recording ? "Upper body · rescan video" : "Upper body",
+          Toggle(s.mode == .recording ? "Upper body · separate pass" : "Upper body",
                  isOn: Binding(get: { s.postureEnabled }, set: s.togglePosture))
         }
+        if s.diagnostics {
         Toggle("Detailed HUD", isOn: $s.showDetails)
         Toggle("Show HUD", isOn: $s.showHUD)
+        if s.mode == .recording {
+          Divider()
+          Button("Export recording metrics…", action: s.exportRecordingMetrics)
+            .disabled(!s.recordingMetrics.finished)
+        }
+        }
       } label: {
-        Label("Signals", systemImage: "waveform")
-      }.fixedSize()
+        Label("Options", systemImage: "slider.horizontal.3")
+      }.fixedSize().accessibilityIdentifier("desk.signals")
+      if s.diagnostics {
       Menu {
         Button("All tracks") { s.selected = nil }
         ForEach(s.currentFrame?.faces ?? []) { face in
-          Button("Track \(face.id)") { s.selected = face.id }
+          Button("Track \(face.id)") { s.inspectTrack(face.id) }
         }
       } label: {
         Text(s.selected.map { "Track \($0)" } ?? "All tracks")
       }
       .fixedSize()
+      }
       if s.goalsEnabled {
-        Button("Goal", systemImage: "scope") { s.showSetup.toggle() }
+        Button("Goal", systemImage: "scope") { s.showSetup.toggle() }.accessibilityIdentifier("desk.goal")
           .foregroundStyle(HUDStyle.aqua)
           .popover(isPresented: $s.showSetup) { RolePicker(s: s) }
       }
       } else {
-        Label("Goal", systemImage: "scope").foregroundStyle(HUDStyle.aqua)
-        Label("Signals", systemImage: "waveform")
-        Text("All tracks")
+        if s.goalsEnabled { Label("Goal", systemImage: "scope").foregroundStyle(HUDStyle.aqua) }
+        Label("Options", systemImage:"slider.horizontal.3")
       }
+      Button {
+        s.diagnostics.toggle()
+        if s.diagnostics { s.showEvents = true; s.showSignals = true }
+      } label: {
+        Label(s.diagnostics ? "Back to review" : "Diagnostics", systemImage: s.diagnostics ? "arrow.uturn.backward" : "stethoscope")
+      }.accessibilityIdentifier("desk.diagnostics").foregroundStyle(s.diagnostics ? HUDStyle.aqua : muted)
+      if s.diagnostics {
       Button {
         s.showDetails.toggle()
       } label: {
         Image(systemName: s.showDetails ? "chart.xyaxis.line" : "viewfinder")
-      }.disabled(!s.showHUD).help("Switch compact or detailed tracking")
+      }.deskControl("hud.detail", "Detailed tracking").accessibilityValue(s.showDetails ? "On" : "Off")
+      .disabled(!s.showHUD).help("Switch compact or detailed tracking")
       Button {
         s.showHUD.toggle()
       } label: {
         Image(systemName: s.showHUD ? "eye" : "eye.slash")
       }
+      .deskControl("hud.visible", "Facial overlays").accessibilityValue(s.showHUD ? "On" : "Off")
       .help("Show or hide facial overlays")
+      }
     }.buttonStyle(.plain).font(.system(size: 13, weight: .medium)).frame(height: 39)
   }
 
@@ -272,14 +337,14 @@ struct Desk: View {
             ProgressView().controlSize(.small)
             Button("Cancel transcript") { s.cancelTranscription() }
           } else {
-            Button("Transcribe on Mac", action: s.transcribe).disabled(s.duration <= 0)
-              .help("Draft captions from the first audio track using the current language. Requires Speech Recognition access.")
+            Button("Transcribe on Mac", action: s.transcribe).disabled(s.duration <= 0 || s.audioTrackCount == 0)
+              .help("Draft captions from the selected audio track using the current language. Requires Speech Recognition access.")
           }
         }
         Button(s.lines.isEmpty ? "Add captions" : "Replace") { s.captions() }
       }
-      if !s.lines.isEmpty {
-        Button("Transcript") { s.choose(.transcript) }.buttonStyle(DeskButton())
+      if !s.lines.isEmpty || s.mode == .recording {
+        Button("Transcript") { s.choose(.transcript) }.accessibilityIdentifier("desk.transcript").focused($focused, equals: .transcript).buttonStyle(DeskButton())
       }
     }.font(.system(size: 13)).padding(.horizontal, 5).frame(height: 33)
   }
@@ -291,18 +356,18 @@ struct Desk: View {
       } label: {
         Image(systemName: "backward.frame.fill")
       }
-      .keyboardShortcut(.leftArrow, modifiers: []).help("Previous frame")
+      .deskControl("player.previous", "Previous frame").keyboardShortcut(.leftArrow, modifiers: []).help("Previous frame")
       Button(action: s.togglePlayback) {
         Image(systemName: s.playing ? "pause.fill" : "play.fill")
           .font(.system(size: 17)).foregroundStyle(ink)
           .frame(width: 36, height: 36).background(HUDStyle.aqua, in: Circle())
-      }.keyboardShortcut(.space, modifiers: [])
+      }.deskControl("player.play", s.playing ? "Pause" : "Play").keyboardShortcut(.space, modifiers: [])
       Button {
         s.step(1)
       } label: {
         Image(systemName: "forward.frame.fill")
       }
-      .keyboardShortcut(.rightArrow, modifiers: []).help("Next frame")
+      .deskControl("player.next", "Next frame").keyboardShortcut(.rightArrow, modifiers: []).help("Next frame")
       if preview { Text("1×") } else {
       Menu {
         ForEach([Float(0.25), 0.5, 0.75, 1, 1.5, 2], id: \.self) { value in
@@ -312,19 +377,61 @@ struct Desk: View {
         Text("\(s.speed.formatted())×")
       }.fixedSize()
       }
-      Text(HUDTime.precise(s.time)).fontWeight(.semibold)
+      Text(HUDTime.precise(s.time)).fontWeight(.semibold).accessibilityIdentifier("player.time")
       Text("/  " + HUDTime.precise(s.duration)).foregroundStyle(muted)
+      if !preview { IntervalControls(s: s) }
       Spacer()
       Button("Compare", systemImage: "rectangle.split.2x1", action: s.compare).disabled(
         s.duration <= 0
       )
+      .accessibilityIdentifier("desk.compare").focused($focused, equals: .compare)
       .help("Compare the current frame with one second earlier")
-      Button(s.goalsEnabled ? "Review & outcome" : "Notes", systemImage: "square.and.pencil") { s.choose(.notebook) }
+      Button(s.goalsEnabled ? "Review & outcome" : "Notes", systemImage: "square.and.pencil") { s.choose(.notebook) }.accessibilityIdentifier("desk.notebook").focused($focused, equals: .notebook)
     }.monospacedDigit().font(.system(size: 13, weight: .medium))
       .buttonStyle(.plain).frame(height: 48)
   }
 
-  private var inspector: some View {
+  @ViewBuilder private var inspector: some View {
+    if let track = s.selected, s.showSignals, !s.liveEnded {
+      VStack(alignment: .leading, spacing: 0) {
+        ParticipantHeader(s: s, track: track)
+        Divider()
+        if preview {
+          VStack(alignment: .leading, spacing: 0) {
+            trackContent(track)
+            evidence
+          }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).clipped()
+        } else {
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+              trackContent(track)
+              evidence
+            }
+          }.id(track)
+        }
+      }.background(HUDStyle.panel)
+    } else { overviewInspector }
+  }
+
+  @ViewBuilder private func trackContent(_ track: Int) -> some View {
+    if s.mode == .recording {
+      ParticipantDetail(session: s, face: s.pinnedFace)
+        .padding(.horizontal, 14).padding(.top, 12)
+      diagnosticsSummary
+      if !preview { FocusedAnalysisView(session: s).padding(.horizontal,14) }
+    } else if s.mode == .live && !s.liveEnded {
+      LiveParticipantCrop(session: s, track: track).padding(.horizontal,14).padding(.top,12)
+    }
+    ParticipantTimeline(s: s, track: track, preview: preview)
+    if !preview, !s.liveEnded { BodyReviewPanel(s: s, track: track).padding(.horizontal,14).padding(.vertical,6) }
+    if s.mode == .live || s.postureEnabled {
+      Divider()
+      SignalInspector(s: s, showRecordingAudio: false)
+    }
+    Divider()
+  }
+
+  private var overviewInspector: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack {
         Text("Signals").font(.system(size: 17, weight: .semibold))
@@ -332,22 +439,49 @@ struct Desk: View {
         Image(systemName: "waveform").foregroundStyle(HUDStyle.aqua)
       }.padding(16)
       Divider()
-      if s.showSignals {
-        SignalInspector(s: s)
-        Divider()
-        FacialSignals(s: s, preview: preview)
-        Divider()
-      }
       if preview {
-        VStack(alignment: .leading, spacing: 0) { evidence }
+        VStack(alignment: .leading, spacing: 0) { signalOverview; evidence }
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
           .clipped()
       } else {
-        ScrollView { LazyVStack(alignment: .leading, spacing: 0) { evidence } }
+        ScrollView { LazyVStack(alignment: .leading, spacing: 0) {
+          signalOverview
+          evidence
+        } }
       }
       Divider()
       Label("Local signal processing", systemImage: "lock").font(.caption).foregroundStyle(muted).padding(14)
     }.background(HUDStyle.panel)
+  }
+
+  @ViewBuilder private var diagnosticsSummary: some View {
+    if s.mode == .recording {
+      let v = s.recordingMetrics.video
+      VStack(alignment:.leading,spacing:5) {
+        if s.boxesOnly {
+          Text("Vision landmarks unavailable").fontWeight(.semibold)
+          Text("Software tracking · coarse tilt uses mirrored eye positions only.")
+        }
+        if v.poseFailures > 0 {
+          Text("Pose requests failed · \(v.poseFailures) of \(v.poseRequests)").foregroundStyle(HUDStyle.gold)
+          if let code = v.poseVisionError { Text("Vision error \(code)") }
+        } else if s.postureEnabled && v.poseRequests > 0 {
+          Text("\(v.poseObservations) poses · \(v.poseRequests) requests")
+        }
+      }.font(.caption).foregroundStyle(muted).padding(.horizontal,14).padding(.vertical,6)
+    }
+  }
+
+  @ViewBuilder private var signalOverview: some View {
+    diagnosticsSummary
+    if s.showSignals {
+      ReactionLane(s: s, track: nil, preview: preview).padding(.horizontal, 14).padding(.vertical, 10)
+      Divider()
+      SignalInspector(s: s)
+      Divider()
+      FacialSignals(s: s, preview: preview)
+      Divider()
+    }
   }
 
   @ViewBuilder private var evidence: some View {
@@ -398,9 +532,10 @@ struct Desk: View {
     }
     ForEach(moments.indices.reversed().prefix(preview ? 4 : moments.count), id: \.self) { index in
       let event = moments[index]
-      if event.end <= s.time || s.mode == .recording {
+      if event.isConfirmed(through: s.mode == .recording ? s.through : s.time) {
         Button {
-          s.selected = event.track
+          s.inspectTrack(event.track)
+          guard s.mode == .recording else { return }
           s.pause()
           s.seek(max(0, event.start - 1))
           if s.mode != .live { s.togglePlayback() }
@@ -456,9 +591,9 @@ struct Desk: View {
         }
         TextField("Confirm a quote from this meeting", text: $s.quote).onSubmit(s.logQuote)
         Button("Log quote", action: s.logQuote).disabled(s.quote.isEmpty)
-        Button("Review") { s.choose(.notebook) }
+        Button("Review") { s.choose(.notebook) }.accessibilityIdentifier("desk.notebook").focused($focused, equals: .notebook)
       }
-      } else { Button("Notes") { s.choose(.notebook) } }
+      } else { Button("Notes") { s.choose(.notebook) }.accessibilityIdentifier("desk.notebook").focused($focused, equals: .notebook) }
     }.padding(.vertical, 8)
   }
 }

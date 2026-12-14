@@ -19,14 +19,15 @@ enum FFmpegVideo {
     struct Header {
         private(set) var width = 0
         private(set) var height = 0
-        private var tick = 0.0
+        private var numerator = 0.0, denominator = 0.0
 
         mutating func parse(_ line: String) throws -> Double? {
             if line.hasPrefix("#tb 0: ") {
                 let parts = line.dropFirst(7).split(separator: "/")
                 guard parts.count == 2, let n = Int32(parts[0]), let d = Int32(parts[1]),
                       n > 0, d > 0 else { throw Failure.timestamp }
-                tick = Double(n) / Double(d)
+                numerator = Double(n)
+                denominator = Double(d)
             } else if line.hasPrefix("#dimensions 0: ") {
                 let parts = line.dropFirst(15).split(separator: "x")
                 guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]),
@@ -36,16 +37,19 @@ enum FFmpegVideo {
                 height = h
             } else if !line.hasPrefix("#") {
                 let fields = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                guard fields.count >= 6, fields[0] == "0", width > 0, height > 0, tick > 0,
+                guard fields.count >= 6, fields[0] == "0", width > 0, height > 0, denominator > 0,
                       let pts = Int64(fields[2]), Int(fields[4]) == width * height * 4
                 else { throw Failure.timestamp }
-                return Double(pts) * tick
+                // Preserve the rational until the last operation. At 1/12800,
+                // 17920 * (1/12800) lands just past a seek to exactly 1.4 s.
+                return Double(pts) * numerator / denominator
             }
             return nil
         }
     }
 
     static func decode(_ url: URL, executable: URL? = FFmpegAudio.installed,
+                       range: Range<Double>? = nil,
                        consume: (CVPixelBuffer, Double) throws -> Void) throws {
         try Task.checkCancellation()
         guard url.isFileURL, ["mp4", "mov", "m4v"].contains(url.pathExtension.lowercased()),
@@ -60,9 +64,14 @@ enum FFmpegVideo {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pixels
         process.standardError = metadata
+        var clip: [String] = []
+        if let range {
+            guard range.lowerBound >= 0, range.upperBound.isFinite, !range.isEmpty else { throw Failure.timestamp }
+            clip = ["-ss", String(range.lowerBound), "-t", String(range.upperBound - range.lowerBound)]
+        }
         process.arguments = [
             "-nostdin", "-v", "quiet", "-xerror", "-protocol_whitelist", "file", "-f", "mov",
-            "-copyts", "-noautorotate", "-i", url.path, "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-copyts", "-noautorotate"] + clip + ["-i", url.path, "-map", "0:v:0", "-an", "-sn", "-dn",
             "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "rawvideo", "-pix_fmt", "bgra",
             "-fps_mode", "passthrough", "-threads:v", "1", "-enc_time_base", "demux", "-f", "tee",
             "[f=framecrc:flush_packets=1]pipe:2|[f=rawvideo:flush_packets=1]pipe:1"
@@ -71,8 +80,7 @@ enum FFmpegVideo {
         defer {
             try? pixels.fileHandleForReading.close()
             try? metadata.fileHandleForReading.close()
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
+            ConversionProcess.stop(process)
         }
         let videoFD = pixels.fileHandleForReading.fileDescriptor
         let timingFD = metadata.fileHandleForReading.fileDescriptor
@@ -101,7 +109,8 @@ enum FFmpegVideo {
             }
         }
         try Task.checkCancellation()
-        process.waitUntilExit()
+        do { try ConversionProcess.finishPipe(process) }
+        catch ConversionProcess.Failure.stalled { throw Failure.stalled }
         guard process.terminationStatus == 0, line.isEmpty, delivered else { throw Failure.decode }
     }
 

@@ -3,10 +3,13 @@ import Foundation
 /// Timestamps are relative to this source. Windows with no pitch remain gaps in the trace.
 struct VoiceTrace: Sendable {
     private(set) var points: [VoicePoint] = []
+    private var quietRun = QuietRun()
+    private(set) var quietMoments: [ReplayMoment] = []
 
     mutating func append(_ samples: [VoicePoint], live: Bool = false) {
         for point in samples where point.time.isFinite && point.time >= 0 {
             if let last = points.last, point.time <= last.time { continue }
+            if !live, let cue = quietRun.consume(point) { quietMoments.append(cue) }
             points.append(point)
         }
         if live && points.count > 1_320 { points.removeFirst(points.count - 1_200) }
@@ -30,7 +33,7 @@ struct VoiceTrace: Sendable {
     func summary(from start: Double, to end: Double) -> String? {
         guard start.isFinite, end.isFinite, start >= 0, end > start else { return nil }
         let range = recent(at: end, span: end - start).filter { $0.time - 0.1 >= start - 0.000001 }
-        let pitches = range.compactMap(\.pitchHz).filter(\.isFinite).sorted()
+        let pitches = range.compactMap(\.usablePitch).filter(\.isFinite).sorted()
         let levels = range.compactMap(\.levelDB).filter(\.isFinite)
         var values = [String]()
         if pitches.count >= 3 {
@@ -49,11 +52,11 @@ struct VoiceTrace: Sendable {
 /// Audio processing is independent of video inference and player seeks. A file is
 /// decoded once, forward, using the media timestamps rather than wall clock time.
 enum VoiceScan {
-    static func run(_ url: URL, deliver: @escaping ([VoicePoint]) -> Void) async throws {
-        let engine = VoiceEngine()
+    static func run(_ url: URL, trackIndex: Int = 0, audit: AudioAudit? = nil, deliver: @escaping ([VoicePoint]) -> Void) async throws {
+        let engine = VoiceEngine(source: .file(track: trackIndex))
         var batch: [VoicePoint] = []
         var sent = false
-        try await AudioReader.read(url) { pcm, start in
+        try await AudioReader.read(url, trackIndex: trackIndex, audit: audit) { pcm, start in
             guard !Task.isCancelled else { return }
             batch.append(contentsOf: engine.push(pcm, at: start))
             if batch.count >= (sent ? 200 : 10) {
@@ -71,14 +74,30 @@ enum VoiceScan {
 final class LiveVoiceInbox: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [VoicePoint] = []
-    private let engine = VoiceEngine()
+    private var engine: VoiceEngine?
+
+    init(engine: VoiceEngine = VoiceEngine()) { self.engine = engine }
 
     func feed(_ samples: [Float], at start: Double) {
+        guard let engine = lock.withLock({ self.engine }) else { return }
         let points = engine.push(samples, at: start)
         if points.isEmpty { return }
         lock.withLock {
+            // A close during analysis must also discard that in-flight result.
+            guard self.engine === engine else { return }
             pending.append(contentsOf: points)
             if pending.count > 120 { pending.removeFirst(pending.count - 120) }
+        }
+    }
+
+    /// Detach the PCM accumulator and deliver completed measurements once.
+    /// A callback already in progress may finish privately, never republish.
+    @discardableResult
+    func close() -> [VoicePoint] {
+        lock.withLock {
+            engine = nil
+            defer { pending = [] }
+            return pending
         }
     }
 

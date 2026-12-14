@@ -136,7 +136,7 @@ final class ArchiveTests: XCTestCase {
         XCTAssertEqual(list.map(\.id), ["b"])
         XCTAssertEqual(list.first?.duration, 65.5)
         let recording = try await client.recording(id: "b")
-        XCTAssertEqual(recording.sourceID, "meetings:b")
+        XCTAssertEqual(recording.sourceID, "meetings:v2:" + SourceIdentity.digest("http://127.0.0.1:8999") + ":b")
         XCTAssertEqual(recording.transcript, [.init(start: 0, end: 1, speaker: "Lee", text: "Hello"),
                                               .init(start: 3, end: 4.5, speaker: "A", text: "Hi")])
         XCTAssertTrue(FileManager.default.fileExists(atPath: recording.url.path))

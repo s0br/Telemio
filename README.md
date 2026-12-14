@@ -4,11 +4,21 @@
 
 **Replay the moment a conversation changed.** Telemio is a native Mac app that puts facial movement, voice changes and spoken words on one timeline. Open a recording or follow a live window. Pick a moment, slow it down and hear what came next.
 
-[Build the alpha](#build-the-alpha) · [User guide](docs/guide.md) · [Report a problem](https://github.com/s0br/Telemio/issues/new/choose) · [GPLv3](LICENSE)
+[Build the alpha](#build-the-alpha) · [User guide](docs/guide.md) · [Metrics](docs/metrics.md) · [Report a problem](https://github.com/s0br/Telemio/issues/new/choose) · [GPLv3](LICENSE)
 
 ![Telemio replaying a NASA interview with a tracked face, audio timeline and meeting goal](docs/images/replay.jpg)
 
 *Telemio running on a [NASA Goddard interview](https://commons.wikimedia.org/wiki/File:Interview_with_Antti_Pulkkinen_3.ogv). This capture used the face-box fallback. Its two graphs show horizontal position and box width.*
+
+## Follow one person through a conversation
+
+**New in 0.6.0 alpha.** Click a face in a recording to pin its close-up. If tracking drops, the inspector keeps the last clear frame with its timestamp or follows visible motion under **Zoom only**. Measurements resume when the selected track returns. Set a loop around a moment, check the words and listen to it again at half speed. With a speaker-labelled transcript, Telemio can flag a statement such as “I’m frustrated with setup.” You can correct the label, dismiss it or connect that turn to a visible track after checking the recording.
+
+![Telemio’s reaction timeline, speaker captions, audio and optional sales goal, rendered using generated dialogue](docs/images/reactions.jpg)
+
+*This example uses scripted captions and synthetic voices. The interface is a native render. A labelled turn remains unlinked until a reviewer identifies the speaker in that frame.*
+
+Try `frustrated then interested topic:setup within 20s` in **Sequences** after reviewing both turns. Follow the timestamps back to the exchange. **Meeting goals** separately tracks what each side said, which next step was accepted and what still needs clarification. Changing a reaction leaves the sales outcome alone.
 
 ## Find a moment worth replaying
 
@@ -16,18 +26,20 @@ Suppose a customer pauses after you mention pricing. Open **Sequences** and sear
 
 | What you want to check | Where to look |
 | --- | --- |
-| What moved while someone spoke? | Click a face. Inspect the brow, eyelid and mouth traces when landmarks are available. **Compare** puts two frames side by side. |
+| What moved while someone spoke? | Click a face to open **Pinned zoom** and **Signal history**. Scrub through synchronized brow, eyelid and mouth changes when landmarks are available. **Compare** puts two frames side by side. |
 | Where did delivery change? | **Voice** shows pitch, level, pauses and changes in pace. Review experimental voice groups before applying names to captions. |
 | What happened just before a question? | **Moments** searches captions, movement and bookmarks. **Sequences** finds changes that occur together or in order. |
 | What did the buyer agree to? | **Goal** follows the words of speakers you assign. Check the proposal, reply, owner and date against the recording. |
 
 ### Use it on a sales call
 
+Open **Sales coach** to replay a question about pricing, rollout or next steps. Check the exact wording and try a follow-up. Switch to **Observations** for individual movements or open **Diagnostics** to inspect the measurements.
+
 Choose a goal such as **Start a pilot**. Assign your team and the buyer, leaving observers unassigned. As the call plays, the goal strip shows the latest evidence, missing details and a question you could ask next.
 
 For example, a buyer might ask to try the product without naming a kickoff date. Click the milestone to replay the exchange. In **Review & outcome**, correct the proposed next step and confirm what to save. After follow-up, record the real outcome. **Saved reviews** compares patterns across calls once you have enough labelled wins and losses.
 
-Meeting goals are optional. Turn them off under **Signals** to focus on audiovisual replay.
+Track several actions independently. Replay a counteroffer, correct the person responsible, and keep the literal deadline separate from any calendar date you confirm. A custom objective can look for a phrase from a chosen side. Meeting goals are optional. Open **Settings** (⌘,) and choose **Coaching** to toggle goals, face boxes and labels. **Performance** controls the number of workers and the preferred compute device for the next recording.
 
 ## Build the alpha
 
@@ -54,6 +66,21 @@ Core analysis runs on your Mac without an account. Get permission from everyone 
 **Ask AI** supports a local llama.cpp server or ChatGPT. You can inspect the selected captions and measurements before each request. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
 
 A change in pitch or facial movement is a reason to replay a moment. It cannot establish deception, emotion, intent or agreement. Tracks are temporary, and the meeting audio may contain several voices. Missing measurements appear as gaps.
+
+## Verify a recording
+
+The local test interface drives the same session as the app. It writes aggregate JSON to standard output and exits. A requested signal that the Mac cannot measure fails the check. No network listener or account is needed.
+
+```sh
+./scripts/run-scenarios
+./scripts/check-transcripts.sh
+dist/Telemio.app/Contents/MacOS/Telemio --metrics "$CLIP" \
+  --require-landmarks --require-audio --seek 1.4,0.7 --timeout 240
+```
+
+Use a permitted recording longer than 1.4 seconds for the last command. Check the [measurement guide](docs/metrics.md) for track selection, repeated benchmarks, reference labels and failure codes. Scanning a dense grid can be slower than playback. Detector experiments stay opt-in until measured against independent annotations.
+
+[Workflow checks](docs/ui-journey.md) · [Live hardware protocol](docs/hardware-lab.md) · [Voice validation](docs/voice-validation.md) · [Storage and deletion](docs/privacy.md) · [Test coverage](docs/coverage.md)
 
 ## Contribute
 

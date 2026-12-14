@@ -51,6 +51,7 @@ enum TranscriptParser {
             let data = try Data(contentsOf: url)
             guard let transcript = try? JSONDecoder().decode(Transcript.self, from: data) else { throw Failure.invalid }
             guard transcript.timeBase != "clock" else { throw Failure.unsynced }
+            guard ["offset", "media"].contains(transcript.timeBase ?? "media") else { throw Failure.invalid }
             lines = transcript.lines()
         case "vtt", "srt":
             let raw = try String(contentsOf: url, encoding: .utf8)

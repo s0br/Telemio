@@ -6,6 +6,12 @@ enum HUDTime {
         return min(1, max(0, x / width)) * duration
     }
 
+    static func replayTarget(_ time: Double, duration: Double, within range: ClosedRange<Double>? = nil) -> Double? {
+        guard time.isFinite, duration.isFinite, duration >= 0, time >= 0, time <= duration,
+              range?.contains(time) ?? true else { return nil }
+        return max(range?.lowerBound ?? 0, time - 1)
+    }
+
     static func precise(_ time: Double) -> String {
         guard time.isFinite, time >= 0, time < Double(Int.max) / 1_000 else { return "—" }
         let ms = Int((time * 1000).rounded())
@@ -215,6 +221,7 @@ struct ReviewTimeline: View {
     var marks: [MomentMark] = []
     var voice = VoiceTrace()
     var expandSpeakers = true
+    var audioTrack = 1
     private let captionCache = State(initialValue: CaptionLaneCache())
     private let audioCache = State(initialValue: TimelineAudioCache())
     private let hoverState = State<CGFloat?>(initialValue: nil)
@@ -277,7 +284,7 @@ struct ReviewTimeline: View {
         .frame(height: captions.height)
         .foregroundStyle(.white)
         .background(HUDStyle.panel)
-        .help("Caption bars show timing and speaker labels from the transcript. Gold shows the peak 100 ms RMS level in each column. Cyan shows pitch from 65 to 400 Hz. Both audio traces use the recording mix. Click or drag to seek.")
+        .help("Caption bars show timing and speaker labels from the transcript. Gold shows the peak 100 ms RMS level in each column. Cyan shows pitch from 65 to 400 Hz. Both audio traces use recording track \(audioTrack). Click or drag to seek.")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Recording timeline")
         .accessibilityValue(HUDTime.clock(time) + "  " + captions.lanes.filter { $0.active(at: time) }.map(\.label).joined(separator: ", "))
@@ -336,8 +343,8 @@ struct ReviewTimeline: View {
         }
         label(selected.map { "Motion #\($0)" } ?? "All motion", at: motionY, color: HUDStyle.gold)
         divider(motionY + h / 2)
-        label("Mix · dBFS", at: 4 * h + extra - 8, color: HUDStyle.gold)
-        label(captions.named ? "Mix pitch · Hz" : "Pitch · Hz", at: 4 * h + extra + 8, color: HUDStyle.aqua)
+        label("T\(audioTrack) · dBFS", at: 4 * h + extra - 8, color: HUDStyle.gold)
+        label("T\(audioTrack) · Pitch Hz", at: 4 * h + extra + 8, color: HUDStyle.aqua)
         divider(bottom)
         guard duration.isFinite, duration > 0 else { return }
         if audio.levels.isEmpty && audio.pitch.isEmpty {
@@ -406,8 +413,7 @@ struct TimelineMarkerLayer: View, Equatable {
         // Batch the exact source spans and diamonds in two draw calls.
         var spans = Path(), diamonds = Path()
         for event in events where (selected == nil || selected == event.track) &&
-            event.start.isFinite && event.end.isFinite && event.start <= event.end &&
-            event.start <= duration && event.end >= 0 {
+            event.isConfirmed(through: duration) && event.end <= duration {
             let start = x(event.start)
             spans.move(to: CGPoint(x: start, y: y))
             spans.addLine(to: CGPoint(x: x(event.end), y: y))

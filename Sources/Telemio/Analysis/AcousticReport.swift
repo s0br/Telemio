@@ -14,6 +14,8 @@ struct SpeakerStats: Sendable {
     var pitchSD: Double?
     var levelDB: Double?
     var changes: [VoiceMoment] = []
+    var exclusiveWindows = 0
+    var hasCaptionOverlap = false
 }
 
 struct VoiceMoment: Sendable {
@@ -28,8 +30,23 @@ struct AcousticReport: Sendable {
     var jitterPercent: Double?
     var shimmerPercent: Double?
     var harmonicityDB: Double?
+    var source: VoicePoint.Source = .unspecified
+    var conflictingSources = false
     var qualityWindows = 0
+    var pitchWindows = 0
+    var jitterWindows = 0
+    var shimmerWindows = 0
+    var harmonicityWindows = 0
+    var rejectedWindows = 0
+    var captionOverlaps: [Range<Double>] = []
+    var qualitySummary: String {
+        if conflictingSources { return "Multiple inputs. Choose a single stream." }
+        return "\(pointsCount) windows · pitch \(pitchWindows) · jitter \(jitterWindows) · shimmer \(shimmerWindows)"
+            + " · harmonicity \(harmonicityWindows) · overlap \(overlappingWindows) · rejected \(rejectedWindows)"
+    }
     var pointsCount = 0
+    var overlappingWindows = 0
+    var pauses: [Range<Double>] = []
     var pitchMedian: Double?
     var levelMedian: Double?
 
@@ -39,55 +56,119 @@ struct AcousticReport: Sendable {
         return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
     }
 
+    /// Union of actual caption intersections, even with three or more nested
+    /// cues. A handoff inside one analysis window is not an overlap. Input
+    /// is sorted by start, and no intervals extend beyond the playhead.
+    private static func overlaps(_ sorted: [TranscriptLine], through: Double) -> [Range<Double>] {
+        var result: [Range<Double>] = []
+        var horizon = 0.0
+        for cue in sorted {
+            let stop = min(through, cue.end)
+            let end = min(horizon, stop)
+            if cue.start < end {
+                if let last = result.last, cue.start <= last.upperBound {
+                    result[result.count - 1] = last.lowerBound..<max(last.upperBound, end)
+                } else {
+                    result.append(cue.start..<end)
+                }
+            }
+            horizon = max(horizon, stop)
+        }
+        return result
+    }
+
     static func build(points raw: [VoicePoint], lines: [TranscriptLine], through: Double) -> Self {
         var report = Self()
         guard through >= 0, through.isFinite else { return report }
         let points = raw.filter { $0.time.isFinite && $0.time >= 0 && $0.time <= through }
             .sorted { $0.time < $1.time }
-        report.turns = AcousticTurns.analyze(points)
+        if let source = points.first?.source {
+            guard points.allSatisfy({ $0.source == source }) else {
+                report.conflictingSources = true
+                return report
+            }
+            report.source = source
+        }
         report.pointsCount = points.count
-        report.qualityWindows = points.filter { $0.jitterPercent != nil && $0.shimmerPercent != nil }.count
-        report.jitterPercent = median(points.compactMap(\.jitterPercent), minimum: 3)
-        report.shimmerPercent = median(points.compactMap(\.shimmerPercent), minimum: 3)
-        report.harmonicityDB = median(points.compactMap(\.harmonicityDB), minimum: 3)
-        report.pitchMedian = median(points.compactMap(\.pitchHz), minimum: 3)
-        report.levelMedian = median(points.compactMap(\.levelDB), minimum: 3)
+        let trusted = points.filter { $0.flags.isEmpty && $0.levelDB?.isFinite == true }
+        report.rejectedWindows = points.filter { !$0.flags.intersection([.clipped, .invalid]).isEmpty }.count
+        let pitched = trusted.filter { $0.usablePitch != nil }
+        let jitter = pitched.compactMap(\.jitterPercent).filter { $0.isFinite && $0 >= 0 }
+        let shimmer = pitched.compactMap(\.shimmerPercent).filter { $0.isFinite && $0 >= 0 }
+        let harmonicity = pitched.compactMap(\.harmonicityDB).filter(\.isFinite)
+        report.pitchWindows = pitched.count
+        report.jitterWindows = jitter.count
+        report.shimmerWindows = shimmer.count
+        report.harmonicityWindows = harmonicity.count
+        report.qualityWindows = pitched.filter { p in
+            guard let j = p.jitterPercent, let s = p.shimmerPercent else { return false }
+            return j.isFinite && s.isFinite && j >= 0 && s >= 0
+        }.count
+        report.jitterPercent = median(jitter, minimum: 3)
+        report.shimmerPercent = median(shimmer, minimum: 3)
+        report.harmonicityDB = median(harmonicity, minimum: 3)
+        report.pitchMedian = median(pitched.compactMap(\.usablePitch), minimum: 3)
+        report.levelMedian = median(trusted.compactMap(\.levelDB), minimum: 3)
         report.moments = shifts(points, label: "Mix")
         var quiet: Double?
-        var previous = -1.0
+        var previousPoint: VoicePoint?
         for p in points {
-            if p.time - previous > 0.115 { quiet = nil }
-            if let db = p.levelDB, db.isFinite && db < -45 {
-                if quiet == nil { quiet = max(0, p.time - 0.1) }
+            if let before = previousPoint, !p.follows(before) {
+                quiet = nil
+                previousPoint = nil
+            }
+            if p.quiet(below: -45) == true {
+                if quiet == nil {
+                    if let before = previousPoint, before.quiet(below: -45) == false {
+                        quiet = before.refinedQuietStart
+                    } else {
+                        quiet = max(0, p.time - 0.1)
+                    }
+                }
             } else if let start = quiet {
-                if previous - start >= 0.5 && p.levelDB != nil {
-                    report.moments.append(.init(time: start, detail: String(format: "Low level  %.1f s below −45 dBFS", previous - start)))
+                if p.quiet(below: -45) == false {
+                    let end = p.refinedQuietEnd
+                    if end - start >= 0.5 - 1e-7 {
+                        report.pauses.append(start..<end)
+                        report.moments.append(.init(time: start, detail: String(format: "Low level  %.1f s below −45 dBFS", end - start)))
+                    }
                 }
                 quiet = nil
             }
-            previous = p.time
+            previousPoint = p
         }
+        // A cue still in progress can rule out an exclusive measurement.
+        // Only completed cues contribute text, labels or delivery statistics.
         let captions = lines.filter {
             $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start &&
-            $0.end <= through && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            $0.start < through && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.sorted { $0.start < $1.start }
+        report.captionOverlaps = overlaps(captions, through: through)
+        report.turns = AcousticTurns.analyze(points, excluding: report.captionOverlaps)
+        let unfinishedStart = captions.first { $0.end > through }?.start ?? .infinity
         var cues: [String: [TranscriptLine]] = [:]
         var delays: [String: [Double]] = [:]
+        var overlappingLabels = Set<String>()
         var active: (label: String, end: Double)?
-        for line in captions {
+        for line in captions where line.end <= through {
             let label = line.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
             if !label.isEmpty { cues[label, default: []].append(line) }
+            if line.end > unfinishedStart { overlappingLabels.insert(label) }
             if let last = active {
                 let gap = line.start - last.end
+                if gap < 0 {
+                    overlappingLabels.insert(label)
+                    overlappingLabels.insert(last.label)
+                }
                 if !label.isEmpty && !last.label.isEmpty && label != last.label {
                     if gap < 0 {
                         let duration = min(line.end, last.end) - line.start
                         report.moments.append(.init(time: line.start, detail: String(format: "Caption overlap  %@ and %@  %.2f s", last.label, label, duration)))
-                    } else {
+                    } else if line.start <= unfinishedStart {
                         delays[label, default: []].append(gap)
                         report.moments.append(.init(time: line.start, detail: String(format: "Caption handoff  %@ → %@  %.2f s", last.label, label, gap)))
                     }
-                } else if gap >= 0.5 {
+                } else if gap >= 0.5 && line.start <= unfinishedStart {
                     report.moments.append(.init(time: last.end, detail: String(format: "Caption gap  %.2f s", gap)))
                 }
                 if last.end > line.end { continue }
@@ -97,17 +178,35 @@ struct AcousticReport: Sendable {
         // A 100 ms window must lie wholly within a single labelled cue and
         // intersect no other cue, even if the other speaker is unknown.
         var exclusive: [String: [VoicePoint]] = [:]
-        var next = 0
-        var current: [Int] = []
+        // The two furthest-reaching ends among already-opened cues suffice
+        // to decide exclusivity, even in a heavily nested transcript.
+        var next = 0, overlap = 0
+        var leading: Int?
+        var secondEnd = -Double.infinity
         for p in points {
             if Task.isCancelled { return Self() }
             let start = p.time - 0.1
             while next < captions.count, captions[next].start < p.time - 1e-7 {
-                current.append(next); next += 1
+                if let old = leading {
+                    if captions[next].end >= captions[old].end {
+                        secondEnd = captions[old].end
+                        leading = next
+                    } else {
+                        secondEnd = max(secondEnd, captions[next].end)
+                    }
+                } else { leading = next }
+                next += 1
             }
-            current.removeAll { captions[$0].end <= start + 1e-7 }
-            guard current.count == 1, let index = current.first else { continue }
+            while overlap < report.captionOverlaps.count, report.captionOverlaps[overlap].upperBound <= start + 1e-7 {
+                overlap += 1
+            }
+            if overlap < report.captionOverlaps.count, report.captionOverlaps[overlap].lowerBound < p.time - 1e-7 {
+                report.overlappingWindows += 1
+            }
+            guard let index = leading, secondEnd <= start + 1e-7,
+                  p.flags.intersection([.clipped, .invalid]).isEmpty else { continue }
             let line = captions[index]
+            guard line.end <= through else { continue }
             let label = line.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
             if !label.isEmpty && line.start <= start + 1e-7 && p.time <= line.end + 1e-7 {
                 exclusive[label, default: []].append(p)
@@ -117,7 +216,9 @@ struct AcousticReport: Sendable {
             var stats = describe(group, label: label)
             stats.responseDelay = median(delays[label] ?? [])
             let samples = exclusive[label] ?? []
-            let pitch = samples.compactMap(\.pitchHz).filter(\.isFinite)
+            stats.exclusiveWindows = samples.count
+            stats.hasCaptionOverlap = overlappingLabels.contains(label)
+            let pitch = samples.compactMap(\.usablePitch).filter(\.isFinite)
             stats.pitchHz = median(pitch, minimum: 5)
             stats.levelDB = median(samples.compactMap(\.levelDB), minimum: 5)
             if pitch.count >= 5 {
@@ -139,9 +240,17 @@ struct AcousticReport: Sendable {
     private static func shifts(_ points: [VoicePoint], label: String) -> [VoiceMoment] {
         var history: [VoicePoint] = []
         var nextMarker = 0.0
+        var previous: VoicePoint?
         var result: [VoiceMoment] = []
         for p in points {
-            guard let hz = p.pitchHz, hz.isFinite, hz > 0, let level = p.levelDB, level.isFinite else { continue }
+            // Check continuity before skipping unpitched windows. Observed
+            // silence and lost input have different effects on the baseline.
+            if !p.flags.intersection([.invalid, .clipped]).isEmpty || previous.map({ !p.follows($0) }) == true {
+                history.removeAll(keepingCapacity: true)
+                nextMarker = 0
+            }
+            previous = p
+            guard let hz = p.usablePitch, hz.isFinite, hz > 0, let level = p.levelDB, level.isFinite else { continue }
             if let prev = history.last, p.time - prev.time > 15 { history.removeAll(keepingCapacity: true) }
             history.append(p)
             if history.count > 33 { history.removeFirst() }
@@ -149,9 +258,9 @@ struct AcousticReport: Sendable {
             let tail = history.suffix(3)
             guard let first = tail.first, p.time - first.time <= 0.22 else { continue }
             let base = history.dropLast(3)
-            guard let baseline = median(base.compactMap(\.pitchHz)),
+            guard let baseline = median(base.compactMap(\.usablePitch)),
                   let intensity = median(base.compactMap(\.levelDB)),
-                  let current = median(tail.compactMap(\.pitchHz)),
+                  let current = median(tail.compactMap(\.usablePitch)),
                   let levelNow = median(tail.compactMap(\.levelDB)) else { continue }
             let shift = (current / baseline - 1) * 100
             let delta = levelNow - intensity

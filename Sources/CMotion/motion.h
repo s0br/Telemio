@@ -4,7 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { TELEMIO_MAX_FACES = 32 };
+enum { TELEMIO_ABI_VERSION = 1, TELEMIO_MAX_FACES = 32 };
+uint32_t telemio_abi_version(void);
 typedef struct TelemioMotion TelemioMotion;
 
 typedef struct {
@@ -22,6 +23,16 @@ typedef struct {
     TelemioReading brow, eye, mouth;
 } TelemioSample;
 
+// Optional extension. The original sample and reading stay ABI compatible.
+// A held movement records its strongest observation through confirmation.
+// A return to baseline has not yet been observed at this point.
+enum { TELEMIO_BROW = 0, TELEMIO_EYE = 1, TELEMIO_MOUTH = 2, TELEMIO_OPENING = 3 };
+typedef struct {
+    double onset, confirmation, peakTime, peak;
+} TelemioEventTiming;
+bool telemio_event_timing(const TelemioMotion *engine, uint64_t id, uint32_t channel,
+                          TelemioEventTiming *output);
+
 // One serially owned instance per source. The caller owns both arrays, each
 // with count entries in detection order. Pass count=0 for a missed frame.
 // Returns false on invalid arguments or a non-increasing timestamp.
@@ -29,6 +40,8 @@ TelemioMotion *telemio_create(void);
 void telemio_destroy(TelemioMotion *engine);
 // Drop baselines and pending events, preserving the source clock and ID counter.
 void telemio_reset_tracks(TelemioMotion *engine);
+// Retire just one temporary ID before assignment. Missing IDs are a no-op.
+void telemio_retire_track(TelemioMotion *engine, uint64_t id);
 bool telemio_process(TelemioMotion *engine, double seconds, const TelemioDetection *input,
                  size_t count, TelemioSample *output);
 // True only on the frame confirming a sustained opening for this track.
@@ -50,6 +63,7 @@ typedef struct {
     double levelDB; // DC-removed RMS dBFS, NaN for silence or corrupt audio
     double jitterPercent, shimmerPercent, harmonicityDB; // NaN outside quality gates
     float spectrum[12]; // normalized log-band energy or NaN, kept in memory
+    uint32_t flags; // 1 digital zero, 2 clipped, 4 invalid PCM
 } TelemioVoicePoint;
 
 TelemioVoice *telemio_voice_create(void);

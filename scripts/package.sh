@@ -1,14 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-mkdir -p dist
-codesign --verify --strict dist/Telemio.app
+. ./scripts/toolchain.sh
+mkdir -p dist .build
+/usr/bin/xcrun python3 -B scripts/release.py app dist/Telemio.app
 dist/Telemio.app/Contents/MacOS/Telemio --preview "$PWD/dist/Telemio-Preview.png"
 release_dir="$(mktemp -d "$PWD/.build/package.XXXXXX")"
 trap 'rm -rf "$release_dir"' EXIT
-zip -q -X -r "$release_dir/Telemio-Source.zip" README.md LICENSE CONTRIBUTING.md docs/guide.md docs/distribution.md docs/validation.md docs/images .github .gitignore Info.plist Package.swift Assets/Telemio.icns Sources Tests scripts engine/Cargo.toml engine/Cargo.lock engine/src -x '*/.DS_Store' '*.webm' '*.mp4' '*.mp3' '*.wav' '*.mov' '*.vtt' '*.srt'
-(cd dist && zip -q -X -r "$release_dir/Telemio-Mac.zip" Telemio.app -x '*/.DS_Store' '*.webm' '*.mp4' '*.mp3' '*.wav' '*.mov' '*.vtt' '*.srt')
-for archive in Telemio-Mac.zip Telemio-Source.zip; do
-    unzip -tq "$release_dir/$archive"
-    mv "$release_dir/$archive" "dist/$archive"
-done
+/usr/bin/xcrun python3 -B scripts/release.py package "$release_dir"
+# Check the staged bytes again before replacing either archive. A partial
+# failure restores every replaced file and retains the prior pair separately.
+/usr/bin/xcrun python3 -B scripts/release.py install "$release_dir"

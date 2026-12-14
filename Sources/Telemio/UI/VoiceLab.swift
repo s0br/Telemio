@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct VoiceLab: View {
+    @ObservedObject var s: Session
+    let sourceLabel: String
     let lines: [TranscriptLine]
     let trace: VoiceTrace
     let time: Double
@@ -9,7 +11,7 @@ struct VoiceLab: View {
     let onApply: ([TranscriptLine]) -> Void
 
     private enum Tab: String, CaseIterable {
-        case groups = "Voice groups", speakers = "Delivery", changes = "Changes"
+        case groups = "Voice groups", links = "Speaker links", speakers = "Delivery", changes = "Changes"
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -17,8 +19,9 @@ struct VoiceLab: View {
     @State private var report = AcousticReport()
     @State private var analyzed: [TranscriptLine] = []
     @State private var names: [Int: String] = [:]
-    @State private var proposal: [TranscriptLine]?
+    @State private var proposal: SpeakerLabelReview?
     @State private var revision = 0
+    @State private var linkReview = SpeakerLinker.Review()
     @State private var loading = true
     @State private var lastSample: Double?
 
@@ -39,7 +42,7 @@ struct VoiceLab: View {
                 metric("Shimmer", report.shimmerPercent, "%.2f%%")
                 metric("Harmonicity", report.harmonicityDB, "%.1f dB")
             }
-            Text("Mix medians   ·   \(report.pointsCount) windows   ·   \(report.qualityWindows) stable windows for cycle measurements")
+            Text("\(sourceLabel) · \(report.qualitySummary)")
                 .foregroundStyle(HUDStyle.secondary).font(.caption)
             Divider()
             if let revised = proposal {
@@ -50,6 +53,14 @@ struct VoiceLab: View {
                 }.labelsHidden().pickerStyle(.segmented)
                 switch tab {
                 case .groups: voiceGroups
+                case .links:
+                    if !canSeek {
+                        empty("Timing suggestions are for recordings. For live review, select a face at the end of a caption to link that turn manually.")
+                    } else if lines.isEmpty {
+                        empty("Import a transcript or transcribe this recording to link individual turns.")
+                    } else {
+                        SpeakerLinkPanel(s: s, revision: revision, review: $linkReview, replay: seek)
+                    }
                 case .speakers: delivery
                 case .changes: changes
                 }
@@ -122,7 +133,7 @@ struct VoiceLab: View {
                     Text("Only unlabelled lines with clear, single-group coverage can change.")
                     Spacer()
                     Button("Preview labels") {
-                        proposal = AcousticTurns.propose(lines: analyzed, turns: report.turns, names: names)
+                        proposal = SpeakerLabelReview(lines: analyzed, turns: report.turns, names: names)
                     }.disabled(loading || analyzed != lines || !names.values.contains { !$0.isEmpty })
                 }.font(.caption)
             }
@@ -152,31 +163,44 @@ struct VoiceLab: View {
     }
 
     @ViewBuilder
-    private func preview(_ revised: [TranscriptLine]) -> some View {
-        let edits = revised.indices.filter { analyzed.indices.contains($0) && analyzed[$0] != revised[$0] }
+    private func preview(_ review: SpeakerLabelReview) -> some View {
         HStack {
-            Text("\(edits.count) proposed labels").font(.headline)
+            Text("\(review.accepted.count) of \(review.indexes.count) accepted").font(.headline)
             Spacer()
+            Button("Undo") { proposal?.undo() }.disabled(!review.canUndo)
+                .keyboardShortcut("z", modifiers: .command)
             Button("Back") { proposal = nil }
-            Button("Confirm and apply") {
-                guard !edits.isEmpty && analyzed == lines else { return }
-                onApply(revised)
+            Button("Confirm accepted labels") {
+                guard let edits = review.confirmed(ifUnchanged: lines) else { return }
+                onApply(edits)
                 dismiss()
-            }.buttonStyle(.borderedProminent).disabled(edits.isEmpty || analyzed != lines)
+            }.buttonStyle(.borderedProminent).disabled(review.accepted.isEmpty || review.original != lines)
         }
-        if edits.isEmpty {
+        if review.indexes.isEmpty {
             empty("No eligible captions. Check the names, group quality and caption timing.")
         } else {
-            Text("Review each label before confirming. Export the transcript to keep corrections.")
+            Text("Skipped and rejected lines stay unassigned. Confirmed names still need a separate role under Goal.")
                 .font(.caption).foregroundStyle(HUDStyle.secondary)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(edits, id: \.self) { i in
-                        HStack(alignment: .firstTextBaseline, spacing: 14) {
-                            Text(HUDTime.clock(revised[i].start)).monospacedDigit()
-                            Text(revised[i].speaker).foregroundStyle(HUDStyle.aqua)
-                            Text(revised[i].text)
+                    ForEach(review.indexes, id: \.self) { i in
+                        let cue = review.suggestions[i]
+                        let choice = review.choice(i)
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(HUDTime.precise(cue.start)).monospacedDigit()
+                            VStack(alignment: .leading) {
+                                Text(verbatim: cue.speaker).bold().foregroundStyle(HUDStyle.aqua)
+                                Text(verbatim: cue.text)
+                            }
+                            Spacer()
+                            Button(choice == .accepted ? "Accepted" : "Accept") {
+                                proposal?.choose(.accepted, at: i)
+                            }.disabled(choice == .accepted)
+                            Button(choice == .rejected ? "Rejected" : "Reject") {
+                                proposal?.choose(.rejected, at: i)
+                            }.disabled(choice == .rejected)
                         }
+                        Divider()
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -187,6 +211,10 @@ struct VoiceLab: View {
         if report.speakers.isEmpty {
             empty(canSeek ? "Add speaker labels to compare delivery." : "Delivery uses speaker-labelled recording captions. Live quotes have no measured duration.")
         } else {
+            if report.overlappingWindows > 0 {
+                Text("\(report.overlappingWindows) windows overlap multiple captions. Excluded from per-speaker audio.")
+                    .font(.caption).foregroundStyle(HUDStyle.gold)
+            }
             Text("Caption timing estimates speaking rate, handoff delays and changes from the first to the last half. Pitch and level use mix windows inside one label only. Word cues use English.")
                 .font(.callout).foregroundStyle(HUDStyle.secondary)
             ScrollView {
@@ -197,6 +225,9 @@ struct VoiceLab: View {
                             Spacer()
                             Text("\(s.words) words  ·  \(s.fillers) fillers  ·  \(s.repetitions) repeats  ·  \(s.restarts) repair phrases").font(.caption)
                         }
+                        Text("\(s.exclusiveWindows) single-caption windows" +
+                             (s.hasCaptionOverlap ? " · Pace includes overlapping caption time" : ""))
+                            .font(.caption).foregroundStyle(HUDStyle.secondary)
                         HStack {
                             metric("Words/min", s.wordsPerMinute, "%.0f")
                             metric("Δ words/min", s.rateChangeWPM, "%+.0f")

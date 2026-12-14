@@ -1,37 +1,47 @@
 # Mac builds and distribution
 
-## Local verification
+## Local development alpha
 
-On an Apple Silicon Mac with Xcode, stable Rust and FFmpeg, run these commands from the checkout root.
+Use Apple Silicon, macOS 14 or newer, Xcode with the macOS 15 SDK or newer, stable Rust and FFmpeg. Select Xcode once with `DEVELOPER_DIR` or leave the active selection in place. The test, coverage, build and package scripts use that Apple Silicon Swift through `/usr/bin/xcrun`. The Rust build targets the same deployment floor and the archive linked by SwiftPM.
 
 ```sh
+unset TELEMIO_DEVELOPER_ID TELEMIO_NOTARY_PROFILE
 ./scripts/check.sh
 ./scripts/build.sh
 ./scripts/check-timing.sh
+./scripts/check-metrics.sh
+./scripts/check-transcripts.sh
+./scripts/run-scenarios
 ./scripts/package.sh
 ./scripts/check-package.sh
-(cd dist && shasum -a 256 Telemio-Mac.zip > Telemio-Mac.zip.sha256)
+(cd dist && shasum -a 256 -c Telemio-Mac.zip.sha256 Telemio-Source.zip.sha256)
 ```
 
-By default the build signs locally with an ad hoc signature and makes no Apple submission. macOS can block a downloaded ad hoc build. Building the source locally is an alternative. The timing checks exercise aligned and offset media plus compressed audio. The package check verifies the binary, unpacks the source into a temporary directory, builds it again, runs tests and renders the startup screen.
+The default app has an **ad hoc development signature**. macOS can block the downloaded binary. Build locally if needed. Keep `dev.lietome.app` for upgrades and existing preferences. Changing that identifier or moving previously saved reviews requires a separately tested migration.
 
-## Automated alpha releases
+`check.sh` runs offline Python script tests, Rust tests, the C/Rust ABI probe and Swift tests. The probe checks a versioned header against the linked static library and exercises tracking and audio. Both compilers independently check field offsets, sizes, alignment and limits. Update both sides and bump the ABI version together for incompatible changes.
 
-The [verification workflow](../.github/workflows/verify.yml) checks pull requests, branch pushes and alpha tags on an Apple Silicon runner. It installs FFmpeg when absent. Successful runs retain the tested ZIP and its SHA-256 file for seven days.
+`package.sh` checks the app signature, entitlements, identifier, version, build number, arm64 binary, macOS deployment target, icon, permission strings and GPLv3 license. It emits local JSON signing evidence and a SHA-256 file for each ZIP. The [manifest](../scripts/release.py) admits specific files plus Swift code under the app and test targets. Update it for new tools, guides or non-Swift sources. Inspect every approved source and image for private material before shipping. Filename checks cannot establish that a screenshot is safe to publish.
 
-Pushing a **new** tag matching `v*alpha*`, for example `v0.4.1-alpha.1`, requests public prerelease publication. Only push that tag at the intended release commit. A separate job checks the checksum and verifies that the tag still resolves to the tested commit. It uploads the existing artifact as a prerelease without moving the latest stable release. Branch and pull request builds have read-only repository permissions. The automated release uses an ad hoc signature. Apple signing credentials are never needed for CI.
+`check-package.sh` compares both ZIPs against their digests and current inputs, including executable permissions. It rejects unexpected entries before extraction. It verifies the extracted app, builds and tests the extracted source in an empty scratch directory, runs the media, metrics, transcript and replay checks, and renders the chooser. It clears both signing variables for that rebuild. Run [coverage](coverage.md) separately to retain its reports. See [hardware validation](hardware-lab.md), [UI journeys](ui-journey.md) and [privacy](privacy.md) for checks that require separate evidence.
 
-To check a download, put the two assets together and run `shasum -a 256 -c Telemio-Mac.zip.sha256` in that directory. A checksum confirms that the bytes match the published digest. It cannot establish Apple notarization.
+## Hosted verification and explicit alpha releases
 
-## Optional Developer ID signing
+The [workflow](../.github/workflows/verify.yml) checks pull requests, branch pushes and alpha tags on an Apple Silicon runner. It provisions FFmpeg when needed, adds Rust's matching LLVM tools, measures Swift and Rust separately, and reports changed Swift lines against the pull request base. It retains coverage reports and tested archives with checksums for seven days. Confirm an actual successful run on the intended revision. Runner availability, account limits and billing can block hosted verification independently of local results.
 
-Use an existing Developer ID Application certificate with its private key in the local keychain. Supply the full signing identity only for the intended build command. This mode uses the Hardened Runtime, enables audio input for optional microphone capture, and contacts Apple for a secure timestamp. Microphone access still requires user permission.
+Pushing a **new** tag such as `v0.5.0-alpha.1` requests public prerelease publication. Use the exact version from Info.plist and only tag a commit approved for release. The release job verifies both checksums and that the tag still points at the tested commit. It attaches the tested ad hoc Mac ZIP, corresponding source ZIP and digests to a prerelease without promoting it to latest. Pull requests and branch builds have read-only repository permissions.
+
+For a downloaded archive, keep its matching digest beside it and run `shasum -a 256 -c Telemio-Mac.zip.sha256`. Verify the expected checksum against a trusted release record. The checksum alone cannot establish provenance or notarization.
+
+## Optional Developer ID signing and general release
+
+Use an existing Developer ID Application identity for an explicitly authorized build. The Hardened Runtime permits audio input for opt-in microphone capture. Apple supplies a secure timestamp. Microphone access still needs user permission.
 
 ```sh
 TELEMIO_DEVELOPER_ID='Developer ID Application: Your Company (TEAMID)' ./scripts/build.sh
 ```
 
-To **also submit the app to Apple** for notarization, add the name of a previously configured notarytool keychain profile. The profile points to credentials held by the keychain. Never put passwords, private keys or tokens in this repository.
+To **submit to Apple** as well, use an existing notarytool keychain profile. Keep credentials out of this repository.
 
 ```sh
 TELEMIO_DEVELOPER_ID='Developer ID Application: Your Company (TEAMID)' \
@@ -39,15 +49,21 @@ TELEMIO_NOTARY_PROFILE='your-existing-keychain-profile' \
 ./scripts/build.sh
 ```
 
-The build uploads the signed app, waits for acceptance, staples the ticket, and verifies it before replacing the previous build. If any step fails, resolve the error before packaging. Keep those variables scoped to this command so a clean rebuild during package testing does not submit a second copy.
-
-Run the timing, packaging, checksum and package checks above after a successful signed build. Verify the ticket on the actual extracted ZIP before distributing a notarized artifact.
+This uploads the signed app, waits for acceptance, staples and validates the ticket, then replaces the previous build. After success, repeat the post-build checks above. Before general release, transfer the exact ZIP and digest to a clean Mac. Validate the approved team, ticket and Gatekeeper result there.
 
 ```sh
+shasum -a 256 -c Telemio-Mac.zip.sha256
 check_dir="$(mktemp -d)"
-ditto -x -k dist/Telemio-Mac.zip "$check_dir"
-xcrun stapler validate "$check_dir/Telemio.app"
-codesign --verify --strict "$check_dir/Telemio.app"
+ditto -x -k Telemio-Mac.zip "$check_dir"
+app="$check_dir/Telemio.app"
+codesign --verify --strict "$app"
+codesign -dv --verbose=4 "$app"
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose=4 "$app"
 ```
 
-The signed ZIP remains local. The automated alpha workflow always builds its own artifact.
+Launch normally and check the first-run permission explanations, denial and retry for capture, audio and transcription. Test import, playback and a saved review across an upgrade. Retain redacted results, the commit, build number, matching digest and exact previous verified archives. The automated alpha job builds its own development binary.
+
+## Rollback
+
+Packaging preserves a changed previous Mac ZIP and companion files in a unique `dist/rollback.*` directory. This is a local convenience. Before releasing, separately archive the last known good ZIPs, their original digests and signing evidence. Keep an older copy if the settings or review format may change. Quit Telemio, verify the old digest against the release record, extract into an empty directory and repeat the signature and appropriate ticket checks above. Replace the installed app with that exact copy. Confirm preferences, review reopening, capture consent and replay before resuming use. If data compatibility is uncertain, preserve the original local data and test recovery on a copy first.

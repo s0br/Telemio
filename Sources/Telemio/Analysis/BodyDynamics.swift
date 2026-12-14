@@ -5,23 +5,37 @@ import Foundation
 final class BodyDynamics {
     private var tracks: [Int: BodyTrack] = [:]
 
-    func reset() { tracks.removeAll(keepingCapacity: true) }
+    private var epoch: UInt64?
+    private var lastFrame = -Double.infinity
+
+    func reset() {
+        tracks.removeAll(keepingCapacity: true)
+        epoch = nil
+        lastFrame = -.infinity
+    }
 
     func process(_ frame: AnalysisFrame) -> [MotionEvent] {
         guard frame.time.isFinite, frame.time >= 0 else { return [] }
-        let visible = Set(frame.faces.map(\.id))
-        tracks = tracks.filter { visible.contains($0.key) && frame.time - $0.value.last <= 0.55 }
+        if epoch != frame.sourceEpoch || frame.time < lastFrame { reset() }
+        epoch = frame.sourceEpoch
+        lastFrame = frame.time
+        var visible = Set<Int>()
         var events: [MotionEvent] = []
         for pose in frame.poses {
-            guard let id = pose.track, let face = frame.faces.first(where: { $0.id == id }),
-                  pose.time.isFinite, pose.time >= 0, (0...0.201).contains(frame.time - pose.time),
-                  face.box.width > 0, face.box.height > 0 else { continue }
+            guard pose.isStable, let face = pose.matchedFace(in: frame) else { continue }
+            let id = face.id
+            visible.insert(id)
             var state = tracks[id] ?? BodyTrack()
             guard pose.time > state.last else { continue }
             if pose.time - state.last > 0.35 { state = BodyTrack() }
-            state.observe(pose, face: face, events: &events)
+            state.observe(pose, face: face, faces: frame.faces, events: &events)
             tracks[id] = state
         }
+        for i in events.indices {
+            events[i].sourceEpoch = frame.sourceEpoch ?? 0
+            events[i].confirmation = frame.time
+        }
+        tracks = tracks.filter { visible.contains($0.key) }
         return events
     }
 }
@@ -33,7 +47,7 @@ private struct BodyTrack {
     private var right = WristMotion()
     private var tilt = ScaleChange()
 
-    mutating func observe(_ pose: PostureSample, face: FaceSample, events: inout [MotionEvent]) {
+    mutating func observe(_ pose: PostureSample, face: FaceSample, faces: [FaceSample], events: inout [MotionEvent]) {
         let t = pose.time
         last = t
         guard let a = pose.joints[.leftShoulder], let b = pose.joints[.rightShoulder],
@@ -47,19 +61,26 @@ private struct BodyTrack {
         // Face width relative to the shoulders rejects uniform zoom. This is a
         // perspective cue for leaning, not a 3D distance or spine angle.
         let ratio = face.box.width / span
-        if let marker = scale.observe(t, value: ratio, threshold: 16, reference: nil, id: face.id,
+        if let marker = scale.observe(t, value: ratio, threshold: 16, reference: nil, id: face.id, category: .lean,
                                       up: "Lean cue · face larger vs shoulders",
                                       down: "Lean cue · face smaller vs shoulders") {
             events.append(marker)
         }
         // A change in the vertical drop across shoulder span is unitless.
-        if let marker = tilt.observe(t, value: tan(angle * .pi / 180), threshold: 14, reference: 1, id: face.id,
+        if let marker = tilt.observe(t, value: tan(angle * .pi / 180), threshold: 14, reference: 1, id: face.id, category: .shoulderSlope,
                                      up: "Shoulder slope increased · % span", down: "Shoulder slope decreased · % span") {
             events.append(marker)
         }
         let center = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
-        left.observe(pose.joints[.leftWrist], t, face, center, span, "Left", &events)
-        right.observe(pose.joints[.rightWrist], t, face, center, span, "Right", &events)
+        // A skeleton can reach into a neighbouring tile during occlusion.
+        // Reject a wrist inside another face instead of mixing approach bouts.
+        func observed(_ joint: PostureSample.Joint) -> CGPoint? {
+            guard let point = pose.joints[joint],
+                  !faces.contains(where: { $0.id != face.id && $0.box.contains(point) }) else { return nil }
+            return point
+        }
+        left.observe(observed(.leftWrist), t, face, center, span, "Left", &events)
+        right.observe(observed(.rightWrist), t, face, center, span, "Right", &events)
     }
 }
 
@@ -73,7 +94,7 @@ private struct ScaleChange {
     private var emitted = false
 
     mutating func observe(_ time: Double, value: Double, threshold: Double, reference: Double?,
-                          id: Int, up: String, down: String) -> MotionEvent? {
+                          id: Int, category: MotionEvent.Category, up: String, down: String) -> MotionEvent? {
         guard value.isFinite else { return nil }
         let base = referenceValue ?? value
         if count < 6 {
@@ -96,14 +117,18 @@ private struct ScaleChange {
         guard !emitted, time - began >= 0.35 else { return nil }
         emitted = true
         return MotionEvent(track: id, start: began, end: time, label: peak > 0 ? up : down,
-                           change: peak, peakTime: peakTime)
+                           change: peak, peakTime: peakTime, category: category)
     }
 }
 
 private struct WristMotion {
     private var handStart: Double?
+    private var lastNear = -Double.infinity
     private var emitted = false
     private var initialDistance: Double?
+    private var lastFar = -Double.infinity
+    private var closest = Double.infinity
+    private var closestTime = 0.0
     private var horizontal = Alternations()
     private var vertical = Alternations()
     private var lastRepetition = -Double.infinity
@@ -116,17 +141,32 @@ private struct WristMotion {
         let distance = hypot(dx, dy)
         if distance > 1.0 {
             handStart = nil
+            lastNear = -Double.infinity
             emitted = false
             initialDistance = distance
+            lastFar = t
+            closest = .infinity
         } else if distance < 0.78 {
-            if handStart == nil { handStart = t }
+            if handStart == nil {
+                if t - lastFar > 0.75 { initialDistance = nil }
+                handStart = t
+            }
+            lastNear = t
+            if distance < closest { closest = distance; closestTime = t }
             // Need a previously observed approach. A stationary wrist near a
             // face at first acquisition cannot establish a movement.
             if let start = handStart, let initialDistance, !emitted, t - start >= 0.19 {
                 emitted = true
                 events.append(MotionEvent(track: face.id, start: start, end: t,
-                    label: side + " wrist near face", change: 100 * (distance / initialDistance - 1)))
+                    label: side + " wrist near face", change: 100 * (closest / initialDistance - 1),
+                    peakTime: closestTime, category: .handNearFace))
             }
+        } else if !emitted, handStart != nil, distance > 0.88 || t - lastNear > 0.25 {
+            // Cancel an unconfirmed approach if the wrist drifts back into the
+            // hysteresis band so two brief unrelated gestures cannot bridge.
+            handStart = nil
+            lastNear = -Double.infinity
+            closest = .infinity
         }
         // Subtract shoulder translation. Normalization along y uses face height
         // because the normalized image axes need not have the same pixel scale.
@@ -135,7 +175,7 @@ private struct WristMotion {
         if let swing = x ?? y, t - lastRepetition > 1.0 {
             let reference = x == nil ? "face height" : "shoulder span"
             events.append(MotionEvent(track: face.id, start: swing.start, end: t,
-                label: side + " wrist repeated movement · % " + reference, change: 100 * swing.distance))
+                label: side + " wrist repeated movement · % " + reference, change: 100 * swing.distance, peakTime: t, category: .wristMovement))
             lastRepetition = t
         }
     }
