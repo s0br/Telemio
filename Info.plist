@@ -9,8 +9,8 @@
     <key>CFBundleIdentifier</key><string>dev.lietome.app</string>
     <key>NSHumanReadableCopyright</key><string>Public alpha · GPLv3 · github.com/s0br/Telemio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>17</string>
-    <key>CFBundleShortVersionString</key><string>0.6.0</string>
+    <key>CFBundleVersion</key><string>18</string>
+    <key>CFBundleShortVersionString</key><string>0.6.1</string>
     <key>CFBundleIconFile</key><string>Telemio</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
