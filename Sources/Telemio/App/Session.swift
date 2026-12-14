@@ -43,6 +43,8 @@ final class Session: ObservableObject {
     }
     @Published var check: MacCheck?
     @Published var checkingDevice = false
+    @Published var settingsTab = 0
+    @Published var updateState = UpdateChecker.State.idle
     func checkMac() {
         guard !checkingDevice else { return }
         let preference = options.device
@@ -51,6 +53,31 @@ final class Session: ObservableObject {
             let report = await Task.detached(priority: .userInitiated) { MacCheck.run(preference: preference) }.value
             check = report
             checkingDevice = false
+        }
+    }
+    func checkForUpdates() {
+        guard !updateState.isBusy else { return }
+        updateState = .checking
+        Task {
+            do {
+                updateState = try await UpdateChecker.checkForUpdates()
+            } catch {
+                updateState = .failed(error.localizedDescription)
+            }
+        }
+    }
+    func installAvailableUpdate() {
+        guard case .available(_, let latest) = updateState else { return }
+        updateState = .downloading(latest: latest, progress: 0)
+        Task {
+            do {
+                let finalState = try await UpdateChecker.downloadAndInstall(release: latest) { [weak self] progressState in
+                    Task { @MainActor in self?.updateState = progressState }
+                }
+                updateState = finalState
+            } catch {
+                updateState = .failed(error.localizedDescription)
+            }
         }
     }
     @Published var reviewPanel = true
