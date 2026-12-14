@@ -21,6 +21,21 @@ Choose a recording, a window or a local Meetings library. Nothing is captured on
 - Click a movement marker in the inspector to start one second before it. **Moments** (⌘F) searches captions, events and bookmarks. Include the next five seconds to see what follows a line. With audio, a caption may show median pitch and peak level for its interval. At least three pitch estimates are required.
 - Use ⌘B to mark the playhead. Edit marks in Moments. **Review & outcome → Save review** (or **Notes** with goals off) stores the position, bookmarks and notes locally. Use the history button to edit or delete saved reviews. Save before switching sources. The File menu returns to the source chooser with ⌘0.
 
+## Real-time coaching
+
+1. Choose **Settings → Coaching**. Turn on question suggestions and keep the **Sales coach** timeline visible. **Essential** prioritizes barriers and assigned buyer issues. **Balanced** also picks up price questions, deadlines and success measures. **All** includes broader discovery questions.
+2. For live calls, get permission, select the window, then enable app audio and local transcription. You can also confirm a quote manually. Screen-caption drafts and unfinished speech never trigger the coach. For a recording, import timed captions or transcribe on this Mac.
+3. Watch the top of the sidebar for one suggested question. It uses up to 80 completed turns and expires after 18 seconds of meeting time. A recognized seller turn cannot trigger a new question. **Unassigned** means role information is missing. Review those words before acting. Dismiss a suggestion, pause suggestions for 60 seconds of meeting time, or resume early. Playback pauses also stop the coaching clock.
+4. Use **Evidence** for the wording, time and reason. Replay starts slightly before the turn. Live replay requires the optional rolling buffer and an unexpired turn. It starts muted. Select an authorized audio source to hear the replay. The separate floating overlay shows only the topic and suggested question. Keep it off when sharing a screen unless you want those prompts visible.
+5. **Ask AI** on a prompt selects that exact line. You can change the time range in the editor. The route hint considers the task, available evidence and local limits. You choose the destination. A single ambiguous sales question can be reviewed in Jev, while a comparison across several turns may warrant ChatGPT.
+6. Open **Turns** to review the whole file or the completed part of a live call. Assigned roles let the coach flag a potential reply, change of topic or explicit closure. The matching rules can miss paraphrases and irony. Check both turns before drawing conclusions. A sales question, response or rating never confirms a commitment.
+
+## Participant evidence and learning
+
+Select a face and click **Insights** in the pinned header. The panel uses exact source frames for confirmed links, shows possible speakers separately and compares reviewed reactions to the same topic. A missing face or ambiguous frame leaves a gap. Pitch and pauses refer to meeting audio. Caption pace is a words-per-minute estimate over the caption duration. A visible change alone cannot establish that someone is interested, frustrated or convinced.
+
+Mark a prompt helpful or unhelpful, then save the review. **Saved reviews → Compare calls → Coaching feedback** counts one vote per category per meeting, with conflicting votes shown as mixed. The outcomes view uses reviewed examples and separates unknown results. Reopen the matching recording and captions to follow a verified time link. These are descriptive comparisons. A difference in outcomes does not show that a particular question caused the result.
+
 ## Review one change
 
 1. Open a recording and its timed transcript together. Under **Transcript**, correct the speaker names in a batch. Play a candidate voice group before applying a label. Without captions, the player, voice measurements and visual timeline work independently. Local speech recognition depends on the language files available on the Mac.

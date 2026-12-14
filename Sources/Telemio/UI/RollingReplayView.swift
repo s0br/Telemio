@@ -158,7 +158,10 @@ private final class RollingPlayer: ObservableObject {
     /// A single sequential task decodes only the current frame. A scrub or a
     /// dismissal invalidates any decode still in progress. Pausing does not
     /// pin a snapshot past the moving retention window.
-    func run(_ replay: RollingReplay) async {
+    private var requested: Double?
+
+    func run(_ replay: RollingReplay, target: Double?) async {
+        requested = target
         defer { clear() }
         while replay.isActive && !Task.isCancelled {
             await tick(replay)
@@ -176,8 +179,21 @@ private final class RollingPlayer: ObservableObject {
             notice = "The selected audio source became unavailable. Replay paused."
         }
         let range = current.range
-        if window == nil { position = max(range.lowerBound, range.upperBound - 7) }
+        var playFromTurn = false
+        if window == nil {
+            if let target = requested {
+                if range.contains(target) {
+                    position = max(range.lowerBound, target - 1.5)
+                    playFromTurn = range.upperBound - position >= 0.05
+                } else {
+                    position = range.lowerBound
+                    notice = "The requested moment has left the rolling buffer."
+                }
+                requested = nil
+            } else { position = max(range.lowerBound, range.upperBound - 7) }
+        }
         window = current
+        if playFromTurn { toggle(replay) }
         if playing {
             let wall = CACurrentMediaTime() - began
             var elapsed = wall
@@ -215,6 +231,7 @@ private final class RollingPlayer: ObservableObject {
 
 struct RollingReplayView: View {
     let replay: RollingReplay
+    var target: Double? = nil
     @StateObject private var player = RollingPlayer()
     @Environment(\.dismiss) private var dismiss
     @State private var hud = true
@@ -279,7 +296,7 @@ struct RollingReplayView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(20).frame(width: 780).background(HUDStyle.panel).tint(HUDStyle.aqua)
-        .task { await player.run(replay) }
+        .task { await player.run(replay, target: target) }
         .onDisappear { player.clear() }
     }
 }

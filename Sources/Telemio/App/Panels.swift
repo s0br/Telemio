@@ -203,8 +203,15 @@ struct DeskPanel: View {
       if s.reviewToEdit == nil {
         ArchivePrivacyControls(store: s.reviewArchive, updated: { s.reloadHistory() })
       }
+      if !s.goalsEnabled && s.reviewToEdit == nil && s.history.contains(where: { $0.coachingFeedback?.isEmpty == false }) {
+        MeetingLearningView(s: s)
+      }
       if s.goalsEnabled && s.reviewToEdit == nil {
-        Text("OUTCOMES  /  DISTINCT MEETINGS").font(.caption.bold()).tracking(1).foregroundStyle(HUDStyle.aqua)
+        HStack {
+          Text("OUTCOMES  /  DISTINCT MEETINGS").font(.caption.bold()).tracking(1).foregroundStyle(HUDStyle.aqua)
+          Spacer()
+          MeetingLearningView(s: s)
+        }
         ScrollView {
           Text(s.goalReport + "\n\nNEXT-STEP AGREEMENT\n" + s.learning).font(.callout).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)

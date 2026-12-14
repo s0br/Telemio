@@ -57,11 +57,11 @@ struct Desk: View {
                        time: s.mode == .recording ? s.duration : s.time, canSeek: s.mode == .recording,
                        onSeek: s.seek, onApply: s.applySpeakerLabels)
             case .replay:
-              if let replay = s.rollingReplay { RollingReplayView(replay: replay) }
+              if let replay = s.rollingReplay { RollingReplayView(replay: replay, target: s.replayTarget) }
             case .assistant:
               AssistantPanel(lines: s.mode == .recording ? s.lines : s.assistantLines, time: s.assistantTime,
                              recordingDuration: s.mode == .recording ? s.duration : nil,
-                             startWithWording: s.assistantStartsWithWording, jevAt: s.jevFocus,
+                             startWithWording: s.assistantStartsWithWording, jevAt: s.jevFocus, coachLine: s.coachLine,
                              allowLogin: s.mode != .live || s.liveEnded, canSeek: s.mode != .live,
                              onSeek: s.seek, events: s.assistantEvents, voice: s.assistantVoice,
                              milestones: s.assistantMarkers, live: s.mode == .live,
@@ -583,7 +583,7 @@ struct Desk: View {
           Button("Use draft", action: s.useCaption)
         }
       }
-      if s.goalsEnabled || s.recognizeCaptions {
+      if s.goalsEnabled || s.recognizeCaptions || s.options.coachNow {
       HStack {
         if s.goalsEnabled {
           Picker("", selection: $s.isBuyer) {

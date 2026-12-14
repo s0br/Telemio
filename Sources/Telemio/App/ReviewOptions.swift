@@ -24,6 +24,22 @@ struct ReviewOptions: Codable, Equatable, Sendable {
     var speed = Speed.balanced
     var device = FaceDetector.ComputePreference.automatic
     var goals = true
+    // Optional storage keeps settings saved before live coaching readable.
+    private var coachingEnabled: Bool?
+    private var coachingFrequency: CoachPolicy.Frequency?
+    private var coachingOverlay: Bool?
+    var coachNow: Bool {
+        get { coachingEnabled ?? true }
+        set { coachingEnabled = newValue }
+    }
+    var coachFrequency: CoachPolicy.Frequency {
+        get { coachingFrequency ?? .balanced }
+        set { coachingFrequency = newValue }
+    }
+    var coachOnCall: Bool {
+        get { coachingOverlay ?? false }
+        set { coachingOverlay = newValue }
+    }
 
     static func read(_ defaults: UserDefaults) -> Self {
         guard let data = defaults.data(forKey: key), let value = try? JSONDecoder().decode(Self.self, from: data)

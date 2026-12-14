@@ -35,7 +35,9 @@ private struct OverlayView: View {
     @ObservedObject var session: Session
     var body: some View {
         GeometryReader { geo in
-            let regions = LiveHUDRegions(size: geo.size, goals: session.goalsEnabled,
+            let prompt = session.options.coachNow && session.options.coachOnCall && !session.diagnostics
+                ? session.guidance.current : nil
+            let regions = LiveHUDRegions(size: geo.size, goals: session.goalsEnabled || prompt != nil,
                                          captions: session.recognizeCaptions || session.transcribeApp,
                                          streams: (session.appAudio ? 1 : 0) + (session.micAudio ? 1 : 0),
                                          faces: session.currentFrame?.faces ?? [])
@@ -68,7 +70,9 @@ private struct OverlayView: View {
                         .frame(width: 58, height: 58).position(x: 48, y: 48).accessibilityHidden(true)
                 }
                 #endif
-                if regions.showGoal {
+                if regions.showGoal, let prompt {
+                    CoachOverlayBanner(cue: prompt).padding(.horizontal, 10).padding(.bottom, regions.goalOffset)
+                } else if regions.showGoal {
                     MomentumStrip(snapshot: session.coach, time: session.time, goal: session.goal,
                                   onSeek: { _ in }).frame(height: 90).padding(.horizontal, 10).padding(.bottom, regions.goalOffset)
                 }

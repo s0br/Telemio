@@ -1,0 +1,136 @@
+import SwiftUI
+
+private func cueAccent(_ cue: SalesIntelligence.Cue) -> Color {
+    switch cue.status { case .open: return HUDStyle.aqua; case .missed: return HUDStyle.gold; case .addressed, .resolved: return HUDStyle.secondary }
+}
+
+struct CoachPromptCard: View {
+    let cue: SalesIntelligence.Cue
+    let live: Bool
+    let canReplay: Bool
+    let replay: () -> Void
+    let ask: () -> Void
+    let dismiss: () -> Void
+    let snooze: () -> Void
+    let rate: (Bool) -> Void
+    @State private var showEvidence = false
+    @State private var rating: Bool?
+
+    private var accent: Color { cueAccent(cue) }
+    private var statusText: String {
+        if live { return "Live" }
+        switch cue.status { case .open: return "Open"; case .missed: return "Missed"; case .addressed: return "Addressed"; case .resolved: return "Resolved" }
+    }
+    private func speaker(_ line: TranscriptLine) -> String {
+        let trimmed = line.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Unassigned" : trimmed
+    }
+    private func submit(_ useful: Bool) { rating = useful; rate(useful) }
+    private func box(_ r: CGFloat) -> RoundedRectangle { RoundedRectangle(cornerRadius: r, style: .continuous) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Circle().fill(accent).frame(width: 6, height: 6)
+                Text(cue.kind.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(accent).lineLimit(1)
+                Spacer(minLength: 4)
+                Text(statusText).font(.system(size: 10, weight: .medium)).foregroundStyle(live ? HUDStyle.aqua : HUDStyle.secondary)
+            }
+            Text(cue.question).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(.white)
+                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            Button { showEvidence.toggle() } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "text.quote").font(.system(size: 10))
+                        Text("\(speaker(cue.line)) · \(HUDTime.clock(cue.line.start))").font(.system(size: 10.5, weight: .medium)).monospacedDigit().lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("Evidence").font(.system(size: 10, weight: .semibold)).foregroundStyle(accent)
+                    }.foregroundStyle(HUDStyle.secondary)
+                    Text(cue.line.text).font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.84)).lineLimit(2).multilineTextAlignment(.leading)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.05), in: box(7))
+                .overlay(box(7).strokeBorder(Color.white.opacity(0.1), lineWidth: 1)).contentShape(box(7))
+            }
+            .accessibilityIdentifier("coach.prompt.evidence").accessibilityLabel("Evidence for quoted turn")
+            .help("Inspect quote and reasoning")
+            .popover(isPresented: $showEvidence, arrowEdge: .trailing) { evidencePopover }
+            HStack(spacing: 4) {
+                pill("Ask AI", icon: "sparkles", tint: HUDStyle.aqua, id: "coach.prompt.ask", label: "Ask AI", help: "Open Ask AI for this turn", action: ask)
+                if canReplay { icon("gobackward", tint: .white.opacity(0.9), id: "coach.prompt.replay", label: "Replay turn", help: "Jump to \(HUDTime.clock(cue.line.start)) in replay", action: replay) }
+                Spacer(minLength: 2)
+                icon(rating == true ? "hand.thumbsup.fill" : "hand.thumbsup", tint: rating == true ? HUDStyle.aqua : HUDStyle.secondary, id: "coach.prompt.useful", label: "Useful", help: "Useful") { submit(true) }
+                icon(rating == false ? "hand.thumbsdown.fill" : "hand.thumbsdown", tint: rating == false ? HUDStyle.gold : HUDStyle.secondary, id: "coach.prompt.notUseful", label: "Not useful", help: "Not useful") { submit(false) }
+                pill("60s", icon: "clock", tint: .white.opacity(0.82), id: "coach.prompt.snooze", label: "Snooze 60 seconds", help: "Snooze coaching for 60 seconds", action: snooze)
+                icon("xmark", tint: .white.opacity(0.82), id: "coach.prompt.dismiss", label: "Dismiss", help: "Dismiss for this turn", action: dismiss)
+            }
+        }
+        .padding(.horizontal, 11).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.plain)
+        .background(Color.black.opacity(0.46), in: box(10))
+        .overlay(box(10).strokeBorder(accent.opacity(0.32), lineWidth: 1))
+        .accessibilityElement(children: .contain).accessibilityIdentifier("coach.prompt.card")
+        .onChange(of: cue.id) { showEvidence = false; rating = nil }
+    }
+
+    private var evidencePopover: some View {
+        ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(cue.kind.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(accent)
+                Spacer()
+                Text(HUDTime.clock(cue.line.start)).font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(HUDStyle.secondary)
+            }
+            Text("\(speaker(cue.line)) · \(cue.line.text)").font(.system(size: 12)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
+            Text(cue.reason).font(.system(size: 11.5)).foregroundStyle(HUDStyle.secondary).fixedSize(horizontal: false, vertical: true)
+            if let reply = cue.reply {
+                Text("Follow-up · \(HUDTime.clock(reply.start)): \(reply.text)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.76)).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider().overlay(Color.white.opacity(0.12))
+            HStack(spacing: 6) {
+                if canReplay { pill("Replay", icon: "play.fill", tint: HUDStyle.aqua, id: "coach.evidence.replay", label: "Jump to replay", help: "Jump to \(HUDTime.clock(cue.line.start))") { showEvidence = false; replay() } }
+                Spacer(minLength: 4)
+                pill("Useful", icon: rating == true ? "hand.thumbsup.fill" : "hand.thumbsup", tint: rating == true ? HUDStyle.aqua : HUDStyle.secondary, id: "coach.evidence.useful", label: "Useful", help: "Mark cue as useful") { submit(true) }
+                pill("Not useful", icon: rating == false ? "hand.thumbsdown.fill" : "hand.thumbsdown", tint: rating == false ? HUDStyle.gold : HUDStyle.secondary, id: "coach.evidence.notUseful", label: "Not useful", help: "Mark cue as not useful") { submit(false) }
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(width: 290, height: 245).buttonStyle(.plain).preferredColorScheme(.dark)
+    }
+
+    private func pill(_ title: String, icon: String, tint: Color, id: String, label: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) { Image(systemName: icon).font(.system(size: 10, weight: .semibold)); Text(title).font(.system(size: 11, weight: .medium)) }
+                .foregroundStyle(tint).padding(.horizontal, 7).frame(height: 24)
+                .background(tint.opacity(0.14), in: box(6))
+                .overlay(box(6).strokeBorder(tint.opacity(0.28), lineWidth: 1)).contentShape(box(6))
+        }.accessibilityIdentifier(id).accessibilityLabel(label).help(help)
+    }
+
+    private func icon(_ name: String, tint: Color, id: String, label: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 11, weight: .medium)).foregroundStyle(tint).frame(width: 24, height: 24)
+                .background(Color.white.opacity(0.07), in: box(6)).contentShape(box(6))
+        }.accessibilityIdentifier(id).accessibilityLabel(label).help(help)
+    }
+}
+
+struct CoachOverlayBanner: View {
+    let cue: SalesIntelligence.Cue
+
+    var body: some View {
+        let accent = cueAccent(cue)
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous).fill(accent).frame(width: 3, height: 50)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(cue.kind.title.uppercased()).font(.system(size: 11, weight: .semibold)).tracking(0.6).foregroundStyle(accent).lineLimit(1)
+                Text(cue.question).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16).frame(minWidth: 350, maxWidth: 1200, minHeight: 90, maxHeight: 90, alignment: .leading)
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accent.opacity(0.42), lineWidth: 1))
+        .allowsHitTesting(false).accessibilityElement(children: .combine).accessibilityIdentifier("coach.overlay.banner")
+    }
+}

@@ -3,27 +3,39 @@ import SwiftUI
 /// Positive ranges look back from the frozen playhead. Only a recorded
 /// source can include later turns, and the preview names the actual range.
 struct AssistantWindow {
-    static let whole = -1, opening = -2
+    static let whole = -1, opening = -2, focused = -3
     let playhead: Double
     let duration: Double?
+    let focus: TranscriptLine?
+    let live: Bool
 
-    init(time: Double, duration: Double?, live: Bool) {
+    init(time: Double, duration: Double?, live: Bool, focus: TranscriptLine? = nil) {
         playhead = time.isFinite && time >= 0 ? time : 0
         self.duration = !live && duration?.isFinite == true && (duration ?? 0) > 0 ? duration : nil
+        self.focus = focus
+        self.live = live
     }
 
     var initial: Int {
+        if focus != nil { return Self.focused }
         guard let duration, playhead == 0 else { return 120 }
         return duration > 120 ? Self.opening : Self.whole
     }
     func end(_ range: Int) -> Double {
+        if range == Self.focused, let focus, focus.end.isFinite, focus.end > 0 {
+            return min(duration ?? playhead, focus.end)
+        }
         guard let duration else { return playhead }
         if range == Self.whole { return duration }
         if range == Self.opening { return min(120, duration) }
         return playhead
     }
     func excerpt(_ lines: [TranscriptLine], range: Int) -> AssistantExcerpt {
-        AssistantExcerpt(lines, through: end(range), seconds: max(0,range))
+        if range == Self.focused {
+            let match = focus.flatMap { CoachRouting.anchor($0, in: lines, through: duration ?? playhead, live: live) }
+            return AssistantExcerpt(match.map { [$0] } ?? [], through: end(range), seconds: 0)
+        }
+        return AssistantExcerpt(lines, through: end(range), seconds: max(0,range))
     }
 }
 
@@ -66,9 +78,14 @@ struct AssistantPanel: View {
     @State private var snapshot: [TranscriptLine]
     @State private var window: AssistantWindow
     @State private var justQuestion = false
-    @State private var device = false
+    // Persist the local-server preference. ChatGPT requires a choice in this
+    // sheet before even the model catalog can be requested.
+    @State private var deviceChoice: Bool?
+    private var device: Bool { deviceChoice ?? !local }
     @State private var jev = false
     @State private var jevSource: UUID
+    @State private var jevUsage: JevUsage?
+    @State private var jevSelection: [TranscriptLine]?
     private let jevFocus: Double
     private var cutoff: Double { window.end(range) }
     private var standalone: Bool { !wording && justQuestion }
@@ -84,26 +101,28 @@ struct AssistantPanel: View {
     private let onAccept: ((AssistantWording, UUID) -> Bool)?
 
     init(lines: [TranscriptLine], time: Double, recordingDuration: Double? = nil,
-         startWithWording: Bool = false, jevAt: Double? = nil, allowLogin: Bool = true,
+         startWithWording: Bool = false, jevAt: Double? = nil, coachLine: TranscriptLine? = nil,
+         allowLogin: Bool = true,
          canSeek: Bool = true, onSeek: @escaping (Double) -> Void,
          events: [MotionEvent] = [], voice: [VoicePoint] = [], milestones: [Milestone] = [],
          live: Bool = false, revision: UUID? = nil, onAccept: ((AssistantWording, UUID) -> Bool)? = nil) {
         self.revision = revision
         _jevSource = State(initialValue: revision ?? UUID())
-        _jev = State(initialValue: jevAt != nil)
-        jevFocus = jevAt ?? time
+        _jev = State(initialValue: coachLine == nil && jevAt != nil)
+        jevFocus = coachLine?.start ?? jevAt ?? time
         self.onAccept = onAccept
         self.events = events
         self.voice = voice
         self.milestones = milestones
         self.live = live
-        _wording = State(initialValue: startWithWording)
-        _device = State(initialValue: startWithWording)
+        _wording = State(initialValue: coachLine == nil && startWithWording)
+        _deviceChoice = State(initialValue: coachLine != nil || startWithWording ? true : nil)
+        _question = State(initialValue: coachLine == nil ? Self.meetingPrompt : CoachRouting.followUp)
         _snapshot = State(initialValue: lines)
         let length = recordingDuration.flatMap { duration in
             duration > 0 && duration.isFinite ? duration : lines.lazy.map(\.end).filter(\.isFinite).max()
         }
-        let scope = AssistantWindow(time: time, duration: canSeek ? length : nil, live: live)
+        let scope = AssistantWindow(time: time, duration: canSeek ? length : nil, live: live, focus: coachLine)
         _window = State(initialValue: scope)
         _range = State(initialValue: scope.initial)
         _excerpt = State(initialValue: scope.excerpt(lines, range: scope.initial))
@@ -132,6 +151,19 @@ struct AssistantPanel: View {
             if standalone { return .standalone }
             return AssistantExcerpt(excerpt.lines.indices.filter { !excluded.contains($0) }.map { excerpt.lines[$0] },
                              through: cutoff, seconds: 0)
+        }
+
+        // Use the real serialized prompt, including citation IDs and signal
+        // text. Constructing this value never starts inference.
+        var tooLongForDevice: Bool {
+            do {
+                _ = try DeviceAssistant(selected, signals: signals, question: question, topic: topic)
+                return false
+            } catch DeviceAssistant.Failure.size {
+                return true
+            } catch {
+                return false
+            }
         }
 
         var draft: AssistantApproval? {
@@ -188,9 +220,10 @@ struct AssistantPanel: View {
         // A separate sheet can capture the old draft before SwiftUI re-renders.
         VStack(spacing: 0) {
             if jev && !sourceChanged {
-                JevPanel(lines: snapshot, through: window.duration ?? window.playhead, focus: jevFocus,
+                JevPanel(lines: jevSelection ?? snapshot, through: window.duration ?? window.playhead, focus: jevFocus,
                          source: jevSource, live: live, canSeek: canSeek, onSeek: onSeek) {
                     jev = false
+                    jevSelection = nil
                 }
             } else if let current = previewed {
                 reviewRequest(current)
@@ -199,6 +232,11 @@ struct AssistantPanel: View {
             }
         }
         .padding(20).frame(width: 864, height: 610).background(HUDStyle.panel).tint(HUDStyle.aqua)
+        .task(id: jev) {
+            // Read only local limits. Credentials and inference stay behind review.
+            jevUsage = nil
+            if !jev { jevUsage = try? await JevClient.shared.usage() }
+        }
         .task(id: engine) {
             guard !jev, !local, !device, !sourceChanged else { return }
             do {
@@ -228,16 +266,7 @@ struct AssistantPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Ask about this meeting", systemImage: "text.bubble").font(.title2.weight(.semibold))
-                Picker("Destination", selection: Binding(get: { engine }, set: { next in
-                    guard next != engine else { return }
-                    if loadingModels { stop() }
-                    invalidateSelection()
-                    showSignals = false
-                    models = []
-                    if next == "Jev" { jev = true; return }
-                    device = next == "Mac"
-                    if !device { local = next == "Server" }
-                })) {
+                Picker("Destination", selection: Binding(get: { engine }, set: { changeDestination($0) })) {
                     Text("ChatGPT").tag("ChatGPT")
                     Text("On Mac").tag("Mac")
                     Text("Local server").tag("Server")
@@ -274,6 +303,24 @@ struct AssistantPanel: View {
                  "Review the exact request before sending. Audio and video stay on this Mac." + (local ? "" : " ChatGPT may use plan credits."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
+    }
+
+    // Choosing a suggestion changes the editor. Dispatch still needs the
+    // existing local action or an exact preview and separate consent.
+    private func changeDestination(_ next: String, routeSelection: Bool = false) {
+        guard !sourceChanged, !busy || loadingModels, next != engine else { return }
+        if loadingModels { stop() }
+        if next == "Jev" {
+            // An overlapping speaker can share the same timestamp. Constrain
+            // the Jev picker to the checked row instead of looking up by time.
+            jevSelection = routeSelection || range == AssistantWindow.focused ? selection.selected.lines : nil
+        }
+        invalidateSelection()
+        showSignals = false
+        models = []
+        if next == "Jev" { jev = true; return }
+        deviceChoice = next == "Mac"
+        if next != "Mac" { local = next == "Server" }
     }
 
     private var promptEditor: some View {
@@ -321,6 +368,7 @@ struct AssistantPanel: View {
             if value.isEmpty { return "Type a question." }
             if value.utf8.count > 4096 { return "Shorten the question to 4,096 bytes." }
         }
+        if device && selection.tooLongForDevice { return DeviceAssistant.Failure.size.rawValue }
         if !device && draft == nil { return "Check the topic, model settings and selection size." }
         return nil
     }
@@ -496,6 +544,9 @@ struct AssistantPanel: View {
                 Text(standalone ? "No meeting data" : "Through \(Self.clock(cutoff))").font(.headline)
                 Spacer()
                 Picker("Window", selection: $range) {
+                    if window.focus != nil {
+                        Text("Coach turn").tag(AssistantWindow.focused)
+                    }
                     if window.duration != nil {
                         Text("Whole recording").tag(AssistantWindow.whole)
                         if (window.duration ?? 0) > 120 { Text("First 2 min").tag(AssistantWindow.opening) }
@@ -511,7 +562,8 @@ struct AssistantPanel: View {
                     excerpt = window.excerpt(snapshot, range: value)
                     excluded = []
                     invalidateSelection()
-                    if showSignals { prepareSignals() }
+                    if value == AssistantWindow.focused { showSignals = false }
+                    else if showSignals { prepareSignals() }
                 }
             }
             if !wording {
@@ -529,6 +581,9 @@ struct AssistantPanel: View {
                     .font(.callout).foregroundStyle(.secondary)
             } else if wording {
                 Text("Checked captions · \(lineCount)").font(.callout.weight(.medium))
+            } else if range == AssistantWindow.focused {
+                Text("Coaching uses only this turn. Change the window to add context.")
+                    .font(.callout).foregroundStyle(.secondary)
             } else {
                 Picker("Source", selection: $showSignals) {
                     Text("Captions · \(lineCount)").tag(false)
@@ -543,7 +598,10 @@ struct AssistantPanel: View {
             } else if !wording && showSignals {
                 signalPreview
             } else if excerpt.lines.isEmpty {
-                if window.duration != nil && range != AssistantWindow.whole && !snapshot.isEmpty {
+                if range == AssistantWindow.focused {
+                    Text("This turn changed, expired or is ambiguous. Choose a different window.")
+                        .foregroundStyle(HUDStyle.gold)
+                } else if window.duration != nil && range != AssistantWindow.whole && !snapshot.isEmpty {
                     Text("No completed captions in this range.").foregroundStyle(.secondary)
                     Button("Use whole recording") { range = AssistantWindow.whole }
                 } else {
@@ -603,18 +661,21 @@ struct AssistantPanel: View {
 
     private var responseView: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(wording ? "Review expressed wording" : "Meeting review").font(.headline)
+            Text(wording ? "Review expressed wording" : standalone ? "Sales coaching" :
+                 range == AssistantWindow.focused ? "Coach this turn" : "Meeting review").font(.headline)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if !sourceChanged && answer.isEmpty && suggestions == nil && !busy {
+                        routeAdvice
+                    }
                     if wording {
                         wordingResults
                     } else if answer.isEmpty {
-                        Text(standalone ? "Ask for coaching ideas without sharing this meeting." : "Choose captions, review timed signals or use both. Open a citation to replay the evidence.")
+                        Text(standalone ? "Ask for coaching ideas without sharing this meeting." :
+                             range == AssistantWindow.focused ? "Check the speaker’s exact words before choosing your next question." :
+                             "Choose captions, review timed signals or use both. Open a citation to replay the evidence.")
                             .foregroundStyle(.secondary)
-                        ForEach(standalone ? [Self.coachingPrompt, "How can I check understanding without leading the buyer?"] : ["What changed between the first and last proposals?",
-                                 "List action items with owners and deadlines.",
-                                 "Which questions still need a direct answer?",
-                                 "When did movement and voice changes occur close together? Cite the times."], id: \.self) { prompt in
+                        ForEach(starterQuestions, id: \.self) { prompt in
                             Button(prompt) { question = prompt }.disabled(busy && !loadingModels)
                                 .buttonStyle(.link).multilineTextAlignment(.leading)
                         }
@@ -634,6 +695,56 @@ struct AssistantPanel: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    private var starterQuestions: [String] {
+        if standalone { return [Self.coachingPrompt, "How can I check understanding without leading the buyer?"] }
+        if lineCount == 1 {
+            return [CoachRouting.followUp, CoachRouting.classify,
+                    "What did this speaker explicitly ask for? Cite the words and say what is unclear."]
+        }
+        return ["What changed between the first and last proposals?",
+                "List action items with owners and deadlines.",
+                "Which questions still need a direct answer?",
+                "When did movement and voice changes occur close together? Cite the times."]
+    }
+
+    @ViewBuilder private var routeAdvice: some View {
+        let selected = selection
+        let advice = CoachRouting.recommend(question: question, lines: selected.selected.lines,
+                                            wording: wording, standalone: standalone,
+                                            includesSignals: selected.signals != nil,
+                                            deviceAvailable: DeviceAssistant.available,
+                                            live: live, through: window.playhead, usage: jevUsage)
+        if advice.route == .onMac && selected.tooLongForDevice {
+            Label("Shorten your selection for On Mac or review it with a configured local server.",
+                  systemImage: "lightbulb")
+                .font(.callout).foregroundStyle(HUDStyle.gold)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider()
+        } else if !advice.explanation.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(advice.explanation, systemImage: "lightbulb")
+                    .font(.callout).foregroundStyle(HUDStyle.aqua)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("assistant.recommendation")
+                switch advice.route {
+                case .onMac:
+                    if !device { Button("Use On Mac") { changeDestination("Mac") } }
+                case .jev:
+                    Button("Review this turn in Jev") { changeDestination("Jev", routeSelection: true) }
+                        .accessibilityIdentifier("assistant.recommendJev")
+                case .reasoning:
+                    if engine != "ChatGPT" {
+                        Button("Choose ChatGPT model") { changeDestination("ChatGPT") }
+                            .accessibilityIdentifier("assistant.recommendReasoning")
+                    }
+                case .none:
+                    EmptyView()
+                }
+            }
+            Divider()
         }
     }
 

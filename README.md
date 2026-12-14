@@ -61,6 +61,17 @@ The default build is ad hoc signed. It has no Apple notarization. See [packaging
 - **Live window** — Press ⌘L and choose a window. App audio, microphone input, transcription and 15-second instant replay are opt-in. Use ⇧⌘. to stop capture in Telemio.
 - **Playback** — Press Space to pause, ← or → to step one frame, ⌘B to bookmark and ⌘F to search.
 
+## A question you can use on the call
+
+When a speaker says “That’s over our budget,” **Sales coach** can suggest “What range has been approved, and what should we include first?” Open **Evidence** to check the speaker’s words or replay the exchange. Suggestions use completed English captions or quotes you log. They run locally without a model account. The floating call overlay is opt-in.
+
+- **Turns** lists possible objections, approval steps, pricing questions and follow-ups. Assign speaker roles to check for replies. The recording list spans the full file. A live prompt uses only completed speech through the current time.
+- **Pin a face → Insights** brings reviewed words, visible changes and meeting audio together at their source times. Timing guesses stay separate from confirmed links.
+- **Ask AI** starts locally with the quoted turn. Going to Jev or ChatGPT requires choosing a destination and reviewing the request.
+- **Saved reviews → Compare calls** shows feedback on prompts and compares reviewed examples across distinct meetings. Save the review to keep ratings.
+
+[Set up real-time coaching](docs/guide.md#real-time-coaching)
+
 ## Privacy and interpretation
 
 Core analysis runs on your Mac without an account. Get permission from everyone involved before capture. App audio can include other windows of the same app. The optional replay buffer stays in memory and clears when you stop. Saved notes, reviews and exports can contain sensitive information.

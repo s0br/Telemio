@@ -40,7 +40,7 @@ SWIFT_MODULES = {
 Models
 """.split(),
     "Sources/Telemio/Analysis": """
-OrderedSoftwareDetector PinnedAnalysis ZoomContinuity ReplayMoment
+OrderedSoftwareDetector PinnedAnalysis ParticipantInsights ZoomContinuity ReplayMoment
 AcousticReport AcousticTurns BodyDynamics CaptionReader CorrelationEngine CorrelationExport
 CorrelationQuery DetectorExperiment FaceDetector FaceDynamics FocusedAnalysis LiveTranscriber
 LocalTranscriber MotionEngine MotionEvent MouthSynchronization ParticipantHistory Posture
@@ -49,7 +49,7 @@ ShoulderHistory SoftwareFaceBoxes SpeakerLinker SpeechIntervals TranscriptValida
 ValidationCoverage VoiceEngine VoiceValidation
 """.split(),
     "Sources/Telemio/App": """
-PinController ReactionFeed ReplayIndex ReviewOptions
+CoachStream PinController ReactionFeed ReplayIndex ReviewOptions
 ActionReview Delivery Desk DeskAccess DesktopJourney Display GoalReview IntervalPlayback
 LiveHardware LiveMetrics Main MetricsCommand Panels Pipeline RecordedFrameStore RecordedPosePass
 RecordingMetrics ReviewContext ReviewTake ScenarioAssertions ScenarioDriver Session Signals
@@ -61,10 +61,10 @@ ReviewStore SavedSearchStore SourceIdentity TranscriptParser
 """.split(),
     "Sources/Telemio/Assistant": """
 AssistantApproval AssistantClient DeviceAssistant AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
-JevClient JevReview JevPanel LocalModel
+CoachRouting JevClient JevReview JevPanel LocalModel
 """.split(),
     "Sources/Telemio/Coaching": """
-ConversationCoach
+CoachPolicy ConversationCoach MeetingLearning SalesIntelligence
 GoalEvidence MeetingCoach OutcomeComparison ReviewFeedback Sales SalesAction
 """.split(),
     "Sources/Telemio/Media": """
@@ -72,6 +72,7 @@ AudioAudit AudioReader ConversionProcess FFmpegAudio FFmpegVideo FrameExport Liv
 LiveSource PlaybackAudio RollingReplay VideoReader WebMImport
 """.split(),
     "Sources/Telemio/UI": """
+CoachPromptCard MeetingLearningView ParticipantInsightsView TurnReview
 ReplayRail ParticipantOverlay ReviewSettings JevSettings
 CorrelationPanel FaceHUD FacialSignals HUDLayout IntervalControls LiveParticipantCrop
 ManualSpeakerLink MomentExplorer MomentumStrip ParticipantDetail ParticipantTimeline ReactionEditor
@@ -79,6 +80,7 @@ ReactionLane ReviewTimeline RollingReplayView SavedSearchMenu SignalStrip Source
 TelemioBanner TranscriptEditor VoiceLab
 """.split(),
     "Tests/TelemioTests": """
+CoachPolicyTests CoachRoutingTests CoachingPerfTests MeetingLearningTests ParticipantInsightsTests SalesIntelligenceTests
 ReplayPinTests ZoomContinuityTests ConversationCoachTests
 ReactionAttributionTests ReactionContextTests ReactionLanguageTests ReactionFeedTests FacePoseJoinTests
 AccuracyImprovementsTests AcousticTests ActionHistoryTests ArchiveTests AssistantTests

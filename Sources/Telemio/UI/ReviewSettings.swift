@@ -15,6 +15,17 @@ struct ReviewSettings: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
                     if tab == 0 {
+                        Text("Real-time coaching").font(.headline)
+                        Toggle("Suggest a question after a completed turn", isOn: $s.options.coachNow)
+                            .accessibilityIdentifier("coach.enabled")
+                        Picker("Prompt frequency", selection: $s.options.coachFrequency) {
+                            ForEach(CoachPolicy.Frequency.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+                        }.pickerStyle(.segmented).disabled(!s.options.coachNow)
+                        Toggle("Show coaching on the floating call overlay", isOn: $s.options.coachOnCall)
+                            .disabled(!s.options.coachNow).accessibilityIdentifier("coach.callOverlay")
+                        Text("Coaching runs on this Mac. Enable app audio and local transcription before a call, or log quotes yourself. Screen sharing can expose floating prompts.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Divider()
                         Picker("Timeline", selection: $s.options.timeline) {
                             ForEach(ReviewOptions.Timeline.allCases, id:\.self) { Text($0.rawValue) }
                         }

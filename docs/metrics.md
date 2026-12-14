@@ -39,6 +39,12 @@ Use the exit code and validate the JSON. A completed scan can run on a host limi
 | 2 | Invalid arguments. |
 | 3 | Read `failedChecks` for scan, required signal, seek or frame comparison failures. The first failed seek stops subsequent probes. |
 
+## Measure the coaching path
+
+Run the Swift test target with the filter \`CoachPolicyTests\`. The delivery test prints p50 and p95 for 100 synthetic final captions, from submitting the bounded local analysis to the main-actor result. It excludes transcription, screen rendering, network and model latency. \`CoachingPerfTests\` separately exercises synthetic mouth-to-audio attribution, including ambiguous input. Compare like-for-like build configurations.
+
+\`ReplayScenarioTests/testCoachSeekPromptReplayAndSavedRating\` tests seeking, selecting one exact turn, saving an anchored rating, replaying context and rewinding. Set \`TELEMIO_COACH_MOVIE\` to a permitted local MP4 with a matching SRT beside it to run that journey on real media. Choose a recording with a distinct, actionable English turn. The test prints the first prompt category and time. These checks measure software behavior. Classification accuracy needs a separately annotated set of calls.
+
 ## Read a version 1 recording report
 
 In the app, choose **Signals → Export recording metrics…** after analysis finishes. This exports the current recording’s aggregate metrics without running additional seeks. The CLI adds check results. Neither mode includes paths, names, caption text, notes, track identities, landmarks or media. Timing and counts can still characterize a session. Keep the files private unless you mean to share them.
