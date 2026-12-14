@@ -21,7 +21,7 @@ Tools/scenario_client.py Tools/test_scenario_client.py scripts/review-scenarios.
 Tools/replay_demo.py Tools/test_replay_demo.py
 engine/Cargo.toml engine/Cargo.lock engine/src/lib.rs engine/src/assignment.rs
 engine/src/tests.rs engine/src/voice.rs engine/src/shoulder.rs
-docs/guide.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
+docs/guide.md docs/reaction-signals.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
 docs/voice-validation.md docs/privacy.md docs/ui-journey.md docs/hardware-lab.md
 docs/images/replay.jpg docs/images/start.png docs/images/telemio.png docs/images/reactions.jpg
 """.split()
@@ -44,12 +44,12 @@ OrderedSoftwareDetector PinnedAnalysis ZoomContinuity ReplayMoment
 AcousticReport AcousticTurns BodyDynamics CaptionReader CorrelationEngine CorrelationExport
 CorrelationQuery DetectorExperiment FaceDetector FaceDynamics FocusedAnalysis LiveTranscriber
 LocalTranscriber MotionEngine MotionEvent MouthSynchronization ParticipantHistory Posture
-ReactionExtractor ReactionTimeline ResearchValidation ReviewEvent SceneContext SceneCuts SearchScope
+ReactionAttribution ReactionContext ReactionExtractor ReactionTimeline ResearchValidation ReviewEvent SceneContext SceneCuts SearchScope
 ShoulderHistory SoftwareFaceBoxes SpeakerLinker SpeechIntervals TranscriptValidation
 ValidationCoverage VoiceEngine VoiceValidation
 """.split(),
     "Sources/Telemio/App": """
-PinController ReplayIndex ReviewOptions
+PinController ReactionFeed ReplayIndex ReviewOptions
 ActionReview Delivery Desk DeskAccess DesktopJourney Display GoalReview IntervalPlayback
 LiveHardware LiveMetrics Main MetricsCommand Panels Pipeline RecordedFrameStore RecordedPosePass
 RecordingMetrics ReviewContext ReviewTake ScenarioAssertions ScenarioDriver Session Signals
@@ -80,6 +80,7 @@ TelemioBanner TranscriptEditor VoiceLab
 """.split(),
     "Tests/TelemioTests": """
 ReplayPinTests ZoomContinuityTests ConversationCoachTests
+ReactionAttributionTests ReactionContextTests ReactionLanguageTests ReactionFeedTests FacePoseJoinTests
 AccuracyImprovementsTests AcousticTests ActionHistoryTests ArchiveTests AssistantTests
 AudioReaderTests AudioSyncReliabilityTests AudioTrackTests CaptionReaderTests CoachTests
 ConversionProcessTests CorrelationTests DetectorExperimentTests DetectorGroupTests FFmpegAudioTests

@@ -68,6 +68,9 @@ struct ReplayRail: View {
                 } else if s.mode == .live {
                     LiveParticipantCrop(session: s, track: id).padding(.horizontal,16)
                 }
+                if s.options.showReactions {
+                    participantReaction(id).padding(.horizontal,16).padding(.top,9)
+                }
                 Divider().padding(.top,12)
             }
             HStack {
@@ -83,7 +86,9 @@ struct ReplayRail: View {
                 Spacer()
                 if !preview {
                     Button { showWords.toggle() } label: {
-                        Image(systemName: showWords ? "list.bullet" : "quote.bubble")
+                        Label(showWords ? "Timeline" : "Reactions", systemImage: showWords ? "list.bullet" : "quote.bubble")
+                            .font(.system(size:12,weight:.semibold)).foregroundStyle(HUDStyle.aqua)
+                            .lineLimit(1).minimumScaleFactor(0.8)
                     }.deskControl("review.wording",showWords ? "Return to timeline" : "Review reactions")
                 }
             }.padding(.horizontal,18).frame(height:54)
@@ -120,6 +125,9 @@ struct ReplayRail: View {
             } else {
                 ScrollView {
                     ReactionLane(s: s, track: s.selected, preview: preview).padding(16)
+                    if s.options.showReactions && s.options.visualContext {
+                        visualChanges
+                    }
                     if let track = s.selected { BodyReviewPanel(s: s, track: track).padding(16) }
                 }
             }
@@ -134,12 +142,88 @@ struct ReplayRail: View {
             .background(HUDStyle.panel)
     }
 
+    private var visualChanges: some View {
+        let changes = s.reactionFeed.visibleChanges(in: s)
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Visible reactions").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text(String(changes.count)).foregroundStyle(HUDStyle.secondary).monospacedDigit()
+            }.padding(.horizontal,16).padding(.vertical,10)
+            if changes.isEmpty {
+                Text(s.boxesOnly ? "Face locations only. This analysis needs landmarks." :
+                     "No qualifying smile, head movement or lean in the available frames.")
+                    .font(.callout).foregroundStyle(HUDStyle.secondary).padding(.horizontal,16)
+            }
+            ForEach(changes, id: \.id) { item in
+                Button {
+                    if let moment = s.replayMoments.first(where: { $0.id == item.id }) { s.replay(moment) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            if s.mode == .recording { Image(systemName:"play.fill") }
+                            Text("Person " + String(item.track))
+                            Spacer()
+                            Text(HUDTime.precise(item.end)).monospacedDigit()
+                        }.font(.caption).foregroundStyle(HUDStyle.aqua)
+                        Text(item.title).font(.system(size:15, weight:.semibold))
+                        Text(item.details.joined(separator:" · ")).font(.caption)
+                            .foregroundStyle(HUDStyle.secondary).fixedSize(horizontal:false,vertical:true)
+                    }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                        .padding(.horizontal,16).padding(.vertical,11)
+                }.buttonStyle(.plain).allowsHitTesting(s.mode == .recording)
+                 .accessibilityIdentifier("reaction.motion." + item.id)
+                Divider()
+            }
+        }
+    }
+
+    @ViewBuilder private func participantReaction(_ id: Int) -> some View {
+        if let cue = s.reactionFeed.visible(s, frame: s.stageFrame)[id],
+           s.focus.pin?.epoch == cue.epoch, s.pinnedFace != nil {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(cue.title).font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    if s.mode == .recording, let moment = s.replayMoments.first(where: { $0.id == cue.id }) {
+                        Button { s.replay(moment) } label: {
+                            Label(HUDTime.clock(cue.end), systemImage: "play.fill").monospacedDigit()
+                        }.deskControl("participant.replayCue", "Replay this reaction")
+                    } else { Text(HUDTime.clock(cue.end)).monospacedDigit() }
+                }.foregroundStyle(HUDStyle.aqua)
+                Text(cue.origin == .sync ? "Possible speaker · mouth and audio timing" : cue.origin.rawValue)
+                    .foregroundStyle(cue.origin == .sync ? HUDStyle.gold : HUDStyle.secondary)
+                if let quote = cue.quote {
+                    Text("“" + quote + "”").lineLimit(2).help(quote)
+                }
+                if !cue.details.isEmpty {
+                    Text(cue.details.joined(separator: " · ")).foregroundStyle(HUDStyle.secondary).lineLimit(3)
+                }
+            }.font(.system(size:12)).frame(maxWidth:.infinity, alignment:.leading)
+        } else if s.pinnedFace != nil {
+            Text(reactionStatus).font(.caption).foregroundStyle(HUDStyle.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var reactionStatus: String {
+        if s.lines.isEmpty {
+            return s.mode == .live ? "Waiting for finalized words or a visible cue." :
+                "Add captions or transcribe to include spoken reactions."
+        }
+        if s.reviewedReactions.last(where: { $0.end <= s.time }).map({ s.time - $0.end < 8 && $0.track == nil && !$0.resolved }) == true {
+            return "Recent wording has no confirmed speaker. Review it in Reactions."
+        }
+        return "No recent reaction linked to this person."
+    }
+
     private func card(_ cue: ReplayMoment) -> some View {
         let active = s.replayFocus == cue.id && s.loop.isActive &&
             s.loop.start == cue.replayRange(in:s.duration)?.lowerBound && s.loop.end == cue.replayRange(in:s.duration)?.upperBound
         let accent = cue.kind.color
         let range = cue.replayRange(in:s.duration)
         let pressed = preview && s.previewPress == cue.id
+        let matched = s.reactionFeed.visible(s, frame: s.stageFrame).values.first { $0.id == cue.id }
         return Button { s.replay(cue) } label: {
             VStack(alignment:.leading,spacing:9) {
                 HStack {
@@ -150,6 +234,13 @@ struct ReplayRail: View {
                 Text(cue.title).font(.system(size:19,weight:.semibold)).lineLimit(2).fixedSize(horizontal:false,vertical:true)
                 Text(cue.detail).font(.system(size:14)).foregroundStyle(Color.white.opacity(0.78))
                     .lineSpacing(2).lineLimit(4).fixedSize(horizontal:false,vertical:true)
+                if let matched, matched.origin != .visual {
+                    Text(matched.origin.rawValue + " · Person " + String(matched.track))
+                        .font(.system(size:12, weight:.semibold)).foregroundStyle(HUDStyle.gold)
+                    ForEach(matched.details.filter { !cue.context.contains($0) }, id: \.self) { detail in
+                        Text(detail).font(.caption).foregroundStyle(HUDStyle.secondary)
+                    }
+                }
                 if coaching, let suggestion = cue.suggestion {
                     Text(suggestion).font(.system(size:14,weight:.medium)).foregroundStyle(HUDStyle.aqua)
                         .lineLimit(4).fixedSize(horizontal:false,vertical:true)

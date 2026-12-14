@@ -6,7 +6,7 @@ struct MotionEvent: Codable, Sendable {
     enum Modality: String, Codable, Sendable { case face, posture, unknown }
     enum Category: String, Codable, Sendable {
         case brow, eye, mouth, sustainedOpening, blink, headNod, headShake
-        case pupilShift, eyeAsymmetry, browAsymmetry, lipWidth, lipThinning, mouthOpeningCycle
+        case headTurn, smileShape, pupilShift, eyeAsymmetry, browAsymmetry, lipWidth, lipThinning, mouthOpeningCycle
         case lean, shoulderSlope, handNearFace, wristMovement, unknown
 
         var modality: Modality {

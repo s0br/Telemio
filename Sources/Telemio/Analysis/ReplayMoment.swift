@@ -28,6 +28,8 @@ struct ReplayMoment: Identifiable, Equatable, Sendable {
         guard m.isConfirmed(through: time), m.end <= time, m.modality != .unknown else { return nil }
         let source: String
         switch m.category {
+        case .headTurn: source = "Head direction moved at least 14° from this track’s baseline for 0.4 s or more."
+        case .smileShape: source = "Both lip corners rose and the mouth widened from this track’s baseline for at least 0.32 s."
         case .lean: source = "Face size changed relative to shoulder width."
         case .shoulderSlope: source = "The line between the shoulders changed angle."
         case .handNearFace, .wristMovement: source = "Wrist position changed relative to the upper body."

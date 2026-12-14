@@ -14,6 +14,12 @@ struct ReviewOptions: Codable, Equatable, Sendable {
     var visualContext = true
     var audioContext = true
     var showReactions = true
+    // Optional backing keeps existing 0.6 settings decodable.
+    private var matchPreference: Bool? = nil
+    var suggestSpeakers: Bool {
+        get { matchPreference ?? true }
+        set { matchPreference = newValue }
+    }
     var posture = false
     var speed = Speed.balanced
     var device = FaceDetector.ComputePreference.automatic

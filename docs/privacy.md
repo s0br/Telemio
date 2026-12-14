@@ -31,6 +31,10 @@ At desktop startup, Telemio checks the temporary directory and its current and l
 - **Meetings** reads from the configured loopback service. Closing the recording removes its temporary copy. Server originals and server logs remain under that service's control.
 - **Ask AI** sends the approved question, checked captions with labels and times, and any included signal or goal context to the selected provider. Check the preview before each request. Local inference uses the selected loopback server. ChatGPT requests leave the Mac. Signing out or closing a session cannot recall data already transmitted. Review the server or provider's logging and retention settings separately.
 
+## Automatic reaction cues
+
+For live speaker suggestions Telemio keeps up to 512 samples from roughly the last 21 seconds in memory, containing timestamps, temporary face tracks, boxes and mouth aperture measurements. This buffer contains no video, voice samples or full landmark meshes. A discontinuity or capture stop clears it. A match is a temporary display hint for one utterance. It never adds a persistent speaker link or assigns a sales role. A label in an overlay can be visible during screen sharing.
+
 ## Reviewed reactions
 
 A saved recording review can include your accepted or dismissed wording, manual topics, one-turn links, timestamps and sampled track geometry. These live in an encrypted local participant store protected by a separate Keychain key. The review references a specific saved version. Graph lookup data is disposable. No original audio, video or automatic transcript text goes into the participant store. A topic or label you enter may itself contain sensitive information.

@@ -138,6 +138,12 @@ struct DeskPanel: View {
       if s.appAudio {
         Toggle("Transcribe app audio on this Mac", isOn: $s.transcribeApp)
       }
+      if s.options.showReactions {
+        Text(s.appAudio && s.transcribeApp && s.options.suggestSpeakers
+             ? "Reaction labels can appear on all faces. Lip movement and app audio suggest a possible speaker for each completed caption."
+             : "Visible cues and reviewed reactions can appear beside faces. Change them in Settings → Coaching.")
+          .font(.callout).fixedSize(horizontal: false, vertical: true)
+      }
       Text("App audio includes other windows and tabs in that app. Meeting mute does not mute this microphone. Stop capture to end analysis.")
         .font(.callout).foregroundStyle(s.micAudio || s.appAudio ? HUDStyle.gold : HUDStyle.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -153,7 +159,7 @@ struct DeskPanel: View {
           .font(.caption).foregroundStyle(HUDStyle.gold)
       }
       Toggle("Everyone has agreed to the selected analysis.", isOn: $consent)
-        .onChange(of: [s.appAudio, s.micAudio, capturePose, s.recognizeCaptions, s.transcribeApp, wantsReplay]) { _, _ in consent = false }
+        .onChange(of: [s.appAudio, s.micAudio, capturePose, s.recognizeCaptions, s.transcribeApp, wantsReplay, s.options.showReactions, s.options.suggestSpeakers]) { _, _ in consent = false }
       .onChange(of: s.appAudio) { _, value in if !value { s.transcribeApp = false } }
       List(s.windows) { window in
         HStack {

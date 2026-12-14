@@ -12,6 +12,7 @@ struct FaceGeometry: Codable, Sendable {
     var rightBrow: Double?
     var lipWidth: Double?
     var lipHeight: Double?
+    var cornerLift: Double?
     var pupilOffset: Double?
 
     /// Keep independent losses local to their signal. A missing pupil should
@@ -25,7 +26,7 @@ struct FaceGeometry: Codable, Sendable {
                     roll: valid(roll, -180...180), leftEye: valid(leftEye, 0...1),
                     rightEye: valid(rightEye, 0...1), leftBrow: valid(leftBrow, 0...1),
                     rightBrow: valid(rightBrow, 0...1), lipWidth: valid(lipWidth, 0...2),
-                    lipHeight: valid(lipHeight, 0...1), pupilOffset: valid(pupilOffset, -0.5...0.5))
+                    lipHeight: valid(lipHeight, 0...1), cornerLift: valid(cornerLift, -0.35...0.35), pupilOffset: valid(pupilOffset, -0.5...0.5))
     }
 }
 
@@ -241,7 +242,10 @@ private struct Blinks {
 final class FacialTrack {
     private var blinks = Blinks()
     private var pitch = Neutral(), yaw = Neutral(), pupils = Neutral()
-    private var lips = Neutral(), height = Neutral()
+    private var lips = Neutral(), height = Neutral(), corners = Neutral()
+    private var sideways: (start: Double, sign: FloatingPointSign, reported: Bool)?
+    private var smileStart: Double?
+    private var smileReported = false
     private var eyes = Neutral(), brows = Neutral()
     private var nod = Cycle(), turn = Cycle(), travel = Cycle()
     private var stretch = Cycle(), thinning = Cycle(), opening = Cycle()
@@ -257,6 +261,9 @@ final class FacialTrack {
     /// calibrated neutral baselines for this track.
     func interrupt() {
         blinks.cancelPending()
+        sideways = nil
+        smileStart = nil
+        smileReported = false
         nod = Cycle()
         turn = Cycle()
         travel = Cycle()
@@ -294,6 +301,17 @@ final class FacialTrack {
         let yawDelta = offset(g.yaw, yaw.reference(g.yaw, at: t, band: 4))
         data.nodEligible = pitchDelta != nil
         data.shakeEligible = yawDelta != nil
+        // A sustained change of head direction. Eye gaze and attention are unknown.
+        if let delta = yawDelta, abs(delta) >= max(14, 4 * yaw.mad) {
+            if sideways?.sign != delta.sign { sideways = (t, delta.sign, false) }
+            if let run = sideways, !run.reported, t - run.start >= 0.4 {
+                events.append(MotionEvent(track: id, start: run.start, end: t, label: "Head turned",
+                                          change: delta, category: .headTurn))
+                sideways?.reported = true
+            }
+        } else if sideways?.reported != true || abs(yawDelta ?? 0) < 8 {
+            sideways = nil
+        }
         let nodThreshold = max(10.0, 4.0 * pitch.mad / 0.9)
         if let nodding = nod.observe(pitchDelta.map { $0 / 0.9 }, at: t, threshold: nodThreshold, maximum: 1.5) {
             if !(nodding.start - lastNodEnd <= 0.22 && nodding.peak * lastNodSign < 0) {
@@ -353,6 +371,23 @@ final class FacialTrack {
             return 100 * (value / base - 1)
         }
         let widthChange = change(g.lipWidth, lips.reference(g.lipWidth, at: t, band: 0.025))
+        // This is a candidate shape, never a happiness or agreement score.
+        let liftBase = corners.reference(g.cornerLift, at: t, band: 0.012)
+        if let lift = g.cornerLift, let liftBase, let widthChange,
+           let yaw = g.yaw, abs(yaw) <= 22, let pitch = g.pitch, abs(pitch) <= 20,
+           lift >= 0.025, lift - liftBase >= max(0.03, 4 * corners.mad),
+           widthChange >= 8, (0...0.09).contains(mouth) {
+            let start = smileStart ?? t
+            smileStart = start
+            if !smileReported, t - start >= 0.32 {
+                events.append(MotionEvent(track: id, start: start, end: t, label: "Possible smile",
+                    change: 100 * (lift - liftBase), category: .smileShape))
+                smileReported = true
+            }
+        } else {
+            smileStart = nil
+            smileReported = false
+        }
         if let wide = stretch.observe(widthChange, at: t, threshold: 15) {
             events.append(wide.event(.lipWidth, wide.peak > 0 ? "Lip widening" : "Lip narrowing", id, t))
         }

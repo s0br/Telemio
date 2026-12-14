@@ -171,7 +171,18 @@ enum ConversationCoach {
                 break
             }
         }
+        // Keep raw landmark events in Observations. A sustained, calibrated
+        // visible change can stand on its own, even before a transcript arrives.
+        var lastSmile = [Int: Double]()
         for cue in observations {
+            if options.showReactions && options.visualContext, cue.motion == .smileShape,
+               let id = cue.track, cue.start - (lastSmile[id] ?? -.infinity) >= 10 {
+                var moment = cue
+                moment.source = "Person \(id) · Visible change"
+                moment.suggestion = "Listen to the reply. What did they say about the point you just made?"
+                result.append(moment)
+                lastSmile[id] = cue.start
+            }
             if cue.kind == .note && (options.showReactions || cue.id.hasPrefix("b-")) { result.append(cue) }
             if cue.kind == .wording && options.showReactions { result.append(cue) }
         }
