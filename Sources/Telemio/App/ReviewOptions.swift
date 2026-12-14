@@ -25,6 +25,21 @@ struct ReviewOptions: Codable, Equatable, Sendable {
     var device = FaceDetector.ComputePreference.automatic
     var goals = true
     // Optional storage keeps settings saved before live coaching readable.
+    private var speechWindow: LiveTranscriber.Mode?
+    private var onDeviceQuestions: Bool?
+    private var learnFromRatings: Bool?
+    var speechMode: LiveTranscriber.Mode {
+        get { speechWindow ?? .balanced }
+        set { speechWindow = newValue }
+    }
+    var localCoaching: Bool {
+        get { onDeviceQuestions ?? false }
+        set { onDeviceQuestions = newValue }
+    }
+    var personalCoaching: Bool {
+        get { learnFromRatings ?? true }
+        set { learnFromRatings = newValue }
+    }
     private var coachingEnabled: Bool?
     private var coachingFrequency: CoachPolicy.Frequency?
     private var coachingOverlay: Bool?
