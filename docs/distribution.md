@@ -64,6 +64,24 @@ spctl --assess --type execute --verbose=4 "$app"
 
 Launch normally and check the first-run permission explanations, denial and retry for capture, audio and transcription. Test import, playback and a saved review across an upgrade. Retain redacted results, the commit, build number, matching digest and exact previous verified archives. The automated alpha job builds its own development binary.
 
+## DMG installer, GitHub releases and in-app updates
+
+Build a drag-to-Applications `.dmg` installer plus `dist/release.json` manifest (with SHA-256 checksums for both `.dmg` and `Telemio-Mac.zip`):
+
+```sh
+./scripts/build.sh
+./scripts/package.sh
+TELEMIO_RELEASE_TAG=v0.6.0 ./scripts/dmg.sh
+```
+
+Or run the complete build, package, DMG, checksum, and GitHub Release upload in one step:
+
+```sh
+./scripts/publish-release.sh v0.6.0
+```
+
+Pass `TELEMIO_DEVELOPER_ID` (and optionally `TELEMIO_NOTARY_PROFILE`) to sign and notarize both `Telemio.app` and `Telemio-<version>-arm64.dmg`. Inside the app, **Telemio → Check for Updates…** (and **Settings → This Mac → Software updates**) performs a manual, opt-in check against GitHub Releases (or a VPS-hosted `release.json` configured via `TelemioUpdateFeedURL` in `Info.plist` / `TELEMIO_UPDATE_URL`), verifies SHA-256 and `codesign --verify --strict`, and atomically swaps and relaunches the app.
+
 ## Rollback
 
 Packaging preserves a changed previous Mac ZIP and companion files in a unique `dist/rollback.*` directory. This is a local convenience. Before releasing, separately archive the last known good ZIPs, their original digests and signing evidence. Keep an older copy if the settings or review format may change. Quit Telemio, verify the old digest against the release record, extract into an empty directory and repeat the signature and appropriate ticket checks above. Replace the installed app with that exact copy. Confirm preferences, review reopening, capture consent and replay before resuming use. If data compatibility is uncertain, preserve the original local data and test recovery on a copy first.

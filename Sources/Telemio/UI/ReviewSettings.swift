@@ -2,11 +2,10 @@ import SwiftUI
 
 struct ReviewSettings: View {
     @ObservedObject var s: Session
-    @State private var tab = 0
 
     var body: some View {
         VStack(spacing: 14) {
-            Picker("Settings", selection: $tab) {
+            Picker("Settings", selection: $s.settingsTab) {
                 Text("Coaching").tag(0)
                 Text("Performance").tag(1)
                 Text("This Mac").tag(2)
@@ -14,7 +13,7 @@ struct ReviewSettings: View {
             }.pickerStyle(.segmented).labelsHidden()
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
-                    if tab == 0 {
+                    if s.settingsTab == 0 {
                         Picker("Timeline", selection: $s.options.timeline) {
                             ForEach(ReviewOptions.Timeline.allCases, id:\.self) { Text($0.rawValue) }
                         }
@@ -33,9 +32,9 @@ struct ReviewSettings: View {
                         Toggle("Face boxes",isOn:$s.options.frames)
                         Toggle("Labels and pin status",isOn:$s.options.labels)
                         Text("Use Diagnostics for individual measurements and detector status.").foregroundStyle(.secondary)
-                    } else if tab == 1 {
+                    } else if s.settingsTab == 1 {
                         performance
-                    } else if tab == 3 {
+                    } else if s.settingsTab == 3 {
                         JevSettings()
                     } else {
                         hardware
@@ -44,14 +43,14 @@ struct ReviewSettings: View {
             }.frame(height:400)
             Divider()
             HStack {
-                if tab != 3 {
+                if s.settingsTab != 3 {
                     Button("Restore defaults") { s.options = ReviewOptions(); s.check = nil }
                 }
                 Spacer()
-                Text(tab == 3 ? "Save changes using Save Jev settings" : "Preferences save on this Mac").foregroundStyle(.secondary)
+                Text(s.settingsTab == 3 ? "Save changes using Save Jev settings" : "Preferences save on this Mac").foregroundStyle(.secondary)
             }
         }.toggleStyle(.switch).controlSize(.small)
-            .onChange(of:tab) { _,value in if value == 2 && s.check == nil { s.checkMac() } }
+            .onChange(of: s.settingsTab) { _,value in if value == 2 && s.check == nil { s.checkMac() } }
     }
 
     private var performance: some View {
@@ -113,7 +112,7 @@ struct ReviewSettings: View {
             if v.boxesOnly {
                 Text("Recording backend · software face tracking").foregroundStyle(HUDStyle.gold)
             } else if v.frames > 0 {
-                Text("Recording backend · Vision · " + s.activeDevice.name)
+                Text("Recording backend · \(CoreMLFaceEngine.isAvailable ? "CoreML + Metal" : "Vision") · " + s.activeDevice.name)
             }
             if v.poseRequests > 0 {
                 Text("\(v.matchedShoulders) matched shoulder readings  ·  \(v.cropMatches) from \(v.cropRequests) closer views")
@@ -121,5 +120,75 @@ struct ReviewSettings: View {
             if v.poseFailures > 0 { Text("Upper body unavailable · \(v.poseFailures) request failures").foregroundStyle(HUDStyle.gold) }
         }
         Button(s.checkingDevice ? "Checking…" : "Run device test", action: s.checkMac).disabled(s.checkingDevice)
+        Divider()
+        updatesSection
+    }
+
+    @ViewBuilder private var updatesSection: some View {
+        let installed = UpdateChecker.currentVersion()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Software updates").font(.headline)
+                Spacer()
+                Text("Installed · v\(installed.description)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Text("Manual only. Telemio never checks for updates in the background or sends meeting data. Downloads are verified by SHA-256 and code signature before replacing the app.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            switch s.updateState {
+            case .idle:
+                Button("Check for updates") { s.checkForUpdates() }
+            case .checking:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking for releases…").foregroundStyle(.secondary)
+                }
+            case .upToDate(_, let latest):
+                HStack(spacing: 10) {
+                    Text("Telemio is up to date (\(latest.tag)).").foregroundStyle(HUDStyle.aqua)
+                    Spacer()
+                    Button("Check again") { s.checkForUpdates() }
+                }
+            case .available(_, let latest):
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Update available · \(latest.tag)").fontWeight(.semibold).foregroundStyle(HUDStyle.aqua)
+                    if !latest.notes.isEmpty {
+                        Text(String(latest.notes.prefix(240))).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: 10) {
+                        Button("Update & relaunch") { s.installAvailableUpdate() }
+                            .buttonStyle(.borderedProminent)
+                        if let dmg = latest.downloadArtifact {
+                            Button("Download \(dmg.filename.hasSuffix(".dmg") ? "DMG" : "ZIP")") {
+                                NSWorkspace.shared.open(dmg.url)
+                            }
+                        }
+                        Button("Release notes") { NSWorkspace.shared.open(latest.releaseURL) }
+                    }
+                }
+            case .downloading(let latest, let progress):
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Downloading \(latest.tag)… \(Int((progress * 100).rounded()))%").monospacedDigit()
+                    ProgressView(value: progress)
+                }
+            case .verifying(let latest):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Verifying SHA-256 checksum and signature for \(latest.tag)…")
+                }
+            case .installing(let latest):
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Installing \(latest.tag) and relaunching…")
+                }
+            case .downloadedToDownloads(_, let message):
+                Text(message).foregroundStyle(HUDStyle.aqua).fixedSize(horizontal: false, vertical: true)
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(message).foregroundStyle(HUDStyle.gold).fixedSize(horizontal: false, vertical: true)
+                    Button("Try again") { s.checkForUpdates() }
+                }
+            }
+        }
     }
 }

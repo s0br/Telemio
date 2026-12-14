@@ -263,6 +263,7 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let commands = NSMenu()
         let menu = NSMenu()
         menu.addItem(withTitle: "About Telemio", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Hide Telemio", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -308,6 +309,13 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func showSettings() { if desk?.sheet == nil { desk?.choose(.settings) } }
+    @objc func checkForUpdates() {
+        guard let desk else { return }
+        desk.settingsTab = 2
+        if desk.check == nil { desk.checkMac() }
+        if desk.sheet == nil { desk.choose(.settings) }
+        desk.checkForUpdates()
+    }
     @objc func stopLive() { desk?.stopLive() }
     @objc func openFile() { if desk?.mode != .live, desk?.sheet == nil { desk?.openMovie() } }
     @objc func home() {

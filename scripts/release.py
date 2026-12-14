@@ -42,7 +42,7 @@ docs/images/replay.jpg docs/images/start.png docs/images/telemio.png docs/images
 SCRIPTS = """
 benchmark-recording build.sh changed_coverage.py check-abi.c check-abi.sh check-metrics.sh
 check-package.sh check-timing.sh check-transcripts.sh check.sh coverage.sh coverage_report.py
-deadline.py fixture-window.sh hardware-matrix.json icon.swift package.sh recording-scale.json
+deadline.py dmg.sh fixture-window.sh hardware-matrix.json icon.swift package.sh publish-release.sh recording-scale.json
 release.py run-hardware run-scenarios rust-coverage.sh rust_coverage.py scenarios.json
 test_changed_coverage.py test_hardware.py test_release.py test_rust_coverage.py test_scenarios.py
 toolchain.sh ui-journey.sh
@@ -67,7 +67,7 @@ PinController ReactionFeed ReplayIndex ReviewOptions
 ActionReview Delivery Desk DeskAccess DesktopJourney Display GoalReview IntervalPlayback
 LiveHardware LiveMetrics Main MetricsCommand Panels Pipeline RecordedFrameStore RecordedPosePass
 RecordingMetrics ReviewContext ReviewTake ScenarioAssertions ScenarioDriver Session Signals
-TranscriptCorrections WorkflowJourney
+TranscriptCorrections UpdateChecker WorkflowJourney
 """.split(),
     "Sources/Telemio/Archive": """
 HistoryContract HistoryMigration HistoryProtection MeetingsClient ParticipantStore PrivateWorkspace
