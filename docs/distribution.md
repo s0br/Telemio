@@ -76,11 +76,11 @@ TELEMIO_RELEASE_TAG=v0.6.0 ./scripts/dmg.sh
 
 ### Publish a signed release
 
-From the repository root on the release Mac, use the Developer ID certificate installed there and the existing notarization profile in Keychain. This example uses the approved version tag for a v0.6.3 release:
+From the repository root on the release Mac, use the Developer ID certificate installed there and the existing notarization profile in Keychain. Replace the placeholders with the locally configured certificate and profile. Use the exact approved release tag; v0.6.3 is the example below:
 
 ```sh
-TELEMIO_DEVELOPER_ID='Developer ID Application: Gil Lopez (99CZ9N4K3W)' \
-TELEMIO_NOTARY_PROFILE='TelemioNotary' \
+TELEMIO_DEVELOPER_ID='Developer ID Application: Your Name (TEAMID)' \
+TELEMIO_NOTARY_PROFILE='your-existing-keychain-profile' \
 ./scripts/publish-release.sh v0.6.3
 ```
 
