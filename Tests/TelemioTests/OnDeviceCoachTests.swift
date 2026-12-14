@@ -141,17 +141,23 @@ final class OnDeviceCoachTests: XCTestCase {
             await agent.suggest(cue: cue(), question: question, evidence: [target],
                                 goal: nil, through: 5, enabled: enabled)
         }
+        XCTAssertEqual(agent.lastStatus, .idle)
         let unavailable = await attempt()
         XCTAssertNil(unavailable)
+        XCTAssertEqual(agent.lastStatus, .unavailable)
         available = true
         let disabled = await attempt(false)
         XCTAssertNil(disabled)
+        XCTAssertEqual(agent.lastStatus, .disabled)
         let result = await attempt()
         XCTAssertEqual(result?.question, question)
+        XCTAssertEqual(agent.lastStatus, .selected)
         clock = 10
         let repeatResult = await attempt()
         XCTAssertNil(repeatResult)
+        XCTAssertEqual(agent.lastStatus, .limited)
         agent.reset()
+        XCTAssertEqual(agent.lastStatus, .idle)
         let anotherSource = await attempt()
         XCTAssertEqual(anotherSource?.question, question)
         let failed = OnDeviceCoach(available: { true }, generate: { _ in throw CancellationError() })
@@ -169,9 +175,32 @@ final class OnDeviceCoachTests: XCTestCase {
         let timeout = await agent.suggest(cue: cue(), question: question, evidence: [target],
                                           goal: nil, through: 5, enabled: true)
         XCTAssertNil(timeout)
+        XCTAssertEqual(agent.lastStatus, .timedOut)
         let retry = await agent.suggest(cue: cue(), question: question, evidence: [target],
                                         goal: nil, through: 5, enabled: true)
         XCTAssertNil(retry)
+    }
+
+    @MainActor
+    func testModelStatusSeparatesRefusalBadCitationAndServiceFailure() async {
+        let cases: [(String, OnDeviceCoach.Status)] = [
+            ("abstain", .abstained), ("alternative", .unverified), ("failure", .failed)
+        ]
+        for (choice, expected) in cases {
+            let coach = OnDeviceCoach(available: { true }, generate: { _ in
+                if choice == "failure" { throw CocoaError(.fileReadUnknown) }
+                return .init(choice: choice, source: "L8", quote: "unsupported quote")
+            })
+            let stale = await coach.suggest(cue: cue(), question: question, evidence: [target],
+                                            goal: nil, through: 25, enabled: true)
+            XCTAssertNil(stale)
+            XCTAssertEqual(coach.lastStatus, .ineligible)
+            let reply = await coach.suggest(cue: cue(), question: question, evidence: [target],
+                                            goal: nil, through: 5, enabled: true)
+            XCTAssertNil(reply)
+            XCTAssertEqual(coach.lastStatus, expected)
+            XCTAssertFalse(coach.lastStatus.rawValue.contains("unsupported quote"))
+        }
     }
 
     @MainActor
@@ -187,9 +216,11 @@ final class OnDeviceCoachTests: XCTestCase {
                                 goal: nil, through: 5, enabled: true)
         }
         await fulfillment(of: [began], timeout: 2)
+        XCTAssertEqual(agent.lastStatus, .selecting)
         agent.reset()
         let output = await pending.value
         XCTAssertNil(output)
+        XCTAssertEqual(agent.lastStatus, .idle)
         let outer = Task {
             await agent.suggest(cue: self.cue(), question: self.question, evidence: [self.target],
                                 goal: nil, through: 5, enabled: true)

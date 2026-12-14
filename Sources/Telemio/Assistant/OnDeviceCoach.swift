@@ -8,6 +8,24 @@ import FoundationModels
 /// transcript can write arbitrary text into the HUD or supply a timestamp.
 @MainActor
 final class OnDeviceCoach {
+    /// Safe for display in Settings. Never include model errors or source text.
+    enum Status: String, Sendable {
+        case idle = "Waiting for a turn"
+        case disabled = "Off"
+        case unavailable = "Apple Intelligence unavailable"
+        case ineligible = "Turn outside model limits"
+        case limited = "Duplicate or rate limited"
+        case selecting = "Checking on this Mac"
+        case timedOut = "Timed out · using local rules"
+        case cancelled = "Request cancelled"
+        case abstained = "No model choice · using local rules"
+        case unverified = "Citation rejected · using local rules"
+        case failed = "Model failed · using local rules"
+        case selected = "On Mac selection verified"
+    }
+
+    private(set) var lastStatus: Status = .idle
+
     struct Result: Equatable, Sendable {
         let question: String
         let reason: String
@@ -49,7 +67,8 @@ final class OnDeviceCoach {
             // without supplying participant names or treating blanks as one person.
             var names = [String: String]()
             let excerpts = rows.enumerated().map { i, row -> [String: String] in
-                let name = row.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = row.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = ["unknown", "speaker", "unknown speaker", "unassigned", "unidentified"].contains(label.lowercased()) ? "" : label
                 if !name.isEmpty, names[name] == nil { names[name] = "S\(names.count + 1)" }
                 return ["id": "L\(i + 1)", "speaker": names[name] ?? "unassigned", "text": row.text]
             }
@@ -130,11 +149,18 @@ final class OnDeviceCoach {
 
     func suggest(cue: SalesIntelligence.Cue, question: String, evidence: [TranscriptLine],
                  goal: String?, through time: Double, enabled: Bool) async -> Result? {
-        guard enabled else { cancel(); return nil }
-        guard !Task.isCancelled, limiter.active == nil, available(),
-              let request = Request(cue: cue, question: question, evidence: evidence,
-                                    goal: goal, through: time),
-              let ticket = limiter.claim(request.key, now: now()) else { return nil }
+        guard !Task.isCancelled else { return nil }
+        guard enabled else {
+            cancel()
+            lastStatus = .disabled
+            return nil
+        }
+        guard limiter.active == nil else { return nil }
+        guard available() else { lastStatus = .unavailable; return nil }
+        guard let request = Request(cue: cue, question: question, evidence: evidence, goal: goal, through: time)
+        else { lastStatus = .ineligible; return nil }
+        guard let ticket = limiter.claim(request.key, now: now()) else { lastStatus = .limited; return nil }
+        lastStatus = .selecting
         let generate = self.generate
         let timeout = timeoutMS
         // Release the caller on timeout even if the language model takes
@@ -143,26 +169,39 @@ final class OnDeviceCoach {
             await withCheckedContinuation { (continuation: CheckedContinuation<Result?, Never>) in
                 guard limiter.active == ticket else { continuation.resume(returning: nil); return }
                 waiting = continuation
-                guard !Task.isCancelled else { finish(ticket, nil); return }
+                guard !Task.isCancelled else { finish(ticket, .cancelled); return }
                 deadline = Task { [weak self] in
                     do { try await Task.sleep(for: .milliseconds(timeout)) } catch { return }
-                    self?.finish(ticket, nil)
+                    self?.finish(ticket, .timedOut)
                 }
                 job = Task { [weak self] in
                     guard !Task.isCancelled else { return }
-                    let pick = try? await generate(request.prompt)
-                    guard !Task.isCancelled else { return }
-                    self?.finish(ticket, pick.flatMap(request.checked))
+                    do {
+                        let pick = try await generate(request.prompt)
+                        guard !Task.isCancelled else { return }
+                        if let result = request.checked(pick) {
+                            self?.finish(ticket, .selected, result)
+                        } else {
+                            self?.finish(ticket, pick.choice == "abstain" ? .abstained : .unverified)
+                        }
+                    } catch is CancellationError {
+                        self?.finish(ticket, .cancelled)
+                    } catch DeviceAssistant.Failure.unavailable {
+                        self?.finish(ticket, .unavailable)
+                    } catch {
+                        self?.finish(ticket, .failed)
+                    }
                 }
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.finish(ticket, nil) }
+            Task { @MainActor [weak self] in self?.finish(ticket, .cancelled) }
         }
         return Task.isCancelled ? nil : answer
     }
 
-    private func finish(_ ticket: UUID, _ result: Result?) {
+    private func finish(_ ticket: UUID, _ status: Status, _ result: Result? = nil) {
         guard limiter.finish(ticket) else { return }
+        lastStatus = status
         job?.cancel()
         deadline?.cancel()
         job = nil
@@ -173,12 +212,13 @@ final class OnDeviceCoach {
     }
 
     func cancel() {
-        if let active = limiter.active { finish(active, nil) }
+        if let active = limiter.active { finish(active, .cancelled) }
     }
 
     func reset() {
         cancel()
         limiter.reset()
+        lastStatus = .idle
     }
 
     nonisolated private static func infer(_ prompt: String) async throws -> Selection {
