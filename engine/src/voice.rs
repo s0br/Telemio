@@ -4,6 +4,20 @@ use std::slice;
 
 const RATE: f64 = 16_000.;
 const WINDOW: usize = 1600;
+const _: () = assert!(WINDOW == 1600);
+abi_layout!(
+    VoicePoint,
+    104,
+    time = 0,
+    pitch_hz = 8,
+    level_db = 16,
+    jitter_percent = 24,
+    shimmer_percent = 32,
+    harmonicity_db = 40,
+    spectrum = 48,
+    flags = 96
+);
+
 const MAX_LAG: usize = 247; // 65 Hz, rounded up
 const JITTER: f64 = 0.002;
 
@@ -17,6 +31,7 @@ pub struct VoicePoint {
     shimmer_percent: f64,
     harmonicity_db: f64,
     spectrum: [f32; 12],
+    flags: u32,
 }
 
 /// Four Hann windows cover 100 ms. Retain only a coarse, level-independent
@@ -119,10 +134,17 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
         shimmer_percent: f64::NAN,
         harmonicity_db: f64::NAN,
         spectrum: [f32::NAN; 12],
+        flags: 0,
     };
     let mean = samples.iter().map(|&s| s as f64).sum::<f64>() / WINDOW as f64;
+    // Match the TelemioVoicePoint flag bits. Digital zeros were actually
+    // observed, unlike invalid PCM or a missing packet.
     if !mean.is_finite() {
+        point.flags = 4;
         return point;
+    }
+    if samples.iter().any(|v| v.abs() >= 0.995) {
+        point.flags |= 2;
     }
     let mut signal = [0.; WINDOW];
     let mut energy = 0.;
@@ -131,6 +153,9 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
         energy += *out * *out;
     }
     if energy == 0. {
+        if samples.iter().all(|&v| v == 0.) {
+            point.flags = 1;
+        }
         return point;
     }
     point.level_db = 10. * (energy / WINDOW as f64).log10();
@@ -174,7 +199,7 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
             if (64.95..=400.05).contains(&pitch) {
                 point.pitch_hz = pitch.clamp(65., 400.);
                 let coherence = (b + 0.25 * delta * (c - a)).min(0.999999);
-                if point.level_db >= -48. && !samples.iter().any(|v| v.abs() >= 0.995) {
+                if point.level_db >= -48. && point.flags == 0 {
                     point.spectrum = spectrum(&signal);
                     point.harmonicity_db = 10. * (coherence / (1. - coherence)).log10();
                     if coherence >= 0.90 {
@@ -196,6 +221,8 @@ pub struct Voice {
     used: usize,
     last_start: f64,
     expected: f64,
+    segment_origin: f64,
+    segment_windows: u64,
 }
 
 #[no_mangle]
@@ -205,6 +232,8 @@ pub extern "C" fn telemio_voice_create() -> *mut Voice {
         used: 0,
         last_start: -1.,
         expected: 0.,
+        segment_origin: 0.,
+        segment_windows: 0,
     }))
 }
 
@@ -247,10 +276,16 @@ pub unsafe extern "C" fn telemio_voice_push(
         return 0;
     }
     // Never join samples across a dropout, or invent measurements for the gap.
-    if start > stream.expected + JITTER {
+    if stream.last_start < 0. || start > stream.expected + JITTER {
         stream.used = 0;
+        stream.segment_origin = start;
+        stream.segment_windows = 0;
     }
-    stream.expected = start + count as f64 / RATE;
+    // A sequence of small timestamp errors can exceed the jitter allowance
+    // even if adjacent packet stamps always appear plausible. Anchor the
+    // comparison to the first sample of this segment, just like window ends.
+    let consumed = stream.segment_windows * WINDOW as u64 + stream.used as u64;
+    stream.expected = stream.segment_origin + (consumed as f64 + count as f64) / RATE;
     stream.last_start = start;
     let input = slice::from_raw_parts(samples, count);
     let points = slice::from_raw_parts_mut(output, needed);
@@ -262,7 +297,9 @@ pub unsafe extern "C" fn telemio_voice_push(
         stream.used += take;
         read += take;
         if stream.used == WINDOW {
-            points[written] = measure(&stream.window, start + read as f64 / RATE);
+            stream.segment_windows += 1;
+            let end_time = stream.segment_origin + (stream.segment_windows as f64) * (WINDOW as f64 / RATE);
+            points[written] = measure(&stream.window, end_time);
             written += 1;
             stream.used = 0;
         }
@@ -315,6 +352,14 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_silent_invalid_and_clipped_audio() {
+        assert_eq!(measure(&[0.; WINDOW], 0.1).flags, 1);
+        assert_eq!(measure(&[f32::NAN; WINDOW], 0.1).flags, 4);
+        assert_eq!(measure(&tone(200., 1.), 0.1).flags, 2);
+        assert_eq!(measure(&tone(200., 0.25), 0.1).flags, 0);
+    }
+
+    #[test]
     fn undersized_output_does_not_advance_stream() {
         let stream = telemio_voice_create();
         let mut out = VoicePoint::default();
@@ -332,5 +377,101 @@ mod tests {
             assert!((out.pitch_hz - 200.).abs() < 0.1);
             telemio_voice_destroy(stream);
         }
+    }
+
+    #[test]
+    fn exact_512000_samples_yield_320_windows_ending_at_32s_across_chunk_sizes() {
+        let total = 512_000usize;
+        let signal: Vec<f32> = (0..total)
+            .map(|i| (0.4 * (std::f64::consts::TAU * 200. * i as f64 / RATE).sin()) as f32)
+            .collect();
+        for chunk in [1600usize, 4096, 1365, 333, 799] {
+            let stream = telemio_voice_create();
+            let mut points = Vec::with_capacity(320);
+            let mut offset = 0usize;
+            while offset < total {
+                let len = (total - offset).min(chunk);
+                let cap = len.div_ceil(WINDOW);
+                let mut out = vec![VoicePoint::default(); cap];
+                let written = unsafe {
+                    telemio_voice_push(
+                        stream,
+                        offset as f64 / RATE,
+                        signal.as_ptr().add(offset),
+                        len,
+                        out.as_mut_ptr(),
+                        cap,
+                    )
+                };
+                points.extend_from_slice(&out[..written]);
+                offset += len;
+            }
+            unsafe { telemio_voice_destroy(stream) };
+            assert_eq!(points.len(), 320, "chunk={chunk}");
+            assert!((points.first().unwrap().time - 0.1).abs() < 1e-9);
+            assert!((points.last().unwrap().time - 32.0).abs() < 1e-9);
+            for p in &points {
+                assert_eq!(p.flags, 0);
+                assert!((p.pitch_hz - 200.).abs() < 0.25);
+            }
+        }
+    }
+
+    #[test]
+    fn gentle_stamp_drift_cannot_hide_a_missing_interval() {
+        let voice = telemio_voice_create();
+        let input = [0.0; 400];
+        let mut out = VoicePoint::default();
+        let mut stamps = Vec::new();
+        for k in 0..8 {
+            // Packet starts are 1.1 ms late per packet. No sequence of four
+            // packets should be mistaken for a continuous full window.
+            let n = unsafe {
+                telemio_voice_push(voice, k as f64 * 0.0261, input.as_ptr(), input.len(), &mut out, 1)
+            };
+            if n > 0 {
+                stamps.push(out.time);
+            }
+        }
+        unsafe { telemio_voice_destroy(voice) };
+        assert!(stamps.is_empty());
+    }
+
+    #[test]
+    fn partial_tails_never_pad_and_discontinuities_never_bridge() {
+        for (samples, expected_windows, expected_end) in
+            [(32_640usize, 20usize, 2.0), (64_800usize, 40usize, 4.0)]
+        {
+            let signal = vec![0.0f32; samples];
+            let stream = telemio_voice_create();
+            let cap = samples.div_ceil(WINDOW);
+            let mut out = vec![VoicePoint::default(); cap];
+            let written = unsafe {
+                telemio_voice_push(stream, 0., signal.as_ptr(), samples, out.as_mut_ptr(), cap)
+            };
+            unsafe { telemio_voice_destroy(stream) };
+            assert_eq!(written, expected_windows);
+            assert!((out[written - 1].time - expected_end).abs() < 1e-9);
+            assert!(out[..written].iter().all(|p| p.flags == 1 && p.pitch_hz.is_nan()));
+        }
+
+        // Discontinuity: 1.05 s (16,800 samples) -> 10 windows + 800-sample tail,
+        // then 1.0 s gap, then 1.0 s starting at 2.05 s -> 10 windows (tail dropped, gap preserved).
+        let stream = telemio_voice_create();
+        let a = vec![0.0f32; 16_800];
+        let b = vec![0.0f32; 16_000];
+        let mut out_a = vec![VoicePoint::default(); 11];
+        let mut out_b = vec![VoicePoint::default(); 10];
+        let (na, nb) = unsafe {
+            let na = telemio_voice_push(stream, 0., a.as_ptr(), a.len(), out_a.as_mut_ptr(), out_a.len());
+            let nb = telemio_voice_push(stream, 2.05, b.as_ptr(), b.len(), out_b.as_mut_ptr(), out_b.len());
+            telemio_voice_destroy(stream);
+            (na, nb)
+        };
+        assert_eq!(na, 10);
+        assert_eq!(nb, 10);
+        assert!((out_a[na - 1].time - 1.0).abs() < 1e-9);
+        assert!((out_b[0].time - 2.15).abs() < 1e-9);
+        assert!((out_b[nb - 1].time - 3.05).abs() < 1e-9);
     }
 }

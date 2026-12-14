@@ -15,7 +15,13 @@ enum LocalTranscriber {
         var errorDescription: String? { rawValue }
     }
 
-    static func transcribe(_ url: URL) async throws -> [TranscriptLine] {
+    static func requireLocalSpeech(authorized: Bool, supported: Bool, available: Bool) throws {
+        guard authorized else { throw Failure.denied }
+        guard supported else { throw Failure.unsupported }
+        guard available else { throw Failure.unavailable }
+    }
+
+    static func transcribe(_ url: URL, trackIndex: Int = 0) async throws -> [TranscriptLine] {
         try Task.checkCancellation()
         guard url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) else { throw Failure.badSource }
         guard Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil else {
@@ -28,15 +34,18 @@ enum LocalTranscriber {
         guard status == .authorized else { throw Failure.denied }
         let locale = Locale.current
         guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.locale.language.languageCode == locale.language.languageCode,
-              recognizer.supportsOnDeviceRecognition else { throw Failure.unsupported }
+              let language = locale.language.languageCode,
+              recognizer.locale.language.languageCode == language else { throw Failure.unsupported }
+        try requireLocalSpeech(authorized: status == .authorized,
+                               supported: recognizer.supportsOnDeviceRecognition,
+                               available: recognizer.isAvailable)
         let callbacks = OperationQueue()
         callbacks.maxConcurrentOperationCount = 1
         recognizer.queue = callbacks
 
         var chunks = Chunks()
         var lines: [TranscriptLine] = []
-        try await AudioReader.readPCM(url) { samples, start in
+        try await AudioReader.readPCM(url, trackIndex: trackIndex) { samples, start in
             for chunk in chunks.append(samples, at: start) {
                 lines += try await recognize(chunk, using: recognizer)
             }
@@ -92,9 +101,9 @@ enum LocalTranscriber {
     private static func recognize(_ chunk: Chunk, using recognizer: SFSpeechRecognizer) async throws -> [TranscriptLine] {
         try Task.checkCancellation()
         guard chunk.samples.contains(where: { $0 != 0 }) else { return [] }
-        guard recognizer.supportsOnDeviceRecognition else { throw Failure.unsupported }
-        guard recognizer.isAvailable,
-              let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
+        try requireLocalSpeech(authorized: SFSpeechRecognizer.authorizationStatus() == .authorized,
+                               supported: recognizer.supportsOnDeviceRecognition, available: recognizer.isAvailable)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
             throw Failure.unavailable
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -176,5 +185,33 @@ enum LocalTranscriber {
         }
         flush()
         return lines
+    }
+}
+
+extension LocalTranscriber {
+    /// One monotonic sweep over start-sorted input. Even a tiny overlap with
+    /// existing speech suppresses the whole incoming cue. Never trim the time
+    /// and pretend the same words were spoken in a shorter interval.
+    static func fillingGaps(in existing: [TranscriptLine], using incoming: [TranscriptLine],
+                            duration: Double) -> [TranscriptLine] {
+        let prior = existing.sorted { $0.start < $1.start }
+        var cursor = 0, latestEnd: Double = 0
+        var fresh = [TranscriptLine]()
+        let valid = incoming.filter {
+            $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end > $0.start
+                && (duration <= 0 || $0.end <= duration)
+        }.sorted { $0.start < $1.start }
+        for cue in valid {
+            let text = cue.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            while cursor < prior.count && prior[cursor].start <= cue.start {
+                latestEnd = max(latestEnd, prior[cursor].end)
+                cursor += 1
+            }
+            guard cue.start >= latestEnd, cursor == prior.count || cue.end <= prior[cursor].start else { continue }
+            fresh.append(TranscriptLine(start: cue.start, end: cue.end, speaker: "", text: text))
+            latestEnd = cue.end
+        }
+        return fresh.isEmpty ? existing : (prior + fresh).sorted { $0.start < $1.start }
     }
 }

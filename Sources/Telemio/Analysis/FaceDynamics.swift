@@ -44,6 +44,9 @@ struct FaceDynamics: Codable, Sendable {
     var lipWidth: Double?
     var lipGap: Double?
     var pupilShift: Double?
+    var blinkEligible: Bool?
+    var nodEligible: Bool?
+    var shakeEligible: Bool?
 
     var readings: [(label: String, value: String)] {
         var result: [(String, String)] = []
@@ -72,31 +75,41 @@ struct FaceDynamics: Codable, Sendable {
 
 /// An observable change that has returned near its starting value. We keep the
 /// measured peak's timestamp separate from the return and never extrapolate.
+/// `start` records the visible onset (including a bounded pre-threshold ramp),
+/// while `thresholdStart` anchors `support` strictly to sustained post-threshold
+/// duration so a single-frame spike after hysteresis hover cannot pass `minimum`.
 private struct Excursion {
     let start: Double
+    let thresholdStart: Double
     var peak: Double
     var peakTime: Double
     var support: Double
 
     mutating func add(_ value: Double, time: Double) {
         if abs(value) > abs(peak) { peak = value; peakTime = time }
-        support = time - start
+        support = time - thresholdStart
     }
 
-    func event(_ label: String, _ track: Int, _ end: Double) -> MotionEvent {
-        MotionEvent(track: track, start: start, end: end, label: label, change: peak, peakTime: peakTime)
+    func event(_ category: MotionEvent.Category, _ label: String, _ track: Int, _ end: Double) -> MotionEvent {
+        MotionEvent(track: track, start: start, end: end, label: label, change: peak,
+                    peakTime: peakTime, category: category, recovery: end)
     }
 }
 
 private struct Cycle {
     private var active: Excursion?
     private var blocked = false
+    private var rampStart: Double?
+    private var rampSign = 0.0
 
     /// Two thresholds prevent a jittery signal from repeatedly crossing the boundary.
     /// After an overlong movement, require a return before accepting a new one.
+    /// Track a bounded pre-threshold ramp inside the hysteresis band for onset
+    /// timestamp accuracy only; `support` accumulates strictly from the first
+    /// above-threshold observation so single-frame noise spikes stay rejected.
     mutating func observe(_ value: Double?, at t: Double, threshold: Double,
                           minimum: Double = 0.06, maximum: Double = 2,
-                          allowCrossing: Bool = false) -> Excursion? {
+                          allowCrossing: Bool = false, rampMax: Double = 0.22) -> Excursion? {
         guard let value, value.isFinite else { self = Cycle(); return nil }
         if abs(value) < threshold * 0.4 {
             let finished = active
@@ -107,7 +120,7 @@ private struct Cycle {
         guard !blocked else { return nil }
         var crossed: Excursion?
         if let pending = active {
-            if t - pending.start > maximum { active = nil; blocked = true; return nil }
+            if t - pending.start > maximum { self = Cycle(); blocked = true; return nil }
             if pending.peak * value > 0 {
                 active?.add(value, time: t)
                 return nil
@@ -116,9 +129,22 @@ private struct Cycle {
             // previous half-cycle then ends as the opposing one starts.
             if allowCrossing && pending.support >= minimum { crossed = pending }
             active = nil
+            rampStart = nil
+            rampSign = 0
+        }
+        let sign = value > 0 ? 1.0 : -1.0
+        if let start = rampStart, rampSign != sign || t - start > rampMax {
+            rampStart = nil
+            rampSign = 0
         }
         if abs(value) >= threshold {
-            active = Excursion(start: t, peak: value, peakTime: t, support: 0)
+            let start = rampStart ?? t
+            active = Excursion(start: start, thresholdStart: t, peak: value, peakTime: t, support: 0)
+            rampStart = nil
+            rampSign = 0
+        } else if rampStart == nil {
+            rampStart = t
+            rampSign = sign
         }
         return crossed
     }
@@ -131,6 +157,7 @@ private struct Neutral {
     private var last = -Double.infinity
     private var start = 0.0
     private var base: Double?
+    private(set) var mad = 0.0
 
     mutating func reference(_ value: Double?, at t: Double, band: Double) -> Double? {
         guard let value, value.isFinite else { return nil }
@@ -149,7 +176,10 @@ private struct Neutral {
         readings.append(value)
         if t - start < 1.15 || readings.count < 6 { return nil }
         readings.sort()
-        base = (readings[(readings.count - 1) / 2] + readings[readings.count / 2]) / 2
+        let mid = (readings[(readings.count - 1) / 2] + readings[readings.count / 2]) / 2
+        let deviations = readings.map { abs($0 - mid) }.sorted()
+        mad = (deviations[(deviations.count - 1) / 2] + deviations[deviations.count / 2]) / 2
+        base = mid
         readings = []
         return base
     }
@@ -163,6 +193,10 @@ private struct Blinks {
     private var previous = -Double.infinity
     private var endings: [Double] = []
     private var lastDuration: Double?
+
+    mutating func cancelPending() {
+        cycle = Cycle()
+    }
 
     mutating func measure(_ g: FaceGeometry, at t: Double, id: Int, data: inout FaceDynamics,
                           events: inout [MotionEvent]) {
@@ -180,15 +214,19 @@ private struct Blinks {
         }
         guard let l, let r, l >= 0.035, r >= 0.035,
               let a = g.leftEye, let b = g.rightEye else { return }
+        data.blinkEligible = observationStart != nil && gap <= 0.115
         if observationStart == nil { observationStart = t }
         // Requiring the smaller closure of the two eyes rejects a unilateral
-        // occlusion. Widening is not counted as a closure.
+        // occlusion. Widening is not counted as a closure. Preserve the 52%
+        // baseline floor and only raise it via calibration MAD when tracking is noisy.
         let change = min(0, 100 * (max(a / l, b / r) - 1))
-        if let blink = cycle.observe(change, at: t, threshold: 52, minimum: 0.025, maximum: 0.5),
-           t - blink.start >= 0.055 {
+        let noiseFloor = max(450 * left.mad / l, 450 * right.mad / r)
+        let threshold = max(52.0, noiseFloor)
+        if let blink = cycle.observe(change, at: t, threshold: threshold, minimum: 0.025, maximum: 0.5, rampMax: 0.16),
+           t - blink.thresholdStart >= 0.055 {
             endings.append(t)
             lastDuration = (t - blink.start) * 1000
-            events.append(blink.event("Blink", id, t))
+            events.append(blink.event(.blink, "Blink", id, t))
         }
         while let first = endings.first, first <= t - 30 { endings.removeFirst() }
         if !endings.isEmpty { data.blinkMS = lastDuration }
@@ -209,7 +247,30 @@ final class FacialTrack {
     private var stretch = Cycle(), thinning = Cycle(), opening = Cycle()
     private var eyeDifference = Cycle(), browDifference = Cycle()
     private var previousTurn: Excursion?
+    private var previousTurnEnd = -Double.infinity
+    private var lastNodEnd = -Double.infinity
+    private var lastNodSign = 0.0
+    private var lastShakeEnd = -Double.infinity
     private(set) var last = -Double.infinity
+
+    /// Cancel every in-progress movement cycle without discarding already
+    /// calibrated neutral baselines for this track.
+    func interrupt() {
+        blinks.cancelPending()
+        nod = Cycle()
+        turn = Cycle()
+        travel = Cycle()
+        stretch = Cycle()
+        thinning = Cycle()
+        opening = Cycle()
+        eyeDifference = Cycle()
+        browDifference = Cycle()
+        previousTurn = nil
+        previousTurnEnd = -Double.infinity
+        lastNodEnd = -Double.infinity
+        lastNodSign = 0
+        lastShakeEnd = -Double.infinity
+    }
 
     func measure(_ raw: FaceGeometry, at t: Double, id: Int, mouth: Double, mouthDelta: Double?,
                  events: inout [MotionEvent]) -> FaceDynamics {
@@ -231,21 +292,44 @@ final class FacialTrack {
         }
         let pitchDelta = offset(g.pitch, pitch.reference(g.pitch, at: t, band: 4))
         let yawDelta = offset(g.yaw, yaw.reference(g.yaw, at: t, band: 4))
-        if let nodding = nod.observe(pitchDelta.map { $0 / 0.9 }, at: t, threshold: 10, maximum: 1.5) {
-            events.append(nodding.event("Head nod cue · % of 90°", id, t))
+        data.nodEligible = pitchDelta != nil
+        data.shakeEligible = yawDelta != nil
+        let nodThreshold = max(10.0, 4.0 * pitch.mad / 0.9)
+        if let nodding = nod.observe(pitchDelta.map { $0 / 0.9 }, at: t, threshold: nodThreshold, maximum: 1.5) {
+            if !(nodding.start - lastNodEnd <= 0.22 && nodding.peak * lastNodSign < 0) {
+                events.append(nodding.event(.headNod, "Head nod cue · % of 90°", id, t))
+                lastNodEnd = t
+                lastNodSign = nodding.peak > 0 ? 1 : -1
+            }
         }
-        if yawDelta == nil { previousTurn = nil }
-        if var turning = turn.observe(yawDelta.map { $0 / 0.9 }, at: t, threshold: 12, maximum: 1.5,
+        if yawDelta == nil {
+            previousTurn = nil
+            previousTurnEnd = -Double.infinity
+        }
+        let shakeThreshold = max(12.0, 4.0 * yaw.mad / 0.9)
+        if var turning = turn.observe(yawDelta.map { $0 / 0.9 }, at: t, threshold: shakeThreshold, maximum: 1.5,
                                       allowCrossing: true) {
-            if let prev = previousTurn, prev.peak * turning.peak < 0, t - prev.start <= 2.5 {
+            if turning.start - lastShakeEnd <= 0.45 {
+                // Continuous multi-cycle shake bout: suppress duplicate markers.
+                lastShakeEnd = t
+                previousTurn = nil
+                previousTurnEnd = -Double.infinity
+            } else if let prev = previousTurn, prev.peak * turning.peak < 0,
+                      t - prev.start <= 2.5, turning.start - previousTurnEnd <= 0.65 {
                 if abs(prev.peak) > abs(turning.peak) {
                     turning.peak = prev.peak
                     turning.peakTime = prev.peakTime
                 }
                 events.append(MotionEvent(track: id, start: prev.start, end: t,
-                    label: "Head shake cue · % of 90°", change: turning.peak, peakTime: turning.peakTime))
+                    label: "Head shake cue · % of 90°", change: turning.peak, peakTime: turning.peakTime,
+                    category: .headShake, recovery: t))
                 previousTurn = nil
-            } else { previousTurn = turning }
+                previousTurnEnd = -Double.infinity
+                lastShakeEnd = t
+            } else {
+                previousTurn = turning
+                previousTurnEnd = t
+            }
         }
         // Suppress the pupil cue while the head turns or the face is oblique.
         if let p = pitchDelta, let y = yawDelta, abs(p) <= 6, abs(y) <= 6,
@@ -253,15 +337,15 @@ final class FacialTrack {
             data.pupilShift = offset(g.pupilOffset, pupils.reference(g.pupilOffset, at: t, band: 0.04)).map { $0 * 100 }
         }
         if let move = travel.observe(data.pupilShift, at: t, threshold: 10) {
-            events.append(move.event("Pupil shift · % eye width", id, t))
+            events.append(move.event(.pupilShift, "Pupil shift · % eye width", id, t))
         }
         let eyeDelta = offset(data.eyeAsymmetry, eyes.reference(data.eyeAsymmetry, at: t, band: 8))
         if let cycle = eyeDifference.observe(eyeDelta, at: t, threshold: 32), cycle.peak > 0 {
-            events.append(cycle.event("Eye asymmetry · % larger side", id, t))
+            events.append(cycle.event(.eyeAsymmetry, "Eye asymmetry · % larger side", id, t))
         }
         let browDelta = offset(data.browAsymmetry, brows.reference(data.browAsymmetry, at: t, band: 6))
         if let cycle = browDifference.observe(browDelta, at: t, threshold: 18), cycle.peak > 0 {
-            events.append(cycle.event("Brow asymmetry · % larger side", id, t))
+            events.append(cycle.event(.browAsymmetry, "Brow asymmetry · % larger side", id, t))
         }
 
         func change(_ value: Double?, _ base: Double?) -> Double? {
@@ -270,18 +354,18 @@ final class FacialTrack {
         }
         let widthChange = change(g.lipWidth, lips.reference(g.lipWidth, at: t, band: 0.025))
         if let wide = stretch.observe(widthChange, at: t, threshold: 15) {
-            events.append(wide.event(wide.peak > 0 ? "Lip widening" : "Lip narrowing", id, t))
+            events.append(wide.event(.lipWidth, wide.peak > 0 ? "Lip widening" : "Lip narrowing", id, t))
         }
         // Thin outer contour with a closed inner aperture is a visible cue.
         // Geometry cannot determine the pressure applied by a person's lips.
         let closed = (0...0.025).contains(mouth) ? g.lipHeight : nil
         let smaller = change(closed, height.reference(closed, at: t, band: 0.015))
         if let thin = thinning.observe(smaller, at: t, threshold: 25, minimum: 0.12), thin.peak < 0 {
-            events.append(thin.event("Lip thinning", id, t))
+            events.append(thin.event(.lipThinning, "Lip thinning", id, t))
         }
-        let large = mouth.isFinite && mouth >= 0.12 ? mouthDelta : mouthDelta.map { _ in 0.0 }
+        let large = (0...1).contains(mouth) ? mouthDelta.map { mouth >= 0.12 ? $0 : 0 } : nil
         if let cycle = opening.observe(large, at: t, threshold: 80, minimum: 1.2, maximum: 9), cycle.peak > 0 {
-            events.append(cycle.event("Mouth opening cycle", id, t))
+            events.append(cycle.event(.mouthOpeningCycle, "Mouth opening cycle", id, t))
         }
         return data
     }

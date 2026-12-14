@@ -82,6 +82,7 @@ private final class RollingPlayer: ObservableObject {
         didSet { pause(); notice = "" }
     }
     private var audio: RollingAudioOutput?
+    private var playback: (source: RollingReplay, id: UUID)?
     private var began = 0.0
     private var start = 0.0
     private var end = 0.0
@@ -100,6 +101,18 @@ private final class RollingPlayer: ObservableObject {
         end = range.upperBound
         start = end - position < 0.05 ? range.lowerBound : position
         guard end > start else { return }
+        let id = UUID()
+        guard replay.claimPlayback(id, sound: sound, cancel: { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.cancelPlayback(id) }
+            } else {
+                Task { @MainActor in self?.cancelPlayback(id) }
+            }
+        }) else {
+            notice = "Replay is already playing or this source is unavailable."
+            return
+        }
+        playback = (replay, id)
         position = start
         notice = ""
         if sound != .muted {
@@ -110,10 +123,23 @@ private final class RollingPlayer: ObservableObject {
         playing = true
     }
 
+    private func cancelPlayback(_ id: UUID) {
+        guard let playback, playback.id == id else { return }
+        if playback.source.isActive {
+            pause()
+            sound = .muted
+            notice = "The selected audio source became unavailable. Replay paused."
+        } else {
+            clear()
+        }
+    }
+
     func pause() {
         revision = UUID()
         audio?.stop()
         audio = nil
+        if let playback { playback.source.releasePlayback(playback.id) }
+        playback = nil
         playing = false
     }
 
@@ -144,6 +170,10 @@ private final class RollingPlayer: ObservableObject {
         guard let current = replay.window() else {
             if window != nil { clear() }
             return
+        }
+        if !replay.channels.contains(sound) {
+            sound = .muted
+            notice = "The selected audio source became unavailable. Replay paused."
         }
         let range = current.range
         if window == nil { position = max(range.lowerBound, range.upperBound - 7) }
@@ -176,6 +206,7 @@ private final class RollingPlayer: ObservableObject {
         let decoded = await Task.detached(priority: .userInitiated) { next.image() }.value
         guard !Task.isCancelled, revision == request, replay.isActive,
               replay.frame(at: next.time)?.time == next.time else { return }
+        guard let decoded else { clearPicture(); return }
         picture = decoded
         frame = next.analysis
         history = replay.history(at: next.time)

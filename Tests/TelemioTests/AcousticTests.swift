@@ -100,6 +100,56 @@ final class AcousticTests: XCTestCase {
         XCTAssertTrue(a.changes.isEmpty)
     }
 
+    func testMissingOrCorruptWindowSeparatesTurnsEvenForTheSameGroup() throws {
+        func pitched(_ i: Int) -> VoicePoint {
+            VoicePoint(time: Double(i) / 10, pitchHz: 150, levelDB: -25,
+                       spectrum: [Float](repeating: -20, count: 12))
+        }
+        let short = AcousticTurns.analyze([1, 2, 3, 5, 6, 7].map(pitched))
+        XCTAssertEqual(short.count, 2)
+        XCTAssertTrue(short.allSatisfy { $0.cluster == nil })
+        XCTAssertEqual(try XCTUnwrap(short.first).end, 0.3, accuracy: 1e-7)
+        XCTAssertEqual(try XCTUnwrap(short.last).start, 0.4, accuracy: 1e-7)
+
+        // Three matching segments provide enough data for a shared cluster.
+        var points = (1...17).filter { $0 != 6 }.map(pitched)
+        let index = try XCTUnwrap(points.firstIndex { $0.time == 1.2 })
+        points[index] = VoicePoint(time: 1.2, pitchHz: nil, levelDB: nil, flags: [.invalid])
+        let turns = AcousticTurns.analyze(points)
+        XCTAssertEqual(turns.compactMap(\.cluster), [1, 1, 1])
+        XCTAssertEqual(turns.reduce(0.0) { $0 + $1.end - $1.start }, 1.5, accuracy: 1e-7)
+        XCTAssertEqual(AcousticTurns.analyze((1...30).map(pitched)).count, 1)
+    }
+
+    func testPitchShiftRequiresBaselineAfterDropout() {
+        let cue = TranscriptLine(start: 0, end: 6, speaker: "A", text: "A continuous cue")
+        let before = (1...10).map { VoicePoint(time: Double($0) / 10, pitchHz: 100, levelDB: -24) }
+        func report(after offset: Double) -> AcousticReport {
+            let after = (1...3).map { VoicePoint(time: offset + Double($0) / 10, pitchHz: 200, levelDB: -24) }
+            return AcousticReport.build(points: before + after, lines: [cue], through: 6)
+        }
+        XCTAssertTrue(report(after: 5).moments.isEmpty)
+        XCTAssertEqual(report(after: 1).speakers.first?.changes.count, 1)
+        XCTAssertTrue(report(after: 1).moments.contains { $0.detail.hasPrefix("Mix  pitch") })
+    }
+
+    func testUnfinishedCueMasksOverlapWithoutAddingWordsOrLabels() throws {
+        let lines = [TranscriptLine(start: 0, end: 2, speaker: "A", text: "Completed"),
+                     TranscriptLine(start: 1, end: 3, speaker: "B", text: "In progress"),
+                     TranscriptLine(start: 2, end: 4, speaker: "C", text: "Later")]
+        let points = (1...20).map {
+            VoicePoint(time: Double($0) / 10, pitchHz: $0 <= 10 ? 120 : 240, levelDB: -22)
+        }
+        let report = AcousticReport.build(points: points, lines: lines, through: 2)
+        XCTAssertEqual(report.overlappingWindows, 10)
+        XCTAssertEqual(report.speakers.map(\.label), ["A"])
+        let speaker = try XCTUnwrap(report.speakers.first)
+        XCTAssertEqual(speaker.words, 1)
+        XCTAssertEqual(speaker.exclusiveWindows, 10)
+        XCTAssertTrue(speaker.hasCaptionOverlap)
+        XCTAssertEqual(speaker.pitchHz, 120)
+    }
+
     func testAudioGapIsNotSilence() {
         let values = (1...17).map { i in
             VoicePoint(time: Double(i) / 10, pitchHz: nil, levelDB: i <= 6 ? -60 : (i == 7 ? -20 : nil))

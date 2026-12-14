@@ -11,12 +11,13 @@ enum VideoReader {
 
     // Nonisolated async work runs on the generic executor. The synchronous consumer
     // supplies backpressure, so even a long recording needs only one frame at a time.
-    static func read(_ url: URL, consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
+    static func read(_ url: URL, range: Range<Double>? = nil, decoder: (String) -> Void = { _ in }, consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
         let settings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         var started = false
         do {
-            try await readSamples(url, outputSettings: settings) { sample, orientation, time, duration in
+            try await readSamples(url, outputSettings: settings, range: range) { sample, orientation, time, duration in
                 guard let image = sample.imageBuffer else { return }
+                if !started { decoder("avfoundation") }
                 started = true
                 try consume(image, orientation, time, duration)
             }
@@ -29,8 +30,9 @@ enum VideoReader {
             guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw error }
             let formats = try await track.load(.formatDescriptions)
             if let first = formats.first, CMFormatDescriptionGetMediaSubType(first) == kCMVideoCodecType_JPEG {
-                try await readSamples(url, outputSettings: nil) { sample, orientation, time, duration in
+                try await readSamples(url, outputSettings: nil, range: range) { sample, orientation, time, duration in
                     let frame = try decodeJPEG(sample)
+                    if !started { decoder("imageio") }
                     started = true
                     try consume(frame, orientation, time, duration)
                 }
@@ -39,7 +41,8 @@ enum VideoReader {
             }
             let orientation = orientation(for: try await track.load(.preferredTransform))
             let duration = try await asset.load(.duration).seconds
-            try FFmpegVideo.decode(url) { image, instant in
+            decoder("ffmpeg")
+            try FFmpegVideo.decode(url, range: range) { image, instant in
                 try consume(image, orientation, instant, duration.isFinite ? duration : 0)
             }
         }
@@ -71,7 +74,7 @@ enum VideoReader {
         return buffer
     }
 
-    static func readSamples(_ url: URL, outputSettings: [String: Any]?,
+    static func readSamples(_ url: URL, outputSettings: [String: Any]?, range: Range<Double>? = nil,
                             consume: (CMSampleBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
         try Task.checkCancellation()
         let asset = AVURLAsset(url: url)
@@ -82,6 +85,11 @@ enum VideoReader {
         let duration = try await asset.load(.duration).seconds
         try Task.checkCancellation()
         let reader = try AVAssetReader(asset: asset)
+        if let range {
+            guard range.lowerBound >= 0, range.upperBound.isFinite, !range.isEmpty else { throw ReadError.noFrames }
+            reader.timeRange = CMTimeRange(start: FrameExport.requestTime(range.lowerBound, indexed: false),
+                                           end: FrameExport.requestTime(range.upperBound, indexed: true))
+        }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw ReadError.unsupported }

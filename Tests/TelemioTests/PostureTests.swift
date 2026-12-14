@@ -113,3 +113,35 @@ extension PostureSample {
         }
     }
 }
+
+extension PostureTests {
+    func testTileReplacementAndQualityLossOnlyInvalidateAffectedCachedPose() {
+        let detector = PostureDetector()
+        let one = face(1, x: 0.25), two = face(2, x: 0.75)
+        let weak = FaceSample(id: 2, box: two.box, points: [], quality: 0.12, brow: nil, eye: nil, mouth: nil)
+        let body = PostureDetector.Body(nose: CGPoint(x: 0.75, y: 0.23), joints: shoulders)
+        let pose = PostureDetector.associate([body], faces: [one, weak], at: 0, size: landscape)
+        XCTAssertNil(pose.first?.track)
+        for changed in [[one], [one, face(3, x: 0.75)], [one, weak], [one, face(2, x: 0.59)]] {
+            detector.reset()
+            let original = detector.sample(at: 0, faces: [one, two]) {
+                PostureSample.demo(faces: [one, two], time: 0)
+            }
+            XCTAssertEqual(original.count, 2)
+            XCTAssertEqual(detector.sample(at: 0.05, faces: changed) { [] }.map(\.track), [1])
+            XCTAssertEqual(detector.sample(at: 0.15, faces: [one, two]) { [] }.map(\.track), [1])
+        }
+    }
+
+    func testInvalidatingOneRecordedTileNeverExtendsTheOtherTilesExpiry() {
+        let a = face(1, x: 0.25), b = face(2, x: 0.75)
+        let poses = PostureSample.demo(faces: [a, b], time: 0)
+        let store = RecordedFrameStore()
+        defer { store.close() }
+        store.append([AnalysisFrame(time: 0, faces: [a, b], poses: poses),
+                      AnalysisFrame(time: 0.1, faces: [a], poses: [poses[0]])])
+        let frames = [0.05, 0.1, 0.19, 0.20, 0.25].map { AnalysisFrame(time: $0, faces: [a, b]) }
+        let output = RecordedPosePass.overlay(frames, from: store)
+        XCTAssertEqual(output.map { $0.poses.compactMap(\.track) }, [[1, 2], [1], [1], [], []])
+    }
+}

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Execute a versioned, declarative recording matrix, with no shell interpolation."""
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from deadline import run
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "dist/Telemio.app/Contents/MacOS/Telemio"
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def call(args, timeout=15):
+    return run(args, timeout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+               stdin=subprocess.DEVNULL, cwd=ROOT)
+
+
+def version(*args):
+    try:
+        response = call(args)
+        if not response.returncode:
+            return response.stdout.decode().splitlines()[0]
+    except (OSError, IndexError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def metadata():
+    repo = ROOT if (ROOT / ".git").exists() else ROOT / ".build/publish/Telemio"
+    rev = version("git", "-C", repo, "rev-parse", "HEAD") if repo.is_dir() else None
+    dirty = bool(call(["git", "-C", repo, "status", "--porcelain"]).stdout) if rev else None
+    return dict(revision=rev, dirty=dirty, os=platform.mac_ver()[0], arch=platform.machine(),
+                chip=version("sysctl", "-n", "machdep.cpu.brand_string"),
+                swift=version("xcrun", "swift", "--version"), rust=version("rustc", "--version"),
+                ffmpeg=version("ffmpeg", "-version"), build="packaged", binarySHA256=digest(BIN) if BIN.is_file() else None)
+
+
+def generate(fixture, folder):
+    path = folder / "clock.mov"
+    captions = None
+    args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+            "color=c=black:size=320x180:rate=%d:duration=2" % (12 if fixture == "grid" else 10)]
+    if fixture == "tone":
+        args += ["-f", "lavfi", "-i", "sine=frequency=200:sample_rate=16000:duration=2",
+                 "-c:a", "pcm_s16le"]
+        captions = folder / "words.srt"
+        captions.write_text("1\n00:00:00,000 --> 00:00:00,900\nLee: Is Friday open?\n\n"
+                            "2\n00:00:01,000 --> 00:00:01,900\nAri: Yes, that works.\n")
+    elif fixture == "multitrack":
+        args += ["-f", "lavfi", "-i", "sine=frequency=200:sample_rate=16000:duration=2",
+                 "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=frequency=320:sample_rate=16000:duration=1",
+                 "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:a", "pcm_s16le"]
+    elif fixture == "grid":
+        args += ["-vf", "drawgrid=width=80:height=45:thickness=1:color=gray"]
+    elif fixture == "soak":
+        args[-1] = "color=c=black:size=160x90:rate=10:duration=3600"
+    elif fixture in ("hd24", "hd60", "fullhd30", "rotated25"):
+        dimensions = {"hd24": "1280x720:rate=24", "hd60": "1280x720:rate=60",
+                      "fullhd30": "1920x1080:rate=30", "rotated25": "720x1280:rate=25"}[fixture]
+        args[-1] = "color=c=black:size=" + dimensions + ":duration=1"
+    elif fixture == "vfr":
+        args += ["-vf", r"select=eq(mod(n\,2)\,0)+eq(n\,1)+eq(n\,19)", "-fps_mode", "passthrough"]
+    else:
+        raise ValueError("fixture")
+    if call(args + ["-c:v", "mjpeg", "-threads:v", "1", path], 180 if fixture == "soak" else 30).returncode:
+        raise ValueError("generation")
+    if fixture == "rotated25":
+        upright = folder / "rotated.mov"
+        if call(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", path, "-metadata:s:v:0",
+                 "rotate=90", "-c", "copy", upright]).returncode:
+            raise ValueError("rotation")
+        path = upright
+    return path, captions
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def verify(spec, reply, code):
+    require(reply.get("schemaVersion") == 1 and reply.get("kind") == "recording", "schema")
+    error = spec.get("expectedFailure")
+    require(code == (3 if error else 0) and reply.get("failedChecks") == ([error] if error else []), "exit-check")
+    v, a = reply["video"], reply["audio"]
+    require(v["state"] == "complete" and v["frames"] > 0, "empty")
+    for name in ["analysisMS", "detectorMS", "batchDeliveryMS"]:
+        x = v[name]
+        require(x["count"] > 0 and (name == "batchDeliveryMS" or x["count"] == v["frames"])
+                and 0 <= x["p50"] <= x["p95"] <= x["max"] < math.inf, "distribution")
+    if spec.get("landmarks") and error != "landmarks":
+        require(not v["boxesOnly"] and v["landmarkSamples"] > 0, "landmarks")
+    if spec.get("audio") and error != "audio":
+        require(a["state"] == "complete" and a["windows"] > 0, "audio")
+    if spec.get("detector"):
+        require(v["detectorMode"] == spec["detector"] and
+                (spec["detector"] == "reference" or v["optimizedFrames"] > 0), "detector-mode")
+    if spec.get("posture"):
+        require(reply["postureState"] == "complete" and v["framesWithPose"] > 0, "pose")
+    if spec.get("audioTrack"):
+        require(a["selectedTrack"] == spec["audioTrack"], "audio-track")
+    expect = spec["expect"]
+    for key, target in expect.items():
+        if key == "firstWindowEnd":
+            require(abs(a[key] - target) <= 0.002, "audio-origin")
+        elif key == "maxPeakGrowthBytes":
+            require(v["warmupThrough"] < v["lastPTS"] and 0 <= v["peakGrowthBytes"] <= target and
+                    not reply["replayCacheLimited"], "memory")
+        elif key == "minLandmarkFrames":
+            require(v["framesWithLandmarks"] >= target, "availability")
+        else:
+            actual = {"frames": v["frames"], "lastPTS": v["lastPTS"], "peakFaces": v["peakFaces"],
+                      "audioWindows": a["windows"], "captions": reply["captions"],
+                      "labelledCaptions": reply["labelledCaptions"]}[key]
+            require(abs(actual - target) <= 0.002, "fixture-mismatch")
+    probes = spec.get("seek", [])
+    require(len(probes) == len(reply["seeks"]), "seek-count")
+    for (target, current, earlier), observed in zip(probes, reply["seeks"]):
+        require(all(abs(x - y) <= 0.002 for x, y in [
+            (target, observed["target"]), (target, observed["playhead"]), (current, observed["framePTS"]),
+            (earlier, observed["comparisonPTS"][0]), (current, observed["comparisonPTS"][1])]), "seek-time")
+
+
+def evaluate(spec, folder, row):
+    if not BIN.is_file():
+        return "blocked", "build"
+    limit = spec.get("timeout", 60)
+    require(type(limit) is int and 1 <= limit <= 86395, "timeout")
+    label = None
+    if "fixture" in spec:
+        if not shutil.which("ffmpeg"):
+            return "blocked", "ffmpeg"
+        path, captions = generate(spec["fixture"], folder)
+    else:
+        value = os.getenv(spec["mediaEnv"])
+        if not value:
+            return ("blocked" if row["required"] else "skipped"), "no-clip"
+        path, captions = Path(value).resolve(), None
+        if not path.is_file():
+            return "blocked", "no-clip"
+        require(digest(path) == os.getenv(spec["digestEnv"]), "source-mismatch")
+        if "captionsEnv" in spec:
+            captions = Path(os.environ[spec["captionsEnv"]]).resolve()
+        if "annotationsEnv" in spec:
+            if not os.getenv(spec["annotationsEnv"]):
+                return "blocked", "missing-annotations"
+            label = Path(os.environ[spec["annotationsEnv"]]).resolve()
+    roles = spec.get("roles", {})
+    require(all(value in ("seller", "buyer", "unknown") for value in roles.values()), "roles")
+    row["roleCounts"] = {side: list(roles.values()).count(side) for side in ("seller", "buyer", "unknown")}
+    row["requirements"] = {k: bool(spec.get(k)) for k in ("audio", "landmarks", "posture")}
+    args = [BIN, "--metrics", path, "--timeout", str(limit)]
+    if "detector" in spec:
+        require(spec["detector"] in ["reference", "parallel", "scaled", "regions"], "detector")
+        args += ["--detector", spec["detector"]]
+    if "audioTrack" in spec:
+        require(type(spec["audioTrack"]) is int and spec["audioTrack"] > 0, "audio-track")
+        args += ["--audio-track", str(spec["audioTrack"])]
+    if captions:
+        args += ["--captions", captions]
+    for name, option in [("audio", "--require-audio"), ("landmarks", "--require-landmarks"), ("posture", "--posture")]:
+        if spec.get(name):
+            args.append(option)
+    if spec.get("seek"):
+        args += ["--seek", ",".join(str(t[0]) for t in spec["seek"])]
+    output = call(args, limit + 5)
+    response = json.loads(output.stdout)
+    verify(spec, response, output.returncode)
+    row["metrics"] = response
+    if label:
+        if not label.is_file():
+            return "blocked", "missing-annotations"
+        result = call([BIN, "--validate", path, label], limit + 5)
+        require(result.returncode == 0, "validation")
+        report = json.loads(result.stdout)
+        require(report["frames"] == response["video"]["frames"], "validation-frames")
+        require(report["scores"] or report["shoulderWindowsMeasured"] > 0, "no-labels")
+        require(all(x["status"] == "scored" and x["availableFrames"] > 0 for x in report["scores"]), "unsupported")
+        require(len(report["shoulderWindows"]) == report["shoulderWindowsMeasured"], "pose-coverage")
+        row["scores"] = report["scores"]
+    return "pass", "checked"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", type=Path, default=ROOT / "scripts/scenarios.json")
+    parser.add_argument("--out", type=Path, default=ROOT / ".build/evidence")
+    parser.add_argument("--require-all", action="store_true")
+    opts = parser.parse_args()
+    doc = json.loads(opts.manifest.read_bytes())
+    require(doc["schemaVersion"] == 1 and isinstance(doc["scenarios"], list) and doc["scenarios"], "empty-manifest")
+    run_id = uuid.uuid4().hex
+    folder = opts.out / run_id
+    folder.mkdir(parents=True, mode=0o700)
+    summary = dict(schemaVersion=1, runID=run_id, environment=metadata(), scenarios=[])
+    seen = set()
+    for spec in doc["scenarios"]:
+        tag = spec["id"]
+        require(re.fullmatch("[a-z0-9-]{1,48}", tag) and tag not in seen, "scenario-id")
+        seen.add(tag)
+        require(type(spec["required"]) is bool, "required")
+        row = dict(id=tag, required=opts.require_all or spec["required"], expected=spec["expect"])
+        try:
+            with tempfile.TemporaryDirectory(dir=folder) as temp:
+                row["status"], row["reason"] = evaluate(spec, Path(temp), row)
+        except subprocess.TimeoutExpired:
+            row.update(status="fail", reason="timeout")
+        except (KeyError, ValueError, IndexError, TypeError, AttributeError, OSError) as exc:
+            row.update(status="fail", reason=str(exc) if type(exc) is ValueError and
+                       re.fullmatch(r"[a-z-]{1,32}", str(exc)) else "invalid-response")
+        summary["scenarios"].append(row)
+        print(tag, row["status"], row["reason"], flush=True)
+    rows = summary["scenarios"]
+    summary["passed"] = any(r["required"] for r in rows) and all(
+        r["status"] == "pass" or (not r["required"] and r["status"] in ("blocked", "skipped")) for r in rows)
+    dest = folder / "summary.json"
+    dest.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    print(dest)
+    return 0 if summary["passed"] else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, KeyError, TypeError, OSError):
+        sys.exit("Invalid scenario manifest or output directory.")

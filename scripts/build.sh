@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+. ./scripts/toolchain.sh
+# Offline verification never inherits credentials from a developer's shell.
+if [ "${TELEMIO_OFFLINE:-0}" = 1 ]; then
+    unset TELEMIO_DEVELOPER_ID TELEMIO_NOTARY_PROFILE
+fi
+export CARGO_NET_OFFLINE=true
 identity="${TELEMIO_DEVELOPER_ID:-}"
 profile="${TELEMIO_NOTARY_PROFILE:-}"
 case "$identity" in
@@ -14,9 +20,9 @@ case "$identity" in
 esac
 export CLANG_MODULE_CACHE_PATH="$PWD/.build/module-cache"
 mkdir -p "$CLANG_MODULE_CACHE_PATH"
-cargo build --manifest-path engine/Cargo.toml --release --offline
+./scripts/check-abi.sh
 build_release() {
-    swift build --disable-sandbox --cache-path "$PWD/.build/cache" --manifest-cache local \
+    /usr/bin/xcrun swift build --disable-sandbox --cache-path "$PWD/.build/cache" --manifest-cache local \
         -debug-info-format none -c release -Xswiftc -file-prefix-map -Xswiftc "$PWD=." "$@"
 }
 build_release
@@ -35,7 +41,7 @@ fi
 cp Info.plist "$app/Contents/Info.plist"
 bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
 cp LICENSE "$app/Contents/Resources/"
-if [ -e Assets/Telemio.icns ]; then cp Assets/Telemio.icns "$app/Contents/Resources/"; fi
+cp Assets/Telemio.icns Assets/DeviceCheck.png "$app/Contents/Resources/"
 if [ -z "$identity" ]; then
     codesign --force --sign - --identifier "$bundle_id" "$app"
 else
@@ -63,6 +69,7 @@ if [ -n "$profile" ]; then
     xcrun stapler validate "$app"
     codesign --verify --strict "$app"
 fi
+/usr/bin/xcrun python3 -B scripts/release.py app "$app"
 # Keep the previous build intact until all requested checks have succeeded.
 out="$PWD/dist/Telemio.app"
 if [ -e "$out" ]; then mv "$out" "$work/previous.app"; fi

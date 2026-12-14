@@ -40,7 +40,9 @@ struct GoalTrail {
         case "Pricing question": return "Pricing"
         case "Buyer raised a concern": return "Concern"
         case "Buyer declined or paused": return "Paused"
-        case "Buyer need or interest": return "Buyer need"
+        case "Buyer need or interest": return "Need or interest"
+        case "Buyer stated a need": return "Stated need"
+        case "Buyer expressed interest": return "Stated interest"
         case "Action with owner and date": return "Owner + date"
         case "Buyer action · date open": return "Date open"
         default: return label
@@ -49,6 +51,7 @@ struct GoalTrail {
 
     static func pending(_ candidate: SalesCommitment?) -> String? {
         guard let candidate else { return nil }
+        if candidate.conflictingEvidence == true { return "Conflicting replies" }
         switch candidate.stage {
         case .proposed: return "Awaiting reply"
         case .conditional: return "Check conditions"
@@ -114,12 +117,12 @@ struct MomentumStrip: View {
     }
 
     private func goalPanel(_ trail: GoalTrail, _ scale: CGFloat) -> some View {
-        let positive = snapshot.commitment?.stage == .accepted
-        let blocker = trail.marks.last?.level == 0 || snapshot.commitment?.stage == .declined
+        let positive = snapshot.commitment?.stage == .accepted && snapshot.commitment?.conflictingEvidence != true
+        let blocker = trail.marks.last?.level == 0 || snapshot.commitment?.stage == .declined || snapshot.commitment?.conflictingEvidence == true
         let rising = trail.rising && !blocker && snapshot.commitment?.stage != .conditional
             && snapshot.commitment?.stage != .proposed
         let color = blocker ? HUDStyle.gold : positive || rising ? HUDStyle.mint : HUDStyle.aqua
-        let headline = rising ? "Gaining momentum" : snapshot.status
+        let headline = snapshot.commitment?.conflictingEvidence == true ? "Review replies" : snapshot.status
         let icon = blocker ? "exclamationmark.circle" : rising ? "arrow.up.forward" : positive ? "checkmark.circle" : "scope"
         let share = snapshot.talkShare.flatMap { (0...1).contains($0) ? $0 : nil }
         return VStack(alignment: .leading, spacing: 0) {
@@ -168,9 +171,9 @@ struct MomentumStrip: View {
                 Image(systemName: mark == nil ? "scope" : mark?.level == 0 ? "exclamationmark.circle" : "checkmark.circle.fill")
                     .foregroundStyle(highlight)
                 if let mark {
-                    Button { onSeek(mark.time) } label: { Text(title) }
+                    Button { onSeek(mark.turn?.start ?? mark.time) } label: { Text(title) }
                         .buttonStyle(.plain)
-                        .help(HUDTime.clock(mark.time) + "  " + mark.evidence)
+                        .help(HUDTime.clock(mark.turn?.start ?? mark.time) + "  " + mark.evidence)
                 } else {
                     Text(title)
                 }
@@ -223,7 +226,7 @@ private struct GoalChart: View {
             .contentShape(Rectangle())
             .onTapGesture { tap in
                 let seconds = HUDTime.seconds(x: tap.x - 7, width: geo.size.width - 14, duration: trail.now)
-                if let nearest = trail.closest(to: seconds) { onSeek(nearest.time) }
+                if let nearest = trail.closest(to: seconds) { onSeek(nearest.turn?.start ?? nearest.time) }
             }
             .help("Click a point to replay it. The line connects transcript milestones from blockers to dated actions.")
             .accessibilityLabel("Meeting progress")

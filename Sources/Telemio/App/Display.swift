@@ -35,34 +35,46 @@ private struct OverlayView: View {
     @ObservedObject var session: Session
     var body: some View {
         GeometryReader { geo in
-            let hasStrip = session.goalsEnabled && geo.size.width >= 640 && geo.size.height >= 410
-            let stripOffset: CGFloat = geo.size.height > 580 ? 68 : 8
+            let regions = LiveHUDRegions(size: geo.size, goals: session.goalsEnabled,
+                                         captions: session.recognizeCaptions || session.transcribeApp,
+                                         streams: (session.appAudio ? 1 : 0) + (session.micAudio ? 1 : 0),
+                                         faces: session.currentFrame?.faces ?? [])
             ZStack(alignment: .bottom) {
-                if session.showHUD {
+                if !session.diagnostics {
+                    ParticipantOverlay(s:session,frame:session.currentFrame,bottomInset:regions.bottomInset)
+                } else if session.showHUD {
                     FaceHUD(frame: session.currentFrame, history: session.trace,
                             selected: session.selected, showDetails: session.showDetails,
-                            bottomInset: hasStrip ? 94 + stripOffset : 0)
+                            bottomInset: regions.bottomInset, protected: regions.audio.map { [$0] } ?? [])
                 }
-                if session.appAudio || session.micAudio {
-                    HStack(spacing: 12) {
+                if session.diagnostics, let audio = regions.audio {
+                    let layout = regions.stacked ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
+                    layout {
                         if session.appAudio {
                             SignalStrip(title: "App mix", trace: session.voice, time: session.time, compact: true)
-                                .frame(width: 148)
+                                .frame(width: 148, height: 40)
                         }
                         if session.micAudio {
                             SignalStrip(title: "Mic on", trace: session.microphone, time: session.time, compact: true)
-                                .frame(width: 148)
+                                .frame(width: 148, height: 40)
                         }
                     }
                     .padding(9).background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(10).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .position(x: audio.midX, y: audio.midY)
                 }
-                if hasStrip {
+                #if DEBUG
+                if let lit = session.hardwareFlashLit {
+                    Rectangle().fill(lit ? Color.white : Color.black)
+                        .frame(width: 58, height: 58).position(x: 48, y: 48).accessibilityHidden(true)
+                }
+                #endif
+                if regions.showGoal {
                     MomentumStrip(snapshot: session.coach, time: session.time, goal: session.goal,
-                                  onSeek: { _ in }).frame(height: 90).padding(.horizontal, 10).padding(.bottom, stripOffset)
+                                  onSeek: { _ in }).frame(height: 90).padding(.horizontal, 10).padding(.bottom, regions.goalOffset)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        }.preferredColorScheme(.dark).allowsHitTesting(false)
+        }.background(OverlayDrawProbe(timing: session.capture.overlayTiming, stamp: session.currentFrame?.time))
+            .preferredColorScheme(.dark).allowsHitTesting(false)
     }
 }
 
@@ -93,8 +105,8 @@ struct Stage: View {
     @ObservedObject var s: Session
     var body: some View {
         GeometryReader { geo in
-            let width = min(geo.size.width, geo.size.height * s.aspect)
-            let height = width / max(0.01, s.aspect)
+            let viewport = HUDViewport.fit(aspect: s.aspect, in: geo.size)
+            let displayed = s.stageFrame
             ZStack {
                 switch s.mode {
                 case .idle:
@@ -120,19 +132,34 @@ struct Stage: View {
                         ProgressView("Connecting to window")
                     }
                 }
-                if s.showHUD {
-                    FaceHUD(frame: s.currentFrame, history: s.trace, selected: s.selected, showDetails: s.showDetails)
+                #if DEBUG
+                if let p = s.previewClick, s.exportImage != nil {
+                    Image(systemName: "hand.point.up.left.fill").font(.system(size:29))
+                        .foregroundStyle(.white).shadow(color:.black,radius:3)
+                        .position(x: p.x*viewport.width+10,y:p.y*viewport.height+11)
+                }
+                #endif
+                if !s.diagnostics && !s.seekPending && !s.liveEnded {
+                    ParticipantOverlay(s:s,frame:displayed)
+                } else if s.diagnostics && s.showHUD {
+                    FaceHUD(frame: displayed, history: s.trace, selected: s.selected, showDetails: s.showDetails,
+                            reviewedCue: s.reviewedHUDCue)
                         .allowsHitTesting(false)
                 }
-            }.frame(width: width, height: height).clipShape(RoundedRectangle(cornerRadius: 10))
+            }.frame(width: viewport.width, height: viewport.height).clipShape(RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
                 .onTapGesture { point in
-                    let location = CGPoint(x: point.x / max(width, 1), y: point.y / max(height, 1))
-                    if let face = s.currentFrame?.faces.first(where: { $0.box.contains(location) }) {
-                        s.selected = s.selected == face.id ? nil : face.id
+                    let location = CGPoint(x: point.x + viewport.minX, y: point.y + viewport.minY)
+                    if let id = HUDViewport.track(at: location, in: viewport, faces: displayed?.faces ?? []) {
+                        s.inspectTrack(id)
+                    } else if s.mode == .recording, !viewport.isEmpty, let displayed,
+                              let id = displayed.zoomHit(CGPoint(x:point.x/viewport.width,y:point.y/viewport.height)) {
+                        s.inspectTrack(id)
+                    } else if s.mode == .recording && !s.playing && displayed == nil && !viewport.isEmpty {
+                        s.pickAheadOfIndex(CGPoint(x: point.x/viewport.width, y: point.y/viewport.height))
                     } else { s.togglePlayback() }
                 }
-                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                .position(x: viewport.midX, y: viewport.midY)
         }.background(Color.black.opacity(0.4))
     }
 }

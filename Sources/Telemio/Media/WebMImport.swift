@@ -43,17 +43,16 @@ enum WebMImport {
         guard !fm.fileExists(atPath: output.path) else { throw Failure.exists }
         guard let ffmpeg = FFmpegAudio.installed else { throw Failure.unavailable }
         let parent = output.deletingLastPathComponent()
-        let scratch = parent.appendingPathComponent(".Telemio-import-" + UUID().uuidString, isDirectory: true)
-        do {
-            try fm.createDirectory(at: scratch, withIntermediateDirectories: false,
-                                   attributes: [.posixPermissions: 0o700])
-        } catch { throw Failure.destination }
-        defer { try? fm.removeItem(at: scratch) }
-
-        let partial = scratch.appendingPathComponent("movie.mp4")
+        let stamp = try SourceIdentity.Stamp(input)
+        PrivateWorkspace.sweep(in: parent)
+        let workspace: PrivateWorkspace
+        do { workspace = try PrivateWorkspace(.conversion, in: parent) }
+        catch { throw Failure.destination }
+        defer { workspace.finish() }
+        let partial = workspace.file
         let encoder = Process()
         encoder.executableURL = ffmpeg
-        encoder.currentDirectoryURL = scratch
+        encoder.currentDirectoryURL = workspace.directory
         encoder.environment = ["PATH": "/usr/bin:/bin"]
         encoder.standardInput = FileHandle.nullDevice
         encoder.standardOutput = FileHandle.nullDevice
@@ -64,7 +63,7 @@ enum WebMImport {
         encoder.arguments = [
             "-nostdin", "-n", "-loglevel", "error", "-xerror", "-abort_on", "empty_output_stream",
             "-protocol_whitelist", "file", "-f", "matroska", "-copyts", "-i", input.path,
-            "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
             "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-bf", "0",
             "-enc_time_base:v", "demux", "-fps_mode:v", "passthrough",
@@ -72,19 +71,30 @@ enum WebMImport {
         ]
         try Task.checkCancellation()
         do { try encoder.run() } catch { throw Failure.unavailable }
-        do {
-            while encoder.isRunning { try await Task.sleep(for: .milliseconds(75)) }
-        } catch {
-            if encoder.isRunning { encoder.terminate() }
-            encoder.waitUntilExit()
-            throw error
+        do { try await ConversionProcess.wait(encoder, output: partial) }
+        catch ConversionProcess.Failure.stalled { throw Failure.conversion }
+        try Task.checkCancellation()
+        guard encoder.terminationStatus == 0 else { throw Failure.conversion }
+        try publish(partial, from: input, stamp: stamp, to: output)
+    }
+
+    /// Publish only a complete, durable, still-owned private output. A late
+    /// cancellation or unwritable volume leaves the destination untouched.
+    static func publish(_ partial: URL, from input: URL, stamp: SourceIdentity.Stamp, to output: URL) throws {
+        try Task.checkCancellation()
+        guard local(input, type: "webm"), local(output, type: "mp4"), local(partial, type: "mp4") else {
+            throw Failure.destination
         }
-        try Task.checkCancellation()
-        guard encoder.terminationStatus == 0,
-              let size = try? partial.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0
+        let fd = open(partial.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw Failure.conversion }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+              info.st_uid == geteuid(), info.st_nlink == 1, fchmod(fd, 0o600) == 0,
+              fsync(fd) == 0, try SourceIdentity.Stamp(descriptor: fd) == SourceIdentity.Stamp(partial)
         else { throw Failure.conversion }
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partial.path)
         try Task.checkCancellation()
+        guard (try? SourceIdentity.Stamp(input)) == stamp else { throw SourceIdentity.Failure.changed }
         // Also reject a path that appeared *during* conversion, including a
         // dangling symbolic link. Never delete or truncate the destination.
         guard renamex_np(partial.path, output.path, UInt32(RENAME_EXCL)) == 0 else {

@@ -1,0 +1,42 @@
+# What Telemio keeps
+
+Get permission before importing, capturing or sharing a conversation. Check who can see the selected window and hear its audio. A shared window can include notifications, names and unrelated captions.
+
+## On this Mac
+
+| Data | Location and lifetime | How to remove it |
+| --- | --- | --- |
+| Selected media and caption files | Read from the location you select. A WebM conversion creates a separate MP4 at your chosen destination. | Manage originals and converted copies in Finder. Deleting a review leaves these files in place. |
+| Live video and audio | The optional instant replay holds up to 15 seconds in memory. Stopping capture clears the replay buffer. Session text and measurements can remain available for review. | Stop capture, then return to sources or quit to close the session. |
+| Recorded analysis | Frame geometry, timestamps and related measurements may spill into a bounded, unlinked temporary file with owner-only access. The file closes with the session or process. | Close the source or quit. |
+| Reviews | By default, plain JSON at ~/Library/Application Support/Telemio/reviews.json. An existing LieToMe/reviews.json under Application Support stays in use until a Telemio archive exists. | Choose **History → Delete review** and confirm. Check both app directories if you used both names. |
+| Saved sequence searches | Opt-in searches store your literal query and filter choices in ~/Library/Application Support/Telemio/searches.json. Quoted terms can reveal sensitive information. | Remove the saved entry in **Sequences**. |
+| Assistant settings | macOS preferences hold provider choice, model, reasoning level, local port, alias and notice state. ChatGPT sign-in credentials use Keychain. | Change settings or sign out in **Ask AI**. Check the sign-out result if remote revocation fails. |
+
+**Reviews and saved searches start unencrypted.** In **Saved reviews → Local history privacy**, choose **Encrypt** independently for each. Check the migrated history, then use **Remove original** if you want to discard the previous plaintext. Until cleanup completes, the original file remains readable. Losing a local Keychain key can make a protected archive unreadable. A missing key or corrupt file is an error. The app does not silently replace an unreadable protected archive with old plaintext.
+
+The review file can include the title, source digest or meeting identifier, notes, playback position, bookmarks, goals, outcome, confirmed actions, owners, dates, feedback and evidence timing. Telemio strips automatic milestone quotes. Transcript and turn digests can link repeated content. Text copied into notes or confirmed fields remains literal. Treat backups and synced folders as additional copies.
+
+## Temporary files and recovery
+
+Local Meetings downloads and temporary PCM audio use private, randomly named work folders under the macOS temporary directory. Review writes use a private staging directory next to the archive. Telemio verifies staged bytes before replacing the prior archive. An interrupted save can leave the previous version intact. If the archive cannot be read, preserve it and restore a known-good backup before continuing.
+
+At desktop startup, Telemio checks the temporary directory and its current and legacy Application Support folders. It removes abandoned work only after validating the directory identity, owner, private permissions, matching lease, released lock and expected payload. Active leases, unexpected contents, links and unmarked folders are left alone. Conversion staging sits next to the selected MP4 so it can be published without overwriting another file. After a crash, that directory is checked when selected again for conversion. Telemio keeps no directory history for recovery. Older unmarked temporary copies and operating-system download caches may remain. Deletion cannot guarantee physical erasure or remove backups.
+
+## Exports, diagnostics and assistants
+
+- A transcript JSON export includes speaker labels, words and times. A snapshot PNG can contain faces, captions and the displayed interface. Share only with permission. Delete exports separately in Finder.
+- Sequence CSV and JSON reports include timing and measurements. [Metrics](metrics.md) reports include aggregate counts, timing and quality. Treat these as sensitive even when they omit names, media, transcript contents and file paths.
+- Command-line paths and queries may appear in shell history. Output redirection, test logs, crash reports and operating-system diagnostics have their own retention. Review logs before publishing. Metrics and preview sessions use a disabled review store unless a test supplies an isolated archive.
+- **Meetings** reads from the configured loopback service. Closing the recording removes its temporary copy. Server originals and server logs remain under that service's control.
+- **Ask AI** sends the approved question, checked captions with labels and times, and any included signal or goal context to the selected provider. Check the preview before each request. Local inference uses the selected loopback server. ChatGPT requests leave the Mac. Signing out or closing a session cannot recall data already transmitted. Review the server or provider's logging and retention settings separately.
+
+## Reviewed reactions
+
+A saved recording review can include your accepted or dismissed wording, manual topics, one-turn links, timestamps and sampled track geometry. These live in an encrypted local participant store protected by a separate Keychain key. The review references a specific saved version. Graph lookup data is disposable. No original audio, video or automatic transcript text goes into the participant store. A topic or label you enter may itself contain sensitive information.
+
+The dialogue walkthrough uses generated voices, names and captions. An optional additional source segment contains the chosen real media. Keep any such output private unless everyone concerned agrees to sharing. The optional local follow-up JSON can contain owners, action text and dates. Exported files stay separate from archive protection.
+
+## Track inspector
+
+The track inspector keeps a bounded index of timestamps, chart values and movement references in memory. The index contains no images, voice samples or names. A recording close-up uses the same player as the main stage. Live graph data expires after at most 30 seconds and is cleared on stop. The active index closes when the source changes. An explicitly saved recording review may keep encrypted graph data for reopening. An explicitly exported focused snapshot includes the visible participants, captions and signals. Treat it like a frame from the original recording.

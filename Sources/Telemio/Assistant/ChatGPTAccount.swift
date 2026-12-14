@@ -36,6 +36,12 @@ struct AccountBook: Codable {
     var active = ""
     var current: ChatGPTAccount? { accounts.first { $0.id == active } }
 
+    func connected(_ id: String) throws -> ChatGPTAccount {
+        guard !id.isEmpty, let selected = accounts.first(where: { $0.id == id }),
+              selected.tokens != nil else { throw AssistantError.expired }
+        return selected
+    }
+
     private static var key: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          // Keep the original service name so upgrades can use the existing login.
@@ -81,6 +87,18 @@ struct AccountBook: Codable {
 actor ChatGPTAccess {
     static let shared = ChatGPTAccess()
     private var busy = false
+    private let loadBook: @Sendable () throws -> AccountBook
+    private let persistBook: @Sendable (AccountBook) throws -> Void
+    private let revoke: @Sendable (String, String) async -> Bool
+
+    init(load: @escaping @Sendable () throws -> AccountBook = { try AccountBook.load() },
+         persist: @escaping @Sendable (AccountBook) throws -> Void = { try $0.save() },
+         revoke: @escaping @Sendable (String, String) async -> Bool = { await ChatGPTAccess.revokeRemote(id: $0, refresh: $1) }) {
+        loadBook = load
+        persistBook = persist
+        self.revoke = revoke
+    }
+
     private let endpoint = URL(string: LoginAttempt.issuer + "/api/accounts/oauth/token")!
 
     struct Profile: Identifiable {
@@ -89,7 +107,7 @@ actor ChatGPTAccess {
     }
 
     func profiles() throws -> ([Profile], String) {
-        let book = try AccountBook.load()
+        let book = try loadBook()
         return (book.accounts.map { Profile(id: $0.id, label: $0.label, connected: $0.tokens != nil) }, book.active)
     }
 
@@ -97,8 +115,8 @@ actor ChatGPTAccess {
         guard !busy else { throw AssistantError.login }
         busy = true
         defer { busy = false }
-        var book = try AccountBook.load()
-        try book.save()
+        var book = try loadBook()
+        try persistBook(book)
         let previous = book.accounts.first { $0.id == id }
         if id != nil && previous == nil { throw AssistantError.login }
         let attempt = LoginAttempt(hostID: book.host, existing: previous)
@@ -113,16 +131,17 @@ actor ChatGPTAccess {
         let claims = try OpenAIIdentity.verify(tokens.idToken, client: grant.id, nonce: attempt.nonce, keys: keys)
         try Task.checkCancellation()
         try book.replace(ChatGPTAccount(id: grant.id, subject: claims.sub, email: claims.email ?? "", tokens: tokens))
-        try book.save()
+        try persistBook(book)
     }
 
     func access(id: String) async throws -> String {
+        try Task.checkCancellation()
         guard !busy else { throw AssistantError.login }
         busy = true
         defer { busy = false }
-        var book = try AccountBook.load()
-        guard var account = book.accounts.first(where: { $0.id == id }),
-              var tokens = account.tokens else { throw AssistantError.expired }
+        var book = try loadBook()
+        var account = try book.connected(id)
+        guard var tokens = account.tokens else { throw AssistantError.expired }
         if tokens.expiry.timeIntervalSinceNow < 90 {
             let post = AIHTTP.form(endpoint, ["client_id": id, "grant_type": "refresh_token",
                                                "refresh_token": tokens.refresh, "resource": LoginAttempt.resource])
@@ -130,10 +149,10 @@ actor ChatGPTAccess {
             tokens = try reply.validated(previous: tokens)
             account.tokens = tokens
             try book.replace(account)
-            try book.save()
+            try persistBook(book)
         } else if book.active != id {
             book.active = id
-            try book.save()
+            try persistBook(book)
         }
         return tokens.access
     }
@@ -142,9 +161,17 @@ actor ChatGPTAccess {
         guard !busy else { throw AssistantError.login }
         busy = true
         defer { busy = false }
-        var book = try AccountBook.load()
+        var book = try loadBook()
         guard let index = book.accounts.firstIndex(where: { $0.id == id }),
               let refresh = book.accounts[index].tokens?.refresh else { throw AssistantError.expired }
+        // Commit local sign-out before waiting for a remote service. A failed
+        // Keychain write leaves the session explicit and does not start I/O.
+        book.accounts[index].tokens = nil
+        try persistBook(book)
+        return await revoke(id, refresh)
+    }
+
+    static func revokeRemote(id: String, refresh: String) async -> Bool {
         struct Discovery: Decodable { let issuer: String; let revocation_endpoint: URL }
         let discovery = URL(string: LoginAttempt.issuer + "/.well-known/openid-configuration")!
         var revoked = false
@@ -161,8 +188,6 @@ actor ChatGPTAccess {
                 break
             } catch { if Task.isCancelled { break } }
         }
-        book.accounts[index].tokens = nil
-        try book.save()
         return revoked
     }
 }

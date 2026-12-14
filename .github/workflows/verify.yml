@@ -12,36 +12,83 @@ permissions:
 jobs:
   verify:
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 90
+    env:
+      TELEMIO_OFFLINE: "1"
+      CARGO_NET_OFFLINE: "true"
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Check Apple Silicon, Xcode, Rust and FFmpeg
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
+          . ./scripts/toolchain.sh
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
-          xcrun swift --version
+          /usr/bin/xcrun --sdk macosx --show-sdk-version
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            /usr/bin/xcrun python3 -B scripts/release.py tag "$GITHUB_REF_NAME"
+          fi
           cargo --version
           if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
           ffmpeg -version
+          ffprobe -version
+      - name: Check release inventory and offline fixture tests
+        run: |
+          set -euo pipefail
+          /usr/bin/xcrun python3 -B -c 'from scripts.release import source_files, Path; print(len(source_files(Path("."))), "release files")'
+          /usr/bin/xcrun python3 -B -m unittest discover -s Tools -p 'test_replay_demo.py'
+          /usr/bin/xcrun python3 -B -m unittest discover -s scripts -p 'test_release.py'
       - name: Test and build
         run: |
           set -euo pipefail
           ./scripts/check.sh
           ./scripts/build.sh
           ./scripts/check-timing.sh
-      - name: Rebuild packaged sources and verify the release
+          ./scripts/check-metrics.sh
+          ./scripts/check-transcripts.sh
+          ./scripts/run-scenarios
+          ./scripts/ui-journey.sh --model
+          ./scripts/ui-journey.sh --scenario
+          ./scripts/run-hardware --instructions
+      - name: Measure Swift and Rust coverage separately
+        run: |
+          set -euo pipefail
+          ./scripts/coverage.sh
+          rustup component add llvm-tools-preview
+          ./scripts/rust-coverage.sh
+      - name: Measure changed Swift and Rust coverage
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          for lang in swift rust; do
+            /usr/bin/xcrun python3 -B scripts/changed_coverage.py "$BASE" --language "$lang" --output ".build/coverage/$lang-changed.json"
+            cat ".build/coverage/$lang-changed.json"
+          done
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: coverage
+          overwrite: true
+          path: .build/coverage/*.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Repack deterministically and run extracted offline journeys and available demo tools
         run: |
           set -euo pipefail
           ./scripts/package.sh
           ./scripts/check-package.sh
           cd dist
-          shasum -a 256 Telemio-Mac.zip > Telemio-Mac.zip.sha256
-          shasum -a 256 -c Telemio-Mac.zip.sha256
+          shasum -a 256 -c Telemio-Mac.zip.sha256 Telemio-Source.zip.sha256
       - uses: actions/upload-artifact@v6
         with:
           name: verified-mac
@@ -49,6 +96,8 @@ jobs:
           path: |
             dist/Telemio-Mac.zip
             dist/Telemio-Mac.zip.sha256
+            dist/Telemio-Source.zip
+            dist/Telemio-Source.zip.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -68,9 +117,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum --check Telemio-Mac.zip.sha256
+          sha256sum --check Telemio-Mac.zip.sha256 Telemio-Source.zip.sha256
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$GITHUB_REF_NAME" Telemio-Mac.zip Telemio-Mac.zip.sha256 \
+          gh release create "$GITHUB_REF_NAME" Telemio-Mac.zip Telemio-Mac.zip.sha256 Telemio-Source.zip Telemio-Source.zip.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
             --title "Telemio $GITHUB_REF_NAME" \
-            --notes "Apple Silicon · macOS 14 or newer · GPLv3 only. This automated alpha is ad hoc signed and has no Apple notarization. If macOS blocks the app, build from source. The attached SHA-256 file covers the verified Mac ZIP."
+            --notes "Apple Silicon · macOS 14 or newer · GPLv3 only. This automated alpha is ad hoc signed and has no Apple notarization. If macOS blocks the app, build from source. Each ZIP has a separate SHA-256 file."

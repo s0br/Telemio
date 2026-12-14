@@ -12,6 +12,7 @@ enum HUDMetric: CaseIterable {
     }
 
     func value(_ sample: FaceSample) -> Double? {
+        guard sample.quality.isFinite, sample.quality >= 0.5 else { return nil }
         let reading: Double? = switch self {
         case .brow: sample.brow
         case .eye: sample.eye
@@ -35,6 +36,8 @@ enum HUDStyle {
     static let aqua = Color(red: 0.06, green: 0.94, blue: 0.89)
     static let gold = Color(red: 1, green: 0.84, blue: 0.24)
     static let mint = Color(red: 0.37, green: 0.98, blue: 0.71)
+    static let reviewed = Color(red: 0.83, green: 0.77, blue: 1)
+    static let tagBackground = Color(red: 0.12, green: 0.105, blue: 0.18)
     static let panel = Color(red: 0.062, green: 0.085, blue: 0.094)
     static let secondary = Color.white.opacity(0.69)
 }
@@ -131,6 +134,14 @@ enum HUDSignal: Equatable {
         }
     }
 
+    var tint: Color {
+        switch self {
+        case .centerX, .calibrated(.mouth): HUDStyle.gold
+        case .width, .calibrated(.brow): HUDStyle.aqua
+        case .calibrated(.eye): HUDStyle.mint
+        }
+    }
+
     func value(_ face: FaceSample) -> Double? {
         switch self {
         case .calibrated(let metric): return metric.value(face)
@@ -173,74 +184,110 @@ struct FaceHUD: View {
     let selected: Int?
     let showDetails: Bool
     var bottomInset: CGFloat = 0
+    var protected: [CGRect] = []
+    var reviewedCue: HUDReviewTag? = nil
+    @State private var layout = HUDLayout()
 
     var body: some View {
         Canvas { context, size in
             guard let frame, size.width > 24, size.height > 24 else { return }
-            let bounds = CGRect(origin: .zero, size: size).insetBy(dx: 6, dy: 6)
-            var space = bounds
-            space.size.height = max(0, bounds.height - max(0, bottomInset))
+            let space = CGRect(x: 0, y: 0, width: size.width, height: max(0, size.height - bottomInset))
+            context.clip(to: Path(space))
+            for zone in protected { context.clip(to: Path(zone), options: .inverse) }
             let scale = CGAffineTransform(scaleX: size.width, y: size.height)
-            let faces = frame.faces.sorted { $0.id == selected && $1.id != selected }
-            let boxes = faces.map { $0.box.applying(scale).intersection(bounds) }
-            var obstacles = boxes.filter { !$0.isEmpty }
+            let recent = history.filter { $0.sourceEpoch == frame.sourceEpoch && $0.time <= frame.time }
+            let items = layout.layout(frame: frame, history: recent, size: size, selected: selected,
+                                      details: showDetails, bottomInset: bottomInset, protected: protected, reviewedCue: reviewedCue)
+            var obstacles = items.map(\.box) + items.compactMap(\.panel) + items.compactMap(\.badge) + protected
+            obstacles.append(contentsOf: items.compactMap(\.review))
             if showDetails {
                 for pose in frame.poses where (0...0.201).contains(frame.time - pose.time) {
-                    skeleton(context, pose: pose, scale: scale, bounds: space, obstacles: &obstacles)
+                    skeleton(context, pose: pose, scale: scale, bounds: space.insetBy(dx: 6, dy: 6), obstacles: &obstacles)
                 }
             }
-            for (face, box) in zip(faces, boxes) where !box.isEmpty {
+            var leaders = context
+            var mask = Path()
+            for obstacle in obstacles { mask.addRect(obstacle) }
+            leaders.clip(to: mask, options: .inverse)
+            let hasFocus = items.contains { $0.face.id == selected }
+            for item in items {
+                let face = item.face, box = item.box, rows = item.rows
                 let focused = face.id == selected
-                reticle(context, box: box, focused: focused)
-                if showDetails { landmarks(context, face: face, scale: scale, box: box, prominent: focused || faces.count == 1) }
-                guard box.intersects(space) else { continue }
-                let limit = showDetails && box.width >= 34 ? (focused ? 3 : 2) : 0
-                let width = min(228, max(150, size.width * 0.13, min(size.width * 0.165, box.width * 1.35)))
-                let rows = limit == 0 ? [] : Array(HUDSignal.channels(face, history: history, now: frame.time)
-                    .filter { $0.value(face) != nil }.prefix(limit))
-                let compact = CGSize(width: 138, height: 25)
-                let options = rows.isEmpty ? [compact] : [
-                    CGSize(width: width, height: width * 0.268 * CGFloat(rows.count) + 7),
-                    CGSize(width: 138, height: 36 * CGFloat(rows.count) + 6),
-                    compact
-                ]
-                guard let rect = options.lazy.compactMap({
-                    HUDPlacement.panel(near: box, size: $0, bounds: space, obstacles: obstacles)
-                }).first else {
-                    smallID(context, box: box, face: face)
-                    continue
+                var layer = context
+                if hasFocus && !focused { layer.opacity = 0.70 }
+                reticle(layer, box: box, focused: focused)
+                if showDetails && (focused || selected == nil || items.count == 1) {
+                    landmarks(context, face: face, scale: scale, box: box, prominent: focused || items.count == 1)
                 }
-                obstacles.append(rect)
-                connector(context, box: box, panel: rect)
+                if let rect = item.review, let reviewedCue {
+                    reviewTag(context, rect: rect, tag: reviewedCue)
+                }
+                guard let rect = item.panel else { continue }
+                if !hasFocus || focused { connector(leaders, box: box, panel: rect) }
                 glass(context, rect: rect, focused: focused)
                 let cue = cueDetails(face)
-                let badgeShown = rect.height > compact.height && badge(context, box: box, face: face, cue: cue,
-                    width: width, bounds: space, obstacles: &obstacles)
-                if rect.height == compact.height {
-                    let text = Text("#\(face.id)  ").bold().foregroundColor(HUDStyle.aqua) + Text(cue.text).foregroundColor(.white)
-                    context.draw(text.font(.system(size: 11, weight: .medium)), at: CGPoint(x: rect.midX, y: rect.midY))
+                var content = context
+                content.clip(to: Path(rect))
+                if rows.isEmpty {
+                    drawLabel(content, face: face, cue: cue, rect: rect)
                 } else {
-                    if !badgeShown { smallID(context, box: box, face: face) }
-                    let height = (rect.height - 6) / CGFloat(rows.count)
-                    let pad = max(8, rect.width * 0.065)
+                    var chart = rect
+                    if let pill = item.badge {
+                        badge(context, rect: pill, face: face, cue: cue)
+                    } else {
+                        drawLabel(content, face: face, cue: cue, rect: rect.divided(atDistance: 16, from: .minYEdge).slice)
+                        chart = rect.divided(atDistance: 16, from: .minYEdge).remainder
+                    }
+                    let height = (chart.height - 6) / CGFloat(rows.count)
+                    let pad = max(8, chart.width * 0.065)
                     for (index, signal) in rows.enumerated() {
-                        let row = CGRect(x: rect.minX + pad, y: rect.minY + 3 + height * CGFloat(index),
-                                         width: rect.width - pad * 2, height: height)
-                        metricRow(context, rect: row, signal: signal, face: face, now: frame.time, first: index == 0)
+                        let row = CGRect(x: chart.minX + pad, y: chart.minY + 3 + height * CGFloat(index),
+                                         width: chart.width - pad * 2, height: height)
+                        metricRow(content, rect: row, signal: signal, face: face, history: recent, now: frame.time, first: index == 0)
                     }
                 }
             }
         }.allowsHitTesting(false)
         .accessibilityLabel("Face tracking")
-        .accessibilityValue(frame?.faces.map { "Track \($0.id), " + cueDetails($0).text }.joined(separator: ". ") ?? "No tracks")
+        .accessibilityValue(spokenDescription)
+        .transaction { $0.disablesAnimations = true }
     }
 
-    private func smallID(_ context: GraphicsContext, box: CGRect, face: FaceSample) {
-        guard box.width >= 19, box.height >= 15 else { return }
-        let tag = CGRect(x: box.minX, y: box.minY, width: min(38, box.width), height: 15)
-        context.fill(Path(roundedRect: tag, cornerRadius: 4), with: .color(.black.opacity(0.72)))
-        context.draw(Text("#\(face.id)").font(.system(size: 9, weight: .semibold)).foregroundColor(HUDStyle.aqua),
-                     at: CGPoint(x: tag.midX, y: tag.midY))
+    var spokenDescription: String {
+        guard let frame, !frame.faces.isEmpty else { return "No tracks" }
+        return frame.faces.map { face in
+            let focused = selected == face.id
+            var parts = ["Track \(face.id)" + (focused ? ", selected" : ""), cueDetails(face).text]
+            if focused, showDetails {
+                for metric in HUDMetric.allCases {
+                    if let value = metric.value(face) {
+                        parts.append(metric.name + " " + HUDMetric.percent(value))
+                    }
+                }
+            }
+            if focused, let reviewedCue, reviewedCue.applies(to: frame, selected: selected) {
+                parts.append(reviewedCue.spoken)
+            }
+            return parts.joined(separator: ", ")
+        }.joined(separator: ". ")
+    }
+
+    private func reviewTag(_ context: GraphicsContext, rect: CGRect, tag: HUDReviewTag) {
+        let shape = Path(roundedRect: rect, cornerRadius: 5)
+        context.fill(shape, with: .color(HUDStyle.tagBackground))
+        context.stroke(shape, with: .color(HUDStyle.reviewed.opacity(0.66)), lineWidth: 1)
+        let text = (Text("Reviewed · ").foregroundColor(HUDStyle.reviewed)
+                    + Text(tag.label.title).bold().foregroundColor(.white))
+        context.draw(text.font(.system(size: 11, weight: .medium)), at: CGPoint(x: rect.midX, y: rect.midY))
+    }
+
+    private func drawLabel(_ context: GraphicsContext, face: FaceSample, cue: Cue, rect: CGRect) {
+        let identifier = Text("#\(face.id)").bold().foregroundColor(HUDStyle.aqua)
+        let full = identifier + Text("  " + cue.text).foregroundColor(cue.tint)
+        let font = Font.system(size: 11, weight: .medium)
+        let width = context.resolve(full.font(font)).measure(in: CGSize(width: 512, height: 24)).width
+        let text = width <= rect.width - 8 ? full : identifier
+        context.draw(text.font(font), at: CGPoint(x: rect.midX, y: rect.midY))
     }
 
     private struct Cue {
@@ -255,7 +302,7 @@ struct FaceHUD: View {
 
     private func cueDetails(_ face: FaceSample) -> Cue {
         if HUDSignal.boxOnly(face) { return Cue("Box only", Color(red: 0.48, green: 0.82, blue: 1)) }
-        if face.quality < 0.5 { return Cue("Low signal", HUDStyle.gold) }
+        if !face.quality.isFinite || face.quality < 0.5 { return Cue("Low signal", HUDStyle.gold) }
         let ranked = HUDMetric.ranked(face)
         guard let (metric, value) = ranked.first else { return Cue("Calibrating") }
         if !showDetails { return Cue("\(metric.shortName) \(HUDMetric.percent(value))") }
@@ -278,24 +325,18 @@ struct FaceHUD: View {
         return Cue("Near baseline")
     }
 
-    private func badge(_ context: GraphicsContext, box: CGRect, face: FaceSample, cue: Cue, width: CGFloat,
-                       bounds: CGRect, obstacles: inout [CGRect]) -> Bool {
-        let pointSize = min(15, max(11, width * 0.07))
+    private func badge(_ context: GraphicsContext, rect: CGRect, face: FaceSample, cue: Cue) {
         let tint = cue.tint
-        let track = Text("Track \(face.id)").font(.system(size: pointSize, weight: .semibold)).foregroundColor(.white)
-        let info = Text(cue.text).font(.system(size: pointSize, weight: .medium)).foregroundColor(tint)
-        let a = context.resolve(track).measure(in: bounds.size)
-        let b = context.resolve(info).measure(in: bounds.size)
-        let size = CGSize(width: a.width + b.width + 36, height: pointSize * 2)
-        guard let rect = HUDPlacement.badge(near: box, size: size, bounds: bounds, obstacles: obstacles) else { return false }
-        obstacles.append(rect)
-        let shape = Path(roundedRect: rect, cornerRadius: size.height / 2)
-        context.fill(shape, with: .color(.black.opacity(0.69)))
+        let shape = Path(roundedRect: rect, cornerRadius: rect.height / 2)
+        context.fill(shape, with: .color(.black.opacity(0.91)))
         context.stroke(shape, with: .color(tint.opacity(0.82)), lineWidth: 1)
-        context.hudDot(CGPoint(x: rect.minX + 11, y: rect.midY), pointSize * 0.19, tint)
-        context.draw(track, at: CGPoint(x: rect.minX + 18, y: rect.midY), anchor: .leading)
-        context.draw(info, at: CGPoint(x: rect.maxX - 10, y: rect.midY), anchor: .trailing)
-        return true
+        let label = (Text("Track \(face.id)  ").bold().foregroundColor(.white) +
+                     Text(cue.text).foregroundColor(tint)).font(.system(size: 11, weight: .medium))
+        if context.resolve(label).measure(in: CGSize(width: 512, height: 24)).width <= rect.width - 14 {
+            context.draw(label, at: CGPoint(x: rect.midX, y: rect.midY))
+        } else {
+            drawLabel(context, face: face, cue: cue, rect: rect)
+        }
     }
 
     private func glass(_ context: GraphicsContext, rect: CGRect, focused: Bool) {
@@ -304,7 +345,7 @@ struct FaceHUD: View {
         context.fill(Path(roundedRect: rect.offsetBy(dx: 0, dy: 2), cornerRadius: radius),
                      with: .color(.black.opacity(0.12)))
         context.fill(shape, with: .linearGradient(
-            Gradient(colors: [Color(white: 0.12).opacity(0.83), HUDStyle.panel.opacity(0.73), .black.opacity(0.8)]),
+            Gradient(colors: [Color(white: 0.12).opacity(0.95), HUDStyle.panel.opacity(0.94), .black.opacity(0.92)]),
             startPoint: rect.origin, endPoint: CGPoint(x: rect.maxX, y: rect.maxY)))
         if focused { context.stroke(shape, with: .color(HUDStyle.aqua.opacity(0.24)), lineWidth: 4) }
         context.stroke(shape, with: .color(focused ? HUDStyle.aqua : .white.opacity(0.48)), lineWidth: 1)
@@ -318,24 +359,13 @@ struct FaceHUD: View {
         let tint = HUDStyle.aqua
         let radius = min(1.55, max(0.72, box.width * 0.009))
         if box.width >= 60 && !points.isEmpty {
-            let cap = box.width * 0.30
+            let connectivity = layout.mesh(for: face.id, points: points, width: box.width)
             var mesh = Path()
-            for (i, p) in points.enumerated() {
-                var candidates: [(index: Int, d: CGFloat)] = []
-                for j in points.indices where i != j {
-                    let dx = points[j].x - p.x, dy = points[j].y - p.y
-                    let d = dx * dx + dy * dy
-                    guard d > 1 && d < cap * cap else { continue }
-                    let k = candidates.firstIndex { $0.d > d } ?? candidates.count
-                    if k < 3 {
-                        candidates.insert((j, d), at: k)
-                        if candidates.count > 3 { candidates.removeLast() }
-                    }
-                }
-                for near in candidates where near.index > i {
-                    mesh.move(to: p)
-                    mesh.addLine(to: points[near.index])
-                }
+            for (a, b) in connectivity.edges {
+                let p = points[a], q = points[b]
+                guard hypot(p.x - q.x, p.y - q.y) <= box.width * 0.30 else { continue }
+                mesh.move(to: p)
+                mesh.addLine(to: q)
             }
             context.stroke(mesh, with: .color(tint.opacity(prominent ? 0.45 : 0.27)), lineWidth: 0.58)
         }
@@ -402,9 +432,9 @@ struct FaceHUD: View {
     }
 
     private func metricRow(_ context: GraphicsContext, rect: CGRect, signal: HUDSignal, face: FaceSample,
-                           now: Double, first: Bool) {
+                           history: [AnalysisFrame], now: Double, first: Bool) {
         guard let value = signal.value(face) else { return }
-        let color = first ? HUDStyle.gold : HUDStyle.aqua
+        let color = signal.tint
         let font = min(17, max(11, rect.width * 0.088))
         if !first { context.hudLine(rect.origin, CGPoint(x: rect.maxX, y: rect.minY), .white.opacity(0.23)) }
         let center = rect.minY + rect.height * 0.25

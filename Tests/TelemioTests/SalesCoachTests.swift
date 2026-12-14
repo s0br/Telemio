@@ -156,7 +156,7 @@ final class SalesCoachTests: XCTestCase {
         func review(_ index: Int) -> Review {
             let won = index.isMultiple(of: 2)
             let date = Date(timeIntervalSince1970: Double(index))
-            var row = Review(sourceID: "clip-\(index)", title: "Clip", updatedAt: date,
+            var row = Review(sourceID: "file:v2:" + SourceIdentity.digest("clip-\(index)"), title: "Clip", updatedAt: date,
                              milestones: won ? [budget, decision] : [decision, budget])
             row.salesOutcome = won ? .won : .lost
             return row

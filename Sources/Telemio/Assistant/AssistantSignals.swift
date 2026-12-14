@@ -5,7 +5,7 @@ import Foundation
 struct AssistantSignals: Sendable {
     struct Row: Identifiable, Sendable {
         let id: Int
-        let time: Double
+        let time, end: Double
         let text: String
     }
     let text: String
@@ -36,9 +36,12 @@ struct AssistantSignals: Sendable {
             // trust an arbitrary timestamp in the model's response.
             guard entry.hasPrefix("["), let divider = entry.firstIndex(of: "–"),
                   let time = Double(entry[entry.index(after: entry.startIndex)..<divider]),
-                  time.isFinite, time >= lower - 0.001, time <= cutoff + 0.001 else { continue }
+                  let marker = entry.range(of: " s] ", range: divider..<entry.endIndex),
+                  let end = Double(entry[entry.index(after: divider)..<marker.lowerBound]),
+                  time.isFinite, end.isFinite, time >= lower - 0.001, end >= time,
+                  end <= cutoff + 0.001 else { continue }
             let id = rows.count + 1
-            rows.append(Row(id: id, time: min(time, cutoff), text: "[S\(id)] " + entry))
+            rows.append(Row(id: id, time: min(max(time, lower), cutoff), end: min(max(end, lower), cutoff), text: "[S\(id)] " + entry))
         }
         guard !rows.isEmpty else { return nil }
         let text = ([header] + rows.map(\.text)).joined(separator: "\n")

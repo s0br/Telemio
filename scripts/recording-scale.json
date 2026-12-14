@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "id": "hd24",
+      "fixture": "hd24",
+      "required": true,
+      "timeout": 240,
+      "seek": [
+        [
+          0.5,
+          0.5,
+          0
+        ]
+      ],
+      "expect": {
+        "frames": 24,
+        "peakFaces": 0,
+        "lastPTS": 0.9583333333333334
+      }
+    },
+    {
+      "id": "rotated25",
+      "fixture": "rotated25",
+      "required": true,
+      "timeout": 240,
+      "seek": [
+        [
+          0.48,
+          0.48,
+          0
+        ]
+      ],
+      "expect": {
+        "frames": 25,
+        "peakFaces": 0,
+        "lastPTS": 0.96
+      }
+    },
+    {
+      "id": "fullhd30",
+      "fixture": "fullhd30",
+      "required": true,
+      "timeout": 240,
+      "seek": [
+        [
+          0.5,
+          0.5,
+          0
+        ]
+      ],
+      "expect": {
+        "frames": 30,
+        "peakFaces": 0,
+        "lastPTS": 0.9666666666666667
+      }
+    },
+    {
+      "id": "hd60",
+      "fixture": "hd60",
+      "required": true,
+      "timeout": 240,
+      "seek": [
+        [
+          0.5,
+          0.5,
+          0
+        ]
+      ],
+      "expect": {
+        "frames": 60,
+        "peakFaces": 0,
+        "lastPTS": 0.9833333333333333
+      }
+    },
+    {
+      "id": "hour-clock",
+      "fixture": "soak",
+      "required": true,
+      "timeout": 1200,
+      "seek": [
+        [
+          3599.9,
+          3599.9,
+          3598.9
+        ],
+        [
+          0.0,
+          0,
+          0
+        ],
+        [
+          1723.37,
+          1723.3,
+          1722.3
+        ],
+        [
+          607.2,
+          607.2,
+          606.2
+        ],
+        [
+          9.0,
+          9,
+          8
+        ]
+      ],
+      "expect": {
+        "frames": 36000,
+        "lastPTS": 3599.9,
+        "peakFaces": 0,
+        "maxPeakGrowthBytes": 134217728
+      }
+    }
+  ]
+}

@@ -1,6 +1,22 @@
 //! Serial, per-source motion estimator. All time constants are in video seconds.
 use std::slice;
 
+// Keep the C contract in scripts/check-abi.c synchronized on ABI changes.
+macro_rules! abi_layout {
+    ($name:ty, $size:expr, $($field:ident = $offset:expr),+) => {
+        const _: () = {
+            assert!(std::mem::size_of::<$name>() == $size);
+            assert!(std::mem::align_of::<$name>() == 8);
+            $(assert!(std::mem::offset_of!($name, $field) == $offset);)+
+        };
+    };
+}
+
+#[no_mangle]
+pub extern "C" fn telemio_abi_version() -> u32 {
+    1
+}
+
 mod assignment;
 mod shoulder;
 #[cfg(test)]
@@ -8,6 +24,30 @@ mod tests;
 mod voice;
 
 const MAX_FACES: usize = 32;
+const _: () = assert!(MAX_FACES == 32);
+abi_layout!(
+    Detection,
+    64,
+    x = 0,
+    y = 8,
+    width = 16,
+    height = 24,
+    quality = 32,
+    brow = 40,
+    eye = 48,
+    mouth = 56
+);
+abi_layout!(Reading, 24, percent = 0, onset = 8, peak = 16);
+abi_layout!(Sample, 80, id = 0, brow = 8, eye = 32, mouth = 56);
+abi_layout!(
+    EventTiming,
+    32,
+    onset = 0,
+    confirmation = 8,
+    peak_time = 16,
+    peak = 24
+);
+
 const MAX_TRACKS: usize = 2 * MAX_FACES;
 const RETENTION: f64 = 0.85;
 const MAX_GAP: f64 = 0.4;
@@ -79,10 +119,20 @@ pub struct Sample {
     mouth: Reading,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct EventTiming {
+    onset: f64,
+    confirmation: f64,
+    peak_time: f64,
+    peak: f64,
+}
+
 #[derive(Default)]
 struct Excursion {
     onset: f64,
     peak: f64,
+    peak_time: f64,
     emitted: bool,
 }
 
@@ -97,6 +147,7 @@ struct Channel {
     threshold: f64,
     excursion: Option<Excursion>,
     next_event: f64,
+    timing: Option<EventTiming>,
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -158,16 +209,19 @@ impl Channel {
             self.excursion = Some(Excursion {
                 onset: time,
                 peak: delta,
+                peak_time: time,
                 emitted: false,
             });
         }
         if let Some(active) = &mut self.excursion {
             if delta.abs() > active.peak.abs() {
                 active.peak = delta;
+                active.peak_time = time;
             }
             if !active.emitted && time - active.onset >= CONFIRM {
                 out.onset = active.onset;
                 out.peak = active.peak;
+                self.timing = Some(active.timing(time));
                 active.emitted = true;
                 self.next_event = time + COOLDOWN;
             }
@@ -198,12 +252,15 @@ impl Channel {
 #[derive(Default)]
 struct Opening {
     active: Option<Excursion>,
+    ramp_onset: Option<f64>,
     event: Option<Reading>,
+    timing: Option<EventTiming>,
 }
 
 impl Opening {
     fn missing(&mut self) {
         self.event = None;
+        self.ramp_onset = None;
         if self.active.as_ref().is_some_and(|x| !x.emitted) {
             self.active = None;
         }
@@ -224,17 +281,33 @@ impl Opening {
         let threshold = noise.max(80.);
         if face.mouth < 0.12 || delta < 0.7 * threshold {
             self.active = None;
-        } else if self.active.is_none() && face.mouth >= 0.16 && delta >= threshold {
-            self.active = Some(Excursion {
-                onset: time,
-                peak: delta,
-                emitted: false,
-            });
+            self.ramp_onset = None;
+        } else if self.active.is_none() {
+            if let Some(onset) = self.ramp_onset {
+                if time - onset > 0.35 {
+                    self.ramp_onset = None;
+                }
+            }
+            if face.mouth >= 0.16 && delta >= threshold {
+                let onset = self.ramp_onset.take().unwrap_or(time);
+                self.active = Some(Excursion {
+                    onset,
+                    peak: delta,
+                    peak_time: time,
+                    emitted: false,
+                });
+            } else if self.ramp_onset.is_none() {
+                self.ramp_onset = Some(time);
+            }
         }
         if let Some(active) = &mut self.active {
-            active.peak = active.peak.max(delta);
+            if delta > active.peak {
+                active.peak = delta;
+                active.peak_time = time;
+            }
             if !active.emitted && time >= active.onset + OPENING_HOLD {
                 active.emitted = true;
+                self.timing = Some(active.timing(time));
                 self.event = Some(Reading {
                     percent: delta,
                     onset: active.onset,
@@ -248,7 +321,10 @@ impl Opening {
 struct Track {
     id: u64,
     bounds: Detection,
+    ref_size: (f64, f64),
+    observations: u32,
     seen: f64,
+    last_reliable: Option<f64>,
     velocity: (f64, f64),
     channels: [Channel; 3],
     opening: Opening,
@@ -257,19 +333,56 @@ struct Track {
 impl Track {
     fn observe(&mut self, time: f64, d: Detection) -> Sample {
         let dt = time - self.seen;
-        if dt > MAX_GAP {
+        let good = (0.5..=1.).contains(&d.quality);
+        // Continuous weak geometry may keep its spatial ID. Recalibrate
+        // all measures before accepting fresh movement on that track.
+        if self.last_reliable.is_some_and(|t| time - t > MAX_GAP + 1e-9) {
+            self.channels = Default::default();
+            self.opening = Opening::default();
+            self.last_reliable = None;
+        }
+        if good {
+            self.last_reliable = Some(time);
+        }
+        if dt > MAX_GAP + 1e-9 {
+            // Geometry can survive until RETENTION, but a long absence
+            // invalidates every calibration and pending facial movement.
+            self.channels = Default::default();
+            self.opening = Opening::default();
             self.velocity = (0., 0.);
+            self.observations = 0;
+            if good {
+                self.ref_size = (d.width, d.height);
+            }
         } else if dt >= 0.005 {
             let (x, y) = self.bounds.center();
             let (nx, ny) = d.center();
-            // Smooth velocity estimates and limit extrapolation after a dropout.
-            let alpha = dt / (0.065 + dt);
-            self.velocity.0 += alpha * ((nx - x) / dt - self.velocity.0);
-            self.velocity.1 += alpha * ((ny - y) / dt - self.velocity.1);
+            let w = (d.width + self.bounds.width) * 0.5;
+            let h = (d.height + self.bounds.height) * 0.5;
+            let max_vx = 12. * w;
+            let max_vy = 12. * h;
+            let raw_vx = ((nx - x) / dt).clamp(-max_vx, max_vx);
+            let raw_vy = ((ny - y) / dt).clamp(-max_vy, max_vy);
+            // Smooth velocity estimates; initialize quickly on the second clean
+            // observation and damp updates during low-quality partial occlusions.
+            let alpha = if !good {
+                (dt / (0.065 + dt)) * 0.25
+            } else if self.observations == 1 {
+                0.75
+            } else {
+                dt / (0.065 + dt)
+            };
+            self.velocity.0 += alpha * (raw_vx - self.velocity.0);
+            self.velocity.1 += alpha * (raw_vy - self.velocity.1);
+            if good {
+                let size_alpha = dt / (0.20 + dt);
+                self.ref_size.0 += size_alpha * (d.width - self.ref_size.0);
+                self.ref_size.1 += size_alpha * (d.height - self.ref_size.1);
+            }
         }
+        self.observations = self.observations.saturating_add(1);
         self.bounds = d;
         self.seen = time;
-        let good = (0.5..=1.).contains(&d.quality);
         let valid = |v| if good { v } else { f64::NAN };
         let mouth = self.channels[2].observe(time, valid(d.mouth), 0.10, 22.);
         self.opening
@@ -295,9 +408,9 @@ impl Engine {
         if !time.is_finite() || time < 0. || self.last_time.is_some_and(|last| time <= last) {
             return false;
         }
-        self.last_time = Some(time);
         self.tracks.retain(|t| time - t.seen <= RETENTION);
-        let matches = assignment::match_boxes(&self.tracks, input, time);
+        let matches = assignment::match_boxes(&self.tracks, input, time, self.last_time);
+        self.last_time = Some(time);
         for (i, &d) in input.iter().enumerate() {
             if !d.valid_box() {
                 output[i] = Sample::default();
@@ -308,7 +421,10 @@ impl Engine {
                 self.tracks.push(Track {
                     id: self.next_id,
                     bounds: d,
+                    ref_size: (d.width, d.height),
+                    observations: 0,
                     seen: time,
+                    last_reliable: None,
                     velocity: (0., 0.),
                     channels: Default::default(),
                     opening: Opening::default(),
@@ -333,6 +449,47 @@ impl Engine {
         }
         true
     }
+}
+
+impl Excursion {
+    fn timing(&self, confirmation: f64) -> EventTiming {
+        EventTiming {
+            onset: self.onset,
+            confirmation,
+            peak_time: self.peak_time,
+            peak: self.peak,
+        }
+    }
+}
+
+/// Optional timing sidecar for the current source frame. The original Reading
+/// and Sample layouts stay unchanged for existing callers.
+///
+/// # Safety
+/// Provide an exclusively owned live engine and a distinct writable output.
+#[no_mangle]
+pub unsafe extern "C" fn telemio_event_timing(
+    engine: *const Engine,
+    id: u64,
+    channel: u32,
+    output: *mut EventTiming,
+) -> bool {
+    let (Some(engine), Some(output)) = (engine.as_ref(), output.as_mut()) else {
+        return false;
+    };
+    let Some(track) = engine.tracks.iter().find(|t| t.id == id) else {
+        return false;
+    };
+    let timing = match channel {
+        0..=2 => track.channels[channel as usize].timing,
+        3 => track.opening.timing,
+        _ => None,
+    };
+    let Some(timing) = timing.filter(|t| Some(t.confirmation) == engine.last_time) else {
+        return false;
+    };
+    *output = timing;
+    true
 }
 
 /// Query the confirmation in the latest processed frame without enlarging the
@@ -383,6 +540,17 @@ pub unsafe extern "C" fn telemio_destroy(engine: *mut Engine) {
 pub unsafe extern "C" fn telemio_reset_tracks(engine: *mut Engine) {
     if let Some(engine) = engine.as_mut() {
         engine.tracks.clear();
+    }
+}
+
+/// Forget the replaced tile, preserving the clock, ID counter, and all other tracks.
+///
+/// # Safety
+/// The caller exclusively owns the live handle for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn telemio_retire_track(engine: *mut Engine, id: u64) {
+    if let Some(engine) = engine.as_mut() {
+        engine.tracks.retain(|t| t.id != id);
     }
 }
 

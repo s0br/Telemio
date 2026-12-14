@@ -21,7 +21,14 @@ struct AssistantPanel: View {
     @State private var excluded = Set<Int>()
     @State private var range = 120
     @State private var question = "What did we agree to, and which questions are still open?"
-    @State private var approved = false
+    @State private var wording = false
+    @State private var topic = ""
+    @State private var suggestions: [AssistantWording]?
+    @State private var accepted = Set<String>()
+    @State private var previewed: AssistantApproval?
+    @State private var sourceChanged = false
+    @State private var approved: AssistantApproval?
+    @State private var previewing = false
     @State private var answer = ""
     @State private var sent: AssistantExcerpt?
     @State private var message = ""
@@ -37,11 +44,15 @@ struct AssistantPanel: View {
     private let voice: [VoicePoint]
     private let milestones: [Milestone]
     private let live: Bool
+    private let revision: UUID?
+    private let onAccept: ((AssistantWording, UUID) -> Bool)?
 
     init(lines: [TranscriptLine], time: Double, allowLogin: Bool = true,
          canSeek: Bool = true, onSeek: @escaping (Double) -> Void,
          events: [MotionEvent] = [], voice: [VoicePoint] = [], milestones: [Milestone] = [],
-         live: Bool = false) {
+         live: Bool = false, revision: UUID? = nil, onAccept: ((AssistantWording, UUID) -> Bool)? = nil) {
+        self.revision = revision
+        self.onAccept = onAccept
         self.events = events
         self.voice = voice
         self.milestones = milestones
@@ -58,21 +69,67 @@ struct AssistantPanel: View {
     private var model: AssistantModel? { models.first { $0.id == modelID } }
     private var busy: Bool { operation != nil }
 
+    /// The preview, consent checkbox and dispatch all resolve the same selection.
+    struct Selection {
+        let excerpt: AssistantExcerpt
+        let excluded: Set<Int>
+        let cutoff: Double
+        let signals: AssistantSignals?
+        let question: String
+        let destination: AssistantApproval.Destination?
+        var topic: String? = nil
+
+        var selected: AssistantExcerpt {
+            AssistantExcerpt(excerpt.lines.indices.filter { !excluded.contains($0) }.map { excerpt.lines[$0] },
+                             through: cutoff, seconds: 0)
+        }
+
+        var draft: AssistantApproval? {
+            guard let destination else { return nil }
+            return try? AssistantApproval(selected, signals: signals, question: question, destination: destination, topic: topic)
+        }
+
+        func canSend(approved: AssistantApproval?, busy: Bool) -> Bool {
+            !busy && approved?.matches(draft) == true
+        }
+
+        func canSend(previewed: AssistantApproval?, approved: AssistantApproval?, busy: Bool) -> Bool {
+            previewed?.matches(approved) == true && canSend(approved: approved, busy: busy)
+        }
+
+        var label: String {
+            var parts: [String] = []
+            let count = excerpt.lines.count - excluded.count
+            if count > 0 { parts.append("\(count) " + (count == 1 ? "line" : "lines")) }
+            if let signals { parts.append("\(signals.rows.count) signals") }
+            return parts.isEmpty ? "selection" : parts.joined(separator: " + ")
+        }
+
+        static func resolve(local: Bool, port: String, alias: String, profile: ChatGPTAccess.Profile?,
+                            model: AssistantModel?, effort: String) -> AssistantApproval.Destination? {
+            if local {
+                guard let target = try? LocalModel(port: port, model: alias) else { return nil }
+                return .local(target)
+            }
+            guard let model, let profile, profile.connected else { return nil }
+            return .chatGPT(account: profile.id, model: model, effort: effort)
+        }
+    }
+
     private var lineCount: Int { excerpt.lines.count - excluded.count }
-    private var selectedSignals: AssistantSignals? { includeSignals ? signals : nil }
-    private var destinationReady: Bool {
-        local ? (try? LocalModel(port: port, model: alias)) != nil : model != nil && profile?.connected == true
+    private var destination: AssistantApproval.Destination? {
+        Selection.resolve(local: local, port: port, alias: alias, profile: profile, model: model, effort: effort)
     }
+    private var selection: Selection {
+        Selection(excerpt: excerpt, excluded: excluded, cutoff: cutoff, signals: !wording && includeSignals ? signals : nil,
+                  question: question, destination: destination, topic: wording ? topic : nil)
+    }
+    private var destinationReady: Bool { destination != nil }
     private var canSend: Bool {
-        approved && !busy && destinationReady && (lineCount > 0 || selectedSignals != nil)
-            && !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && question.utf8.count <= 4096
+        !sourceChanged && selection.canSend(previewed: previewed, approved: approved, busy: busy)
     }
-    private var selectionLabel: String {
-        var parts: [String] = []
-        if lineCount > 0 { parts.append("\(lineCount) " + (lineCount == 1 ? "line" : "lines")) }
-        if let selectedSignals { parts.append("\(selectedSignals.rows.count) signals") }
-        return parts.isEmpty ? "selection" : parts.joined(separator: " + ")
-    }
+    private var draft: AssistantApproval? { sourceChanged ? nil : selection.draft }
+    private var selectionLabel: String { selection.label }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -93,7 +150,7 @@ struct AssistantPanel: View {
                     Text(activity).font(.callout)
                     Button("Cancel", action: stop)
                 }
-                Button("Close") { stop(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Close") { stop(); dismiss() }.accessibilityIdentifier("assistant.close").keyboardShortcut(.cancelAction)
             }
             Group {
                 if local { localControls } else { accountControls }
@@ -108,19 +165,11 @@ struct AssistantPanel: View {
                 responseView
             }
             Divider()
-            TextField("Ask about the selected evidence", text: $question, axis: .vertical)
-                .lineLimit(1...3).textFieldStyle(.roundedBorder).disabled(busy)
-                .onChange(of: question) { _, _ in approved = false }
-            HStack {
-                Toggle(local ? "I have permission to send this selection to my local server."
-                             : "I have permission to share this selection with OpenAI.", isOn: $approved)
-                    .toggleStyle(.checkbox).disabled(busy || (lineCount == 0 && selectedSignals == nil))
-                Spacer()
-                Button("Send \(selectionLabel) to " + (local ? "127.0.0.1" : "OpenAI"), action: ask)
-                    .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!canSend)
-            }
-            Text("Only your question, checked captions with labels and times, and any explicitly included signal preview are sent. Audio and video stay on this Mac."
-                 + (local ? "" : " ChatGPT may use plan credits."))
+            promptEditor
+            requestControls
+            Text((wording ? "Preview first. Only the topic and checked captions with labels and times are shared. Accept each annotation separately." :
+                  "Preview first. Only your question, checked captions with labels and times, and any included signals are shared.")
+                 + " Media stays on this Mac." + (local ? "" : " ChatGPT may use plan credits."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(20).frame(width: 864, height: 610).background(HUDStyle.panel).tint(HUDStyle.aqua)
@@ -128,11 +177,74 @@ struct AssistantPanel: View {
             guard !local else { return }
             do { try await loadProfiles() } catch { if !Task.isCancelled { show(error) } }
         }
+        .onChange(of: revision) { _, _ in
+            // Live uses a frozen excerpt. Newly finalized turns do not change
+            // its contents, and acceptance rechecks the cited line and age.
+            if !live {
+                stop()
+                sourceChanged = true
+                previewing = false
+                message = "The transcript changed. Reopen Ask AI to select current turns."
+            }
+        }
         .onDisappear(perform: stop)
         .alert("You’re using your ChatGPT plan", isPresented: $welcome) {
             Button("Got it") { noticeSeen = true }
         } message: {
             Text("Eligible requests use your plan or available credits. Manage app access and limits in ChatGPT settings.")
+        }
+    }
+
+    private var promptEditor: some View {
+        HStack {
+            Picker("Task", selection: $wording) {
+                Text("Question").tag(false)
+                Text("Wording").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 190)
+                .accessibilityIdentifier("assistant.task")
+                .onChange(of: wording) { _, _ in
+                    invalidateSelection()
+                    showSignals = false
+                }
+            if wording {
+                TextField("Topic as it appears in the caption, up to 80 characters", text: $topic)
+                    .accessibilityIdentifier("assistant.topic")
+                    .onChange(of: topic) { _, _ in clearAnswer() }
+            } else {
+                TextField("Ask about the selected evidence", text: $question, axis: .vertical)
+                    .lineLimit(1...3).onChange(of: question) { _, _ in clearAnswer() }
+            }
+        }.textFieldStyle(.roundedBorder).disabled(busy || sourceChanged)
+    }
+
+    private var requestControls: some View {
+        HStack {
+            Toggle(local ? "I have permission to send this selection to my local server."
+                         : "I have permission to share this selection with OpenAI.",
+                   isOn: Binding(get: { approved?.matches(draft) == true }, set: { approved = $0 ? draft : nil }))
+                .toggleStyle(.checkbox).disabled(busy || previewed?.matches(draft) != true)
+                .accessibilityIdentifier("assistant.consent")
+                .help("Preview the exact request first. Changing any field requires a fresh review.")
+            Button("Preview request") { previewing = true }.accessibilityIdentifier("assistant.preview")
+                .disabled(busy || draft == nil)
+                .sheet(isPresented: $previewing) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let current = draft {
+                            Text("POST " + (current.request.url?.absoluteString ?? "")).font(.headline)
+                            if let profile, current.account != nil { Text(verbatim: profile.label) }
+                            Text(verbatim: current.headers).font(.system(.caption, design: .monospaced))
+                            Text("Exact JSON body. Authentication and automatic transport headers are excluded.")
+                            ScrollView {
+                                Text(verbatim: current.preview).accessibilityIdentifier("assistant.payload").font(.system(.caption, design: .monospaced))
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        Button("Done") { previewed = draft; previewing = false }.accessibilityIdentifier("assistant.done").keyboardShortcut(.defaultAction)
+                    }.padding().frame(width: 680, height: 440)
+                }
+            Spacer()
+            Button("Send \(selectionLabel) to " + (local ? "127.0.0.1" : "OpenAI"), action: ask)
+                .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!canSend).accessibilityIdentifier("assistant.send")
         }
     }
 
@@ -184,6 +296,8 @@ struct AssistantPanel: View {
                 }
                 if profile?.connected == true {
                     Button("Sign out") {
+                        clearAnswer()
+                        models = []
                         run("Signing out") {
                             let revoked = try await ChatGPTAccess.shared.signOut(id: account)
                             models = []
@@ -206,11 +320,11 @@ struct AssistantPanel: View {
                         Picker("Model", selection: $modelID) {
                             ForEach(models) { Text($0.display_name).tag($0.id) }
                         }.frame(maxWidth: 300)
-                        .onChange(of: modelID) { _, _ in validateEffort(); approved = false }
+                        .onChange(of: modelID) { _, _ in validateEffort(); clearAnswer() }
                         Picker("Reasoning", selection: $effort) {
                             Text("Model default").tag("")
                             ForEach(model?.efforts ?? [], id: \.self) { Text($0.capitalized).tag($0) }
-                        }.frame(maxWidth: 235).onChange(of: effort) { _, _ in approved = false }
+                        }.frame(maxWidth: 235).onChange(of: effort) { _, _ in clearAnswer() }
                     }
                     Button(models.isEmpty ? "Load available models" : "Refresh models") {
                         run("Loading models") { try await loadModels() }
@@ -238,17 +352,22 @@ struct AssistantPanel: View {
                     if showSignals { prepareSignals() }
                 }
             }
-            Picker("Source", selection: $showSignals) {
-                Text("Captions · \(lineCount)").tag(false)
-                Text(includeSignals ? "Signals included" : "Preview signals").tag(true)
-            }.pickerStyle(.segmented).labelsHidden()
-                .onChange(of: showSignals) { _, value in
-                    if value && signals == nil { prepareSignals() }
-                }
-            if showSignals {
+            if wording {
+                Text("Checked captions · \(lineCount)").font(.callout.weight(.medium))
+            } else {
+                Picker("Source", selection: $showSignals) {
+                    Text("Captions · \(lineCount)").tag(false)
+                    Text(includeSignals ? "Signals included" : "Preview signals").tag(true)
+                }.pickerStyle(.segmented).labelsHidden()
+                    .onChange(of: showSignals) { _, value in
+                        if value && signals == nil { prepareSignals() }
+                    }
+            }
+            if !wording && showSignals {
                 signalPreview
             } else if excerpt.lines.isEmpty {
-                Text("No completed lines here. Choose a longer time range or preview signals without captions.")
+                Text(wording ? "Wording requires completed captions. Try a longer range." :
+                     "No completed lines here. Choose a longer time range or preview signals without captions.")
                     .foregroundStyle(.secondary)
                 Spacer()
             } else {
@@ -302,10 +421,12 @@ struct AssistantPanel: View {
 
     private var responseView: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Meeting review").font(.headline)
+            Text(wording ? "Review expressed wording" : "Meeting review").font(.headline)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if answer.isEmpty {
+                    if wording {
+                        wordingResults
+                    } else if answer.isEmpty {
                         Text("Choose captions, review timed signals or use both. The answer can link back to the exact entries you send.")
                             .foregroundStyle(.secondary)
                         ForEach(["What changed between the first and last proposals?",
@@ -334,6 +455,40 @@ struct AssistantPanel: View {
         }
     }
 
+    @ViewBuilder private var wordingResults: some View {
+        if let suggestions {
+            if suggestions.isEmpty {
+                Text("No matching expression was returned for this topic.").foregroundStyle(.secondary)
+            }
+            ForEach(suggestions) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: item.label.title + " · " + item.topic).font(.headline)
+                    citation("[\(item.id)]  \(Self.clock(item.line.start))  \(item.line.speaker)", at: item.line.start)
+                    Text(verbatim: item.line.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: "Cited words · “\(item.quote)”").foregroundStyle(HUDStyle.aqua)
+                    if accepted.contains(item.id) {
+                        Label("Added to review", systemImage: "checkmark.circle").foregroundStyle(HUDStyle.aqua)
+                    } else {
+                        Button("Accept annotation") {
+                            guard let revision, let onAccept, onAccept(item, revision) else {
+                                message = "This turn changed, expired or already has a review. Nothing was overwritten."
+                                return
+                            }
+                            accepted.insert(item.id)
+                            message = "Annotation added. Undo from the reaction review or save when ready."
+                        }.disabled(busy || sourceChanged || revision == nil || onAccept == nil)
+                        .accessibilityIdentifier("assistant.accept.\(item.id)")
+                    }
+                    Divider()
+                }
+            }
+        } else {
+            Text("Enter a topic using the words in the captions. The model can suggest up to eight self-described expressions. Check each cited turn before accepting.")
+            Text("Wording is about what was said. No signal data is shared in this mode. Nothing is saved automatically.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
     @ViewBuilder private func citation(_ text: String, at time: Double) -> some View {
         let source = Text(verbatim: text).multilineTextAlignment(.leading)
         if canSeek {
@@ -353,7 +508,10 @@ struct AssistantPanel: View {
 
     private func clearAnswer() {
         answer = ""
-        approved = false
+        suggestions = nil
+        accepted.removeAll()
+        previewed = nil
+        approved = nil
         sent = nil
         sentSignals = nil
     }
@@ -370,7 +528,9 @@ struct AssistantPanel: View {
     }
 
     private func loadModels() async throws {
-        let catalog = try await AssistantClient.models(id: account)
+        clearAnswer()
+        models = []
+        let catalog = try await AssistantClient.live.models(id: account)
         try Task.checkCancellation()
         models = catalog
         if !catalog.contains(where: { $0.id == modelID }) { modelID = catalog[0].id }
@@ -384,13 +544,8 @@ struct AssistantPanel: View {
         message = ""
     }
 
-    private func selectedExcerpt() -> AssistantExcerpt {
-        AssistantExcerpt(excerpt.lines.indices.filter { !excluded.contains($0) }.map { excerpt.lines[$0] },
-                         through: cutoff, seconds: 0)
-    }
-
     private func prepareSignals() {
-        let lines = selectedExcerpt().lines
+        let lines = selection.selected.lines
         let complete = excluded.isEmpty && !excerpt.clipped
         let time = cutoff, span = range
         let events = events, voice = voice, milestones = milestones, live = live
@@ -406,38 +561,31 @@ struct AssistantPanel: View {
     }
 
     private func ask() {
-        guard canSend else { return }
-        let source = selectedExcerpt()
-        let context = selectedSignals
-        let useLocal = local, port = port, alias = alias, question = question
-        let chosen = model, effort = effort, account = account
+        guard canSend, let approval = approved else { return }
         clearAnswer()
-        sent = source
-        sentSignals = context
-        run(useLocal ? "Reading locally" : "Asking ChatGPT") {
+        sent = approval.excerpt
+        sentSignals = approval.signals
+        run(approval.account == nil ? "Reading locally" : "Asking ChatGPT") {
             let id = operationID
-            let result: String
-            if useLocal {
-                let client = try LocalModel(port: port, model: alias)
-                result = try await client.ask(source, question: question, signals: context)
-            } else {
-                guard let chosen else { throw AssistantError.context }
-                let request = try source.request(model: chosen, effort: effort, question: question, signals: context)
-                result = try await AssistantClient.ask(id: account, request: request) { part in
-                    Task { @MainActor in
-                        if id == operationID && operation != nil { answer = part }
-                    }
+            let result = try await AssistantClient.live.ask(approval) { part in
+                Task { @MainActor in
+                    if id == operationID, operation != nil, approval.matches(draft) { answer = part }
                 }
             }
             try Task.checkCancellation()
-            if id == operationID { answer = result }
+            guard id == operationID, approval.matches(draft) else { return }
+            if approval.topic != nil { suggestions = try approval.suggestions(result) }
+            else { answer = result }
         }
     }
 
-    private func show(_ error: Error) {
-        if let localFailure = error as? LocalModel.Failure { message = localFailure.localizedDescription }
-        else if local, error as? AssistantError != .context { message = LocalModel.Failure.offline.localizedDescription }
-        else { message = (error as? AssistantError ?? .unavailable).localizedDescription }
+    private func show(_ error: Error) { message = Self.failureMessage(error, local: local) }
+
+    static func failureMessage(_ error: Error, local: Bool) -> String {
+        if let localFailure = error as? LocalModel.Failure { return localFailure.localizedDescription }
+        else if local, error as? AssistantError != .context, error as? AssistantError != .citation,
+                error as? AssistantError != .wording { return LocalModel.Failure.offline.localizedDescription }
+        else { return (error as? AssistantError ?? .unavailable).localizedDescription }
     }
 
     private func run(_ title: String, _ action: @escaping @MainActor () async throws -> Void) {

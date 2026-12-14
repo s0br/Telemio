@@ -3,7 +3,7 @@ import Foundation
 
 /// Core Image's low-accuracy detector works on CPU bitmaps without an IOSurface.
 /// Require a second detection on the horizontally flipped image to reduce false
-/// positives. This provides track locations only. There are no aperture readings.
+/// positives. Track locations and mirrored eye-line estimates only. No aperture readings.
 final class SoftwareFaceBoxes {
     private let detector = CIDetector(ofType: CIDetectorTypeFace,
                                       context: CIContext(options: [.useSoftwareRenderer: true]),
@@ -16,7 +16,9 @@ final class SoftwareFaceBoxes {
         var errorDescription: String? { rawValue }
     }
 
-    func detect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) throws -> [Detection] {
+    enum Pass { case stream, candidates, corroboration }
+
+    func detect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation, pass: Pass = .stream) throws -> [Detection] {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { throw Failure.bitmap }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
@@ -28,10 +30,10 @@ final class SoftwareFaceBoxes {
                                       bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue |
                                           CGImageAlphaInfo.noneSkipFirst.rawValue),
               let image = context.makeImage() else { throw Failure.bitmap }
-        return try detect(image, orientation: orientation, video: true)
+        return try detect(image, orientation: orientation, video: pass == .stream, corroborate: pass == .corroboration)
     }
 
-    func detect(_ image: CGImage, orientation: CGImagePropertyOrientation, video: Bool = false) throws -> [Detection] {
+    func detect(_ image: CGImage, orientation: CGImagePropertyOrientation, video: Bool = false, corroborate: Bool = false) throws -> [Detection] {
         guard let detector else { throw Failure.unavailable }
         let transform = Self.upright(orientation)
         let size = CGSize(width: image.width, height: image.height).applying(transform)
@@ -43,6 +45,7 @@ final class SoftwareFaceBoxes {
 
         // Materialize upright bitmaps with Core Graphics. Deferred CI rendering
         // of a rotated pixel buffer also requires an IOSurface on some systems.
+        var angles: [(CGRect, Double)] = [], reflected: [(CGRect, Double)] = []
         func locate(scale: CGFloat, mirrored: Bool) throws -> [CGRect] {
             let width = max(1, Int((abs(size.width) * scale).rounded()))
             let height = max(1, Int((abs(size.height) * scale).rounded()))
@@ -64,6 +67,12 @@ final class SoftwareFaceBoxes {
                                   y: 1 - b.maxY / CGFloat(height),
                                   width: b.width / CGFloat(width), height: b.height / CGFloat(height))
                     .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                if let face = feature as? CIFaceFeature, face.hasLeftEyePosition, face.hasRightEyePosition,
+                   b.contains(face.leftEyePosition), b.contains(face.rightEyePosition),
+                   let slope = TiltWindow.EyeLine.measure(face.leftEyePosition, face.rightEyePosition, faceWidth: b.width) {
+                    // Core Image uses a bottom-left origin. Undo reflection too.
+                    if mirrored { reflected.append((rect, slope)) } else { angles.append((rect, -slope)) }
+                }
                 return rect.isEmpty ? nil : rect
             }
         }
@@ -71,8 +80,9 @@ final class SoftwareFaceBoxes {
             let candidates = try locate(scale: scale, mirrored: false)
             guard !candidates.isEmpty else { return [] }
             let reverse = try locate(scale: scale, mirrored: true)
-            return Self.confirmed(candidates, by: reverse)
+            return Self.confirmed(candidates, by: reverse, angles: angles, reflected: reflected)
         }
+        if corroborate { return try search(scale: primaryScale * 0.75) }
         var result = try search(scale: primaryScale)
         if result.isEmpty && edge > 480 { result = try search(scale: 480 / edge) }
         guard video else { return result }
@@ -123,7 +133,7 @@ final class SoftwareFaceBoxes {
         }
     }
 
-    static func confirmed(_ boxes: [CGRect], by mirrored: [CGRect]) -> [Detection] {
+    static func confirmed(_ boxes: [CGRect], by mirrored: [CGRect], angles: [(CGRect, Double)] = [], reflected: [(CGRect, Double)] = []) -> [Detection] {
         var remaining = mirrored
         return boxes.compactMap { box in
             guard let index = remaining.firstIndex(where: { other in
@@ -132,8 +142,9 @@ final class SoftwareFaceBoxes {
                 let union = box.width * box.height + other.width * other.height - common
                 return !intersection.isEmpty && common >= 0.55 * union
             }) else { return nil }
-            remaining.remove(at: index)
-            return Detection(box: box, points: [], quality: 0, brow: .nan, eye: .nan, mouth: .nan)
+            let match = remaining.remove(at: index)
+            return Detection(box: box, points: [], quality: 0, brow: .nan, eye: .nan, mouth: .nan,
+                             coarseTilt: TiltWindow.EyeLine(angles.first { $0.0 == box }?.1, reflected.first { $0.0 == match }?.1))
         }
     }
 

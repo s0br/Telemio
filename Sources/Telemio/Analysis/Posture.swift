@@ -11,6 +11,19 @@ struct PostureSample: Codable, Sendable {
     let track: Int?
     let shoulderTilt: Double?
     let joints: [Joint: CGPoint]
+    var context: [SceneContext.Cue]? = nil
+    var isStable: Bool { !(context ?? []).contains(where: \.interrupts) }
+
+    /// A timestamp cached by Vision may appear in several consecutive frames.
+    /// Drop ambiguous, low-quality, stale or mismatched observations immediately.
+    func matchedFace(in frame: AnalysisFrame) -> FaceSample? {
+        guard let id = track, (0...0.201).contains(frame.time - time),
+              let face = frame.faces.first(where: { $0.id == id }),
+              (0.5...1).contains(face.quality), face.box.width > 0, face.box.height > 0,
+              frame.faces.lazy.filter({ $0.id == id }).count == 1,
+              frame.poses.lazy.filter({ $0.track == id }).count == 1 else { return nil }
+        return face
+    }
 
     static let bones: [(Joint, Joint)] = [
         (.leftShoulder, .rightShoulder),
@@ -46,12 +59,25 @@ struct PostureSample: Codable, Sendable {
 
 /// One instance per serial video stream. Never queues or retains a pixel buffer.
 final class PostureDetector {
-    private let request = VNDetectHumanBodyPoseRequest()
+    private var request = VNDetectHumanBodyPoseRequest()
+    private var mayRetryWithoutPreference = false
+    private let scene = SceneContext()
+    private(set) var requests = 0
+    private(set) var failures = 0
+    private(set) var lastVisionCode: Int?
     private var sampledAt = -Double.infinity
     private var cached: [PostureSample] = []
     private var previousFaces: [Int: CGRect] = [:]
 
+    init(preference: FaceDetector.ComputePreference = .automatic) {
+        if let device = FaceDetector.preferredComputeDevice(preference, for: request) {
+            request.setComputeDevice(device, for: .main)
+            mayRetryWithoutPreference = true
+        }
+    }
+
     func reset() {
+        scene.reset()
         sampledAt = -.infinity
         cached = []
         previousFaces = [:]
@@ -70,8 +96,21 @@ final class PostureDetector {
                 size = CGSize(width: width, height: height)
             }
             let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation)
-            do { try handler.perform([request]) }
-            catch { return [] } // A pose failure must not interrupt facial tracking.
+            requests += 1
+            do {
+                do { try handler.perform([request]) }
+                catch {
+                    guard mayRetryWithoutPreference else { throw error }
+                    mayRetryWithoutPreference = false
+                    request = VNDetectHumanBodyPoseRequest()
+                    try VNImageRequestHandler(cvPixelBuffer:buffer,orientation:orientation).perform([request])
+                }
+            } catch {
+                failures += 1
+                let failure = error as NSError
+                if failure.domain == VNErrorDomain { lastVisionCode = failure.code }
+                return []
+            }
             let bodies = (request.results ?? []).compactMap { observation -> Body? in
                 guard let points = try? observation.recognizedPoints(.all) else { return nil }
                 func point(_ name: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
@@ -85,7 +124,8 @@ final class PostureDetector {
                 ]
                 return Body(nose: point(.nose), joints: joints.compactMapValues { $0 })
             }
-            return Self.associate(bodies, faces: faces, at: time, size: size)
+            let poses = Self.associate(bodies, faces: faces, at: time, size: size)
+            return scene.inspect(buffer, orientation: orientation, at: time, faces: faces, poses: poses)
         }
     }
 
@@ -109,7 +149,11 @@ final class PostureDetector {
         }
         let counts = candidates.joined().reduce(into: [Int: Int]()) { $0[$1, default: 0] += 1 }
         return zip(bodies, candidates).compactMap { body, matches in
-            let track = matches.first.flatMap { matches.count == 1 && counts[$0] == 1 ? $0 : nil }
+            let track = matches.first.flatMap { id -> Int? in
+                guard matches.count == 1, counts[id] == 1,
+                      let face = faces.first(where: { $0.id == id }), (0.5...1).contains(face.quality) else { return nil }
+                return id
+            }
             return PostureSample(time: time, track: track, joints: body.joints, size: size)
         }
     }
@@ -119,12 +163,17 @@ final class PostureDetector {
     func sample(at time: Double, faces: [FaceSample], measure: () -> [PostureSample]) -> [PostureSample] {
         guard time.isFinite, time >= 0 else { return [] }
         if time >= sampledAt && time - sampledAt < 0.2 - 1e-8 {
-            if previousFaces.count != faces.count || faces.contains(where: { face in
-                guard let old = previousFaces[face.id] else { return true }
+            let stable = Set(faces.compactMap { face -> Int? in
+                guard let old = previousFaces[face.id], (0.5...1).contains(face.quality) else { return nil }
                 let overlap = old.intersection(face.box)
-                return overlap.width * overlap.height < 0.5 * max(old.width * old.height, face.box.width * face.box.height)
-            }) {
-                cached = []
+                guard overlap.width * overlap.height >= 0.5 * max(old.width * old.height, face.box.width * face.box.height)
+                    else { return nil }
+                return face.id
+            })
+            let changed = stable.count != previousFaces.count || stable.count != faces.count
+            cached.removeAll { pose in
+                guard let track = pose.track else { return changed }
+                return !stable.contains(track)
             }
             return cached
         }

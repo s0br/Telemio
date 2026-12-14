@@ -1,0 +1,244 @@
+import SwiftUI
+
+extension ReplayMoment.Kind {
+    var color: Color {
+        switch self {
+        case .coaching: HUDStyle.aqua
+        case .movement, .tilt: HUDStyle.aqua
+        case .posture: HUDStyle.mint
+        case .pause: Color(red: 1, green: 0.76, blue: 0.39)
+        case .note, .wording: HUDStyle.reviewed
+        }
+    }
+    var label: String {
+        switch self {
+        case .coaching: "Coaching"
+        case .movement, .tilt: "Facial movement"
+        case .posture: "Posture"
+        case .pause: "Meeting audio"
+        case .note: "Reviewer note"
+        case .wording: "Transcript"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .coaching: "bubble.left.and.text.bubble.right"
+        case .movement, .tilt: "face.smiling"
+        case .posture: "figure.seated.side"
+        case .pause: "waveform"
+        case .note: "bookmark.fill"
+        case .wording: "quote.opening"
+        }
+    }
+}
+
+struct ReplayRail: View {
+    @ObservedObject var s: Session
+    let preview: Bool
+    @State private var showWords = false
+    private var coaching: Bool { s.options.timeline == .coach }
+    private var moments: [ReplayMoment] {
+        s.mode == .live ? Array(s.timelineMoments.suffix(6).reversed()) : s.timelineMoments
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let pick = s.pendingPick {
+                VStack(alignment:.leading,spacing:8) {
+                    HStack {
+                        Text("Selected frame").font(.headline)
+                        Spacer()
+                        Button { s.discardPick() } label: { Image(systemName:"xmark") }.accessibilityLabel("Close frame")
+                    }
+                    Image(decorative:pick.image,scale:1).resizable().scaledToFit().frame(maxWidth:.infinity,maxHeight:145)
+                    Text(HUDTime.precise(pick.time) + " · Awaiting track match").font(.caption.monospacedDigit())
+                        .foregroundStyle(HUDStyle.gold)
+                }.padding(16)
+            } else if let id = s.selected {
+                HStack {
+                    Label("Pinned  ·  Person \(id)", systemImage: "pin.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Button { s.inspectTrack(nil) } label: {
+                        Image(systemName: "xmark").frame(width: 26,height: 26)
+                    }.deskControl("track.clear","Unpin participant")
+                }.padding(.horizontal,18).frame(height:48)
+                if s.mode == .recording {
+                    ParticipantDetail(session: s, face: s.pinnedFace).padding(.horizontal,16)
+                } else if s.mode == .live {
+                    LiveParticipantCrop(session: s, track: id).padding(.horizontal,16)
+                }
+                Divider().padding(.top,12)
+            }
+            HStack {
+                Text(showWords ? "Reactions" : coaching ? "Sales coach" : "Observations")
+                    .font(.system(size: 20,weight: .semibold))
+                if !showWords {
+                    Button {
+                        s.options.timeline = coaching ? .observations : .coach
+                    } label: { Image(systemName:"arrow.left.arrow.right.circle").foregroundStyle(HUDStyle.secondary) }
+                    .deskControl("timeline.switch",coaching ? "Show observations" : "Show sales coach")
+                    .help(coaching ? "Switch to observations" : "Switch to sales coach")
+                }
+                Spacer()
+                if !preview {
+                    Button { showWords.toggle() } label: {
+                        Image(systemName: showWords ? "list.bullet" : "quote.bubble")
+                    }.deskControl("review.wording",showWords ? "Return to timeline" : "Review reactions")
+                }
+            }.padding(.horizontal,18).frame(height:54)
+            if (s.mode == .recording || coaching) && !showWords {
+                if coaching && s.lines.isEmpty {
+                    VStack(alignment:.leading,spacing:8) {
+                        Text(s.mode == .recording ? "Add the conversation" : "Waiting for words").font(.headline)
+                        Text(s.mode == .recording ? "Use captions to review pricing, objections and next steps." :
+                             "Coaching uses finalized captions or notes you enter.")
+                            .font(.callout).foregroundStyle(HUDStyle.secondary)
+                        if s.mode == .recording && !preview {
+                            Button(s.transcribing ? "Transcribing…" : "Transcribe on Mac",action:s.transcribe)
+                                .disabled(s.transcribing || s.audioTrackCount == 0 || s.duration <= 0)
+                            Button("Import captions…") { s.captions() }
+                        }
+                    }.padding(17).foregroundStyle(HUDStyle.aqua)
+                } else if moments.isEmpty {
+                    Text(coaching ? "No coaching moments found yet. Mark a point to revisit it." :
+                        "No observations yet. Click a face to follow it or press B to bookmark this point.")
+                        .font(.callout).foregroundStyle(HUDStyle.secondary).padding(18)
+                }
+                if preview {
+                    VStack(alignment:.leading,spacing:0) {
+                        ForEach(moments.prefix(4)) { card($0) }
+                    }.clipped()
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:0) {
+                            ForEach(moments) { card($0) }
+                        }
+                    }
+                }
+
+            } else {
+                ScrollView {
+                    ReactionLane(s: s, track: s.selected, preview: preview).padding(16)
+                    if let track = s.selected { BodyReviewPanel(s: s, track: track).padding(16) }
+                }
+            }
+            Spacer(minLength:0)
+            Divider()
+            if s.mode == .recording {
+                Label(s.loop.isActive && !s.loop.repeating ? "Playing selected range" : "Replay includes surrounding context",
+                      systemImage: "play.rectangle")
+                    .font(.system(size:12,weight:.medium)).foregroundStyle(HUDStyle.secondary).padding(16)
+            }
+        }.buttonStyle(.plain).frame(maxHeight:.infinity,alignment:.topLeading)
+            .background(HUDStyle.panel)
+    }
+
+    private func card(_ cue: ReplayMoment) -> some View {
+        let active = s.replayFocus == cue.id && s.loop.isActive &&
+            s.loop.start == cue.replayRange(in:s.duration)?.lowerBound && s.loop.end == cue.replayRange(in:s.duration)?.upperBound
+        let accent = cue.kind.color
+        let range = cue.replayRange(in:s.duration)
+        let pressed = preview && s.previewPress == cue.id
+        return Button { s.replay(cue) } label: {
+            VStack(alignment:.leading,spacing:9) {
+                HStack {
+                    Label(cue.source ?? cue.kind.label,systemImage:cue.kind.icon)
+                    Spacer()
+                    Text(HUDTime.precise(cue.start)).monospacedDigit()
+                }.font(.system(size:13,weight:.semibold)).foregroundStyle(accent)
+                Text(cue.title).font(.system(size:19,weight:.semibold)).lineLimit(2).fixedSize(horizontal:false,vertical:true)
+                Text(cue.detail).font(.system(size:14)).foregroundStyle(Color.white.opacity(0.78))
+                    .lineSpacing(2).lineLimit(4).fixedSize(horizontal:false,vertical:true)
+                if coaching, let suggestion = cue.suggestion {
+                    Text(suggestion).font(.system(size:14,weight:.medium)).foregroundStyle(HUDStyle.aqua)
+                        .lineLimit(4).fixedSize(horizontal:false,vertical:true)
+                }
+                if !cue.context.isEmpty {
+                    Text(cue.context.joined(separator:"  ·  ")).foregroundStyle(HUDStyle.secondary)
+                        .font(.system(size:12)).fixedSize(horizontal:false,vertical:true)
+                }
+                if s.mode == .recording {
+                HStack(spacing:10) {
+                    Label(active ? "Replaying" : "Replay", systemImage:active ? "speaker.wave.2.fill" : "play.fill")
+                        .font(.system(size:13,weight:.bold)).foregroundStyle(.black)
+                        .padding(.horizontal,13).frame(height:32).background(accent,in:Capsule())
+                        .overlay(alignment:.bottomTrailing) {
+                            if pressed {
+                                Image(systemName:"hand.point.up.left.fill").font(.system(size:26))
+                                    .foregroundStyle(.white).shadow(color:.black,radius:2).offset(x:13,y:12)
+                            }
+                        }
+                    if let range {
+                        Text(HUDTime.clock(range.lowerBound) + " – " + HUDTime.clock(range.upperBound))
+                            .font(.system(size:12,weight:.medium)).monospacedDigit().foregroundStyle(HUDStyle.secondary)
+                    }
+                }.padding(.top,4)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,18).padding(.vertical,16)
+                .background(accent.opacity(active || pressed ? 0.12 : 0.025))
+                .overlay(alignment:.leading) { Rectangle().fill(accent.opacity(active || pressed ? 1 : 0.36)).frame(width:3) }
+                .overlay(alignment:.top) { Rectangle().fill(.white.opacity(0.08)).frame(height:1) }.contentShape(Rectangle())
+        }.buttonStyle(.plain).allowsHitTesting(s.mode == .recording).accessibilityIdentifier("moment.replay." + cue.id)
+            .accessibilityLabel((s.mode == .recording ? "Replay " : "") + cue.title + " at " + HUDTime.precise(cue.start) + ". " + cue.detail + " " + (cue.suggestion ?? ""))
+            .help(cue.traceDetail ?? (s.mode == .recording ? "Play once with up to 2.5 seconds on either side" : "From live captions"))
+    }
+}
+
+struct MomentRuler: View {
+    @ObservedObject var s: Session
+    @State private var plot = TimelineAudioCache()
+
+    var body: some View {
+        let duration = max(s.duration,0.001)
+        let time = s.time, moments = s.timelineMoments
+        let loop = s.loop, points = s.voice.points
+        return VStack(spacing:0) {
+            HStack {
+                Text("Timeline").font(.system(size:14,weight:.semibold))
+                if !moments.isEmpty { Text("\(moments.count) " + (moments.count == 1 ? "moment" : "moments")).foregroundStyle(HUDStyle.secondary) }
+                Spacer()
+                if loop.isActive {
+                    Text(loop.rangeDescription).monospacedDigit().foregroundStyle(HUDStyle.aqua)
+                }
+            }.font(.system(size:12)).frame(height:30)
+            GeometryReader { geo in
+                let width = max(1,geo.size.width)
+                Canvas { ctx, size in
+                    func x(_ t:Double) -> CGFloat { min(1,max(0,t/duration))*width }
+                    let rect = CGRect(x:0,y:19,width:width,height:31)
+                    if let start = loop.start, let end = loop.end, loop.isActive {
+                        ctx.fill(Path(CGRect(x:x(start),y:0,width:x(end)-x(start),height:51)),with:.color(HUDStyle.aqua.opacity(0.10)))
+                    }
+                    let levels = plot.plot(points,duration:duration,rect:rect).levels
+                    ctx.fill(levels,with:.color(.white.opacity(0.33)))
+                    ctx.drawLayer { layer in
+                        layer.clip(to: Path(CGRect(x:0,y:0,width:x(time),height:51)))
+                        layer.fill(levels,with:.color(HUDStyle.aqua.opacity(0.78)))
+                    }
+                    for moment in moments {
+                        let a = x(moment.start), b = x(moment.end)
+                        let c = moment.kind.color
+                        ctx.fill(Path(roundedRect:CGRect(x:a,y:6,width:max(3,b-a),height:6),cornerRadius:3),with:.color(c))
+                        ctx.fill(Path(ellipseIn:CGRect(x:a-4,y:5,width:8,height:8)),with:.color(c))
+                    }
+                    for n in 0...6 {
+                        let t = duration * Double(n)/6
+                        ctx.draw(Text(HUDTime.clock(t)).font(.system(size:11,design:.monospaced)).foregroundColor(HUDStyle.secondary),
+                                 at:CGPoint(x:x(t),y:62),anchor:n == 0 ? .leading : n == 6 ? .trailing : .center)
+                    }
+                    ctx.fill(Path(CGRect(x:x(time)-1,y:0,width:2,height:52)),with:.color(.white))
+                    ctx.fill(Path(ellipseIn:CGRect(x:x(time)-4,y:0,width:8,height:8)),with:.color(.white))
+                }.contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance:0).onChanged { event in
+                        let t = HUDTime.seconds(x:event.location.x,width:width,duration:s.duration)
+                        if s.playing { s.pause() }
+                        s.seek(t)
+                    })
+                    .accessibilityLabel("Recording timeline")
+                    .accessibilityValue(HUDTime.precise(time))
+                    .accessibilityAdjustableAction { direction in s.seek(time + (direction == .increment ? 1 : -1)) }
+            }.frame(height:71)
+        }.padding(.horizontal,12).padding(.vertical,5).background(Color.white.opacity(0.035),in:RoundedRectangle(cornerRadius:10))
+    }
+}

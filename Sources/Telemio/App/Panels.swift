@@ -1,18 +1,18 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DeskPanel: View {
   @ObservedObject var s: Session
   let choice: DeskSheet
   @State private var pending: Review?
+  @State private var linking: Review?
   @State private var consent = false
   @State private var capturePose = false
   @State private var wantsReplay = false
-  @State private var editingLine: Int?
-  @State private var speaker = ""
-  @State private var words = ""
 
   private var title: String {
     switch choice {
+    case .settings: "Settings"
     case .sources: "Open from Meetings"
     case .live: "Choose a window"
     case .transcript: "Transcript"
@@ -29,7 +29,7 @@ struct DeskPanel: View {
         Text(title).font(.title2.weight(.semibold))
         Spacer()
         if s.busy { ProgressView().controlSize(.small) }
-        Button("Close", action: s.dismiss).keyboardShortcut(.cancelAction)
+        Button("Close", action: s.dismiss).accessibilityIdentifier("panel.close").keyboardShortcut(.cancelAction)
       }
       Divider()
       if !s.message.isEmpty {
@@ -37,11 +37,12 @@ struct DeskPanel: View {
           horizontal: false, vertical: true)
       }
       switch choice {
+      case .settings: ReviewSettings(s:s)
       case .sources: sources
       case .live: windowPicker
       case .compare: comparison
       case .notebook: GoalNotebook(s: s)
-      case .transcript: transcript
+      case .transcript: TranscriptEditor(s: s)
       case .history: history
       case .assistant, .moments, .replay, .voices, .sequences: EmptyView()
       }
@@ -55,6 +56,32 @@ struct DeskPanel: View {
           if let pending { s.deleteReview(pending.id) }
         }
       }
+      .confirmationDialog(
+        "Link the older review for \(linking?.title ?? "") to \(s.title)?",
+        isPresented: Binding(get: { linking != nil }, set: { if !$0 { linking = nil } })
+      ) {
+        Button("I verified this is the same recording") {
+          if let linking { s.linkConfirmed(linking) }
+        }
+      } message: {
+        Text("Older reviews cannot verify the original media. Check the recording before linking. This replaces its old reference.")
+      }
+  }
+
+  private func chooseRecording(_ review: Review) {
+    let panel = NSOpenPanel()
+    panel.title = "Locate the original recording"
+    panel.message = "Choose the movie and optionally its original timed transcript. Telemio will check the file contents."
+    panel.allowsMultipleSelection = true
+    let captions = ["vtt", "srt", "json"]
+    panel.allowedContentTypes = [.movie] + captions.compactMap { UTType(filenameExtension: $0) }
+    guard panel.runModal() == .OK else { return }
+    let media = panel.urls.filter { !captions.contains($0.pathExtension.lowercased()) }
+    guard media.count == 1, panel.urls.count <= 2, let file = media.first else {
+      s.message = "Choose one movie and at most one timed transcript."
+      return
+    }
+    s.reopen(review, file: file, captions: panel.urls.first { $0 != file })
   }
 
   private var sources: some View {
@@ -140,72 +167,6 @@ struct DeskPanel: View {
     }
   }
 
-  @ViewBuilder private var transcript: some View {
-    if (s.mode == .recording || s.liveEnded) && editingLine == nil {
-      HStack {
-        Text("Export captions to keep edits after you close this session.").font(.callout)
-        Spacer()
-        Button("Export JSON…", action: s.exportTranscript)
-      }
-    }
-    if let index = editingLine, s.lines.indices.contains(index) {
-      VStack(alignment: .leading, spacing: 9) {
-        Text("Correct caption at " + HUDTime.clock(s.lines[index].start)).font(.headline)
-        TextField("Speaker name (optional)", text: $speaker)
-        TextField("Caption", text: $words, axis: .vertical).lineLimit(1...5)
-        HStack {
-          Text("Export after applying to save edits").foregroundStyle(.secondary)
-          Spacer()
-          Button("Cancel") { editingLine = nil }
-          Button("Apply") {
-            s.setCaption(at: index, speaker: speaker, text: words)
-            editingLine = nil
-          }.disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        }
-      }
-    }
-    ScrollViewReader { reader in
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 1) {
-          ForEach(s.lines.indices, id: \.self) { i in
-            let line = s.lines[i]
-            HStack {
-            Button {
-              s.pause()
-              s.seek(line.start)
-              s.dismiss()
-            } label: {
-              HStack(alignment: .top) {
-                Text(HUDTime.clock(line.start)).monospacedDigit().foregroundStyle(HUDStyle.aqua)
-                VStack(alignment: .leading, spacing: 3) {
-                  if !line.speaker.isEmpty { Text(line.speaker).fontWeight(.semibold) }
-                  Text(line.text).foregroundStyle(.white.opacity(0.85)).multilineTextAlignment(
-                    .leading)
-                }
-                Spacer()
-              }.padding(10).contentShape(Rectangle())
-                .background(s.caption == line ? HUDStyle.aqua.opacity(0.1) : Color.clear)
-            }.buttonStyle(.plain)
-            if s.mode == .recording || s.liveEnded {
-              Button {
-                editingLine = i
-                speaker = line.speaker
-                words = line.text
-              } label: { Image(systemName: "pencil") }
-              .help("Correct text or assign speaker")
-            }
-            }.id(i)
-          }
-        }
-      }.frame(height: 420)
-        .onAppear {
-          if let i = s.lines.lastIndex(where: { $0.start <= s.time }) {
-            reader.scrollTo(i, anchor: .center)
-          }
-        }
-    }
-  }
-
   private var comparison: some View {
     HStack(spacing: 12) {
       ForEach(s.compareTimes.indices, id: \.self) { i in
@@ -233,12 +194,15 @@ struct DeskPanel: View {
 
   private var history: some View {
     Group {
+      if s.reviewToEdit == nil {
+        ArchivePrivacyControls(store: s.reviewArchive, updated: { s.reloadHistory() })
+      }
       if s.goalsEnabled && s.reviewToEdit == nil {
         Text("OUTCOMES  /  DISTINCT MEETINGS").font(.caption.bold()).tracking(1).foregroundStyle(HUDStyle.aqua)
         ScrollView {
-          Text(s.goalReport + "\n" + s.learning).font(.callout).fixedSize(horizontal: false, vertical: true)
+          Text(s.goalReport + "\n\nNEXT-STEP AGREEMENT\n" + s.learning).font(.callout).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-        }.frame(height: 114)
+        }.frame(height: 148)
       }
       if let saved = s.reviewToEdit {
         ReviewEditor(s: s, review: saved).id(saved.id)
@@ -248,12 +212,15 @@ struct DeskPanel: View {
             VStack(alignment: .leading, spacing: 5) {
               Text(review.title).font(.headline)
               Text(HUDTime.clock(review.lastPlayed)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-              if s.goalsEnabled && !review.goal.isEmpty {
+              if s.goalsEnabled && (!review.goal.isEmpty || !review.steps.isEmpty || review.salesOutcome != .unknown) {
                 Text(review.goal + "  ·  " + review.salesOutcome.rawValue)
                 if let deal = review.commitment {
                   Text([deal.stage.rawValue, deal.action, deal.owner, deal.deadline].filter { !$0.isEmpty }.joined(separator: "  ·  "))
                     .foregroundStyle(HUDStyle.aqua).lineLimit(2)
                 }
+                Text("\(review.steps.count) actions  ·  Follow-up \(review.followUpStatus.rawValue.lowercased())")
+                  .font(.callout)
+                if review.hasConflicts { Text("Conflicting evidence").foregroundStyle(HUDStyle.gold) }
                 Text(review.agreed.map { $0 ? "Agreed" : "No next step" } ?? "Unreviewed")
                   .font(.callout).foregroundStyle(.secondary)
               }
@@ -264,13 +231,24 @@ struct DeskPanel: View {
               if !review.notes.isEmpty { Text(review.notes).textSelection(.enabled) }
             }
             Spacer()
+            if s.mode != .live {
+              if review.id.hasPrefix("file:v2:") {
+                Button("Locate…") { chooseRecording(review) }
+              } else if SourceIdentity.remoteID(review.id) != nil {
+                Button("Reopen") { s.reopen(review) }
+              } else if s.canRelink(review) {
+                Button("Link…") { linking = review }
+              } else if !review.id.hasPrefix("live:") {
+                Text("Open original to link").font(.caption).foregroundStyle(.secondary)
+              }
+            }
             Button("Edit") { s.reviewToEdit = review }
             Button(role: .destructive) {
               pending = review
             } label: {
               Image(systemName: "trash")
             }
-          }.padding(.vertical, 6)
+          }.padding(.vertical, 6).buttonStyle(.borderless).disabled(s.busy)
         }.frame(height: 290).overlay {
           if s.history.isEmpty { Text("No saved reviews").foregroundStyle(.secondary) }
         }
@@ -284,21 +262,70 @@ private struct ReviewEditor: View {
   @ObservedObject var s: Session
   @State var review: Review
 
+  private var attached: Bool { s.mode == .recording && s.activeReview?.id == review.id }
+
+  private func fields(_ item: Binding<SalesCommitment>) -> some View {
+    VStack(alignment: .leading) {
+      CommitmentFields(item: item, lines: attached ? s.lines : [],
+                       changedTranscript: attached && s.transcriptChanged,
+                       onSeek: attached ? { anchor in s.seekArchivedEvidence(anchor, in: review) } : nil)
+      if attached, !s.transcriptChanged, let line = s.caption,
+         !item.wrappedValue.evidence.contains(SalesAnchor(line)) {
+        Button("Attach caption at \(HUDTime.precise(line.start))") {
+          item.wrappedValue.evidence.append(SalesAnchor(line))
+          item.wrappedValue.verified = false
+        }
+      }
+    }
+  }
+
+  private func action(at i: Int) -> Binding<SalesCommitment> {
+    Binding(get: { review.otherSteps.indices.contains(i) ? review.otherSteps[i] : SalesCommitment() },
+            set: { value in
+              guard review.otherSteps.indices.contains(i) else { return }
+              review.otherSteps[i] = value
+            })
+  }
+
+  @ViewBuilder private var actions: some View {
+    if attached && !s.transcriptChanged {
+      Text("Select a timestamp to replay. Return to History to resume these edits.")
+        .font(.caption).foregroundStyle(.secondary)
+    }
+    if review.commitment != nil {
+      fields(Binding(get: { review.commitment ?? SalesCommitment() }, set: { review.commitment = $0 }))
+      Button("Remove next step") { review.commitment = nil }
+    } else {
+      Button("Add next step") { review.commitment = SalesCommitment() }
+    }
+    ForEach(review.otherSteps.indices, id: \.self) { i in
+      Divider()
+      Text("Action \(i + 1)").font(.headline)
+      fields(action(at: i))
+      Button("Remove action \(i + 1)") { review.otherSteps.remove(at: i) }
+    }
+    Button("Add another action") { review.otherSteps.append(SalesCommitment()) }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text(review.title).font(.headline)
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
-          if s.goalsEnabled && !review.goal.isEmpty {
+          if s.goalsEnabled && (!review.goal.isEmpty || !review.steps.isEmpty || review.salesOutcome != .unknown) {
             Text(review.goal).foregroundStyle(HUDStyle.aqua)
-            DealResult(outcome: $review.salesOutcome, agreed: $review.agreed)
-            if review.commitment != nil {
-              CommitmentFields(item: Binding(get: { review.commitment ?? SalesCommitment() },
-                                             set: { review.commitment = $0 }),
-                                lines: s.activeReview?.id == review.id ? s.lines : [],
-                                onSeek: s.mode == .recording && s.activeReview?.id == review.id
-                                ? { t in s.dismiss(); s.seek(t) } : nil)
-              Button("Remove next step from review") { review.commitment = nil }
+            DealResult(outcome: $review.salesOutcome, agreed: $review.agreed, followUp: $review.followUpStatus)
+            actions
+            if let feedback = review.feedback, !feedback.isEmpty {
+              DisclosureGroup("Review history (\(feedback.count))") {
+                ForEach(feedback.indices.reversed(), id: \.self) { i in
+                  HStack {
+                    Text(feedback[i].label)
+                    Spacer()
+                    Text(feedback[i].at.formatted()).foregroundStyle(.secondary)
+                  }.font(.callout)
+                }
+              }
             }
           }
           Text("Notes")
@@ -308,7 +335,8 @@ private struct ReviewEditor: View {
       HStack {
         Button("Cancel") { s.reviewToEdit = nil }
         Spacer()
-        Button("Save changes") { s.persist(review) }.disabled(review.commitment?.verified == false)
+        if s.goalsEnabled && !review.readyToSave { Text("Name and confirm every action.").font(.caption) }
+        Button("Save changes") { s.persist(review) }.disabled(s.goalsEnabled && !review.readyToSave)
       }
     }
   }

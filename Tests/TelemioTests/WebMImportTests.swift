@@ -103,7 +103,7 @@ final class WebMImportTests: XCTestCase {
         let job = Task { try await WebMImport.convert(source, to: output) }
         for _ in 0..<500 {
             let files = try fm.contentsOfDirectory(atPath: directory.path)
-            if files.contains(where: { $0.hasPrefix(".Telemio-import-") }) { break }
+            if files.contains(where: { $0.hasPrefix(".Telemio-work-") }) { break }
             try await Task.sleep(for: .milliseconds(1))
         }
         job.cancel()
