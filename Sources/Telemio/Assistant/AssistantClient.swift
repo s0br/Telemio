@@ -170,8 +170,15 @@ struct AssistantModel: Codable, Identifiable {
 struct AssistantExcerpt: Sendable {
     let lines: [TranscriptLine]
     let clipped: Bool
+    let questionOnly: Bool
+
+    /// A deliberate separate mode. Deselecting lines never implies permission
+    /// to send a different request without evidence.
+    static var standalone: Self { Self() }
+    private init() { lines = []; clipped = false; questionOnly = true }
 
     init(_ all: [TranscriptLine], through time: Double, seconds: Int) {
+        questionOnly = false
         let eligible = all.filter {
             time.isFinite && time >= 0 && $0.start.isFinite && $0.start >= 0 &&
             $0.end.isFinite && $0.end > $0.start && $0.end <= time &&
@@ -212,9 +219,17 @@ struct AssistantExcerpt: Sendable {
         Return concise plain text. Reserve square brackets for exact provided IDs, one ID per pair.
         """
 
+    func instructions(topic: String?) -> String {
+        if questionOnly {
+            return "Answer this general sales coaching question. No meeting data was provided. Never invent meeting details, citations or commitments. Use concise plain text without square brackets."
+        }
+        return topic == nil ? Self.instructions : AssistantWording.instructions
+    }
+
     func payload(question: String, signals: AssistantSignals?, topic: String? = nil) throws -> String {
         let prompt = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lines.isEmpty || signals != nil, !prompt.isEmpty, prompt.utf8.count <= 4096 else {
+        guard questionOnly ? (signals == nil && topic == nil) : (!lines.isEmpty || signals != nil),
+              !prompt.isEmpty, prompt.utf8.count <= 4096 else {
             throw AssistantError.context
         }
         let rows: [[String: Any]] = lines.enumerated().map { i, row in
@@ -231,7 +246,7 @@ struct AssistantExcerpt: Sendable {
         guard model.available, effort.isEmpty || model.efforts.contains(effort) else { throw AssistantError.context }
         let content = try payload(question: question, signals: signals, topic: topic)
         var body: [String: Any] = ["model": model.slug, "store": false, "stream": true,
-                                   "instructions": topic == nil ? Self.instructions : AssistantWording.instructions,
+                                   "instructions": instructions(topic: topic),
                                    "input": [["role": "user", "content": content]]]
         if !effort.isEmpty { body["reasoning"] = ["effort": effort] }
         var request = URLRequest(url: URL(string: LoginAttempt.resource + "/responses")!)

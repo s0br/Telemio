@@ -65,7 +65,7 @@ The default build is ad hoc signed. It has no Apple notarization. See [packaging
 
 Core analysis runs on your Mac without an account. Get permission from everyone involved before capture. App audio can include other windows of the same app. The optional replay buffer stays in memory and clears when you stop. Saved notes, reviews and exports can contain sensitive information.
 
-**Ask AI** supports a local llama.cpp server or ChatGPT. You can inspect the selected captions and measurements before each request. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
+**Ask AI** supports Apple Intelligence on compatible Macs, a local llama.cpp server and ChatGPT. Start at 00:00 to review the opening of a recording or choose **Just my question** for general coaching. **Reactions → Review wording on Mac** suggests labels with exact quotes and a follow-up question. Each annotation takes a separate human decision. Inspect the selected captions and measurements before sending to a server. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
 
 A change in pitch or facial movement is a reason to replay a moment. It cannot establish deception, emotion, intent or agreement. Tracks are temporary, and the meeting audio may contain several voices. Missing measurements appear as gaps.
 

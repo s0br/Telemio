@@ -213,6 +213,12 @@ struct ReactionLane: View {
             if preview {
                 snapshot(primary.isEmpty ? pending : primary, unlinked: primary.isEmpty)
             } else {
+                if !s.lines.isEmpty && !s.liveEnded && DeviceAssistant.available {
+                    Button("Review wording on Mac", systemImage: "text.bubble") {
+                        s.choose(.assistant, reviewWording: true)
+                    }.buttonStyle(.plain).font(.callout).foregroundStyle(HUDStyle.aqua)
+                        .accessibilityIdentifier("reactions.reviewOnMac")
+                }
                 if !primary.isEmpty { turn(primary, unlinked: false) }
                 if !pending.isEmpty {
                     if !primary.isEmpty { Divider() }

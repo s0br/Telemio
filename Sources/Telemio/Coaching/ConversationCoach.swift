@@ -91,7 +91,17 @@ enum ConversationCoach {
         case .hesitant: "What still needs to be clear before you decide?"
         case .confused: "Which part should we walk through together?"
         case .bored: "What would be most useful to cover in the time left?"
-        case .happy: "What worked well that you’d want to keep?"
+        case .happy, .satisfied: "What worked well that you’d want to keep?"
+        case .concerned: "Which risk should we address first?"
+        case .skeptical: "What evidence would help you evaluate that claim?"
+        case .surprised: "How does that compare with what you expected?"
+        case .disappointed: "Where did this fall short of what you needed?"
+        case .overwhelmed: "Should we pause and pick one priority to work through?"
+        case .reassured: "What did that clarify, and what remains open?"
+        case .relieved: "What changed for you just now?"
+        case .hopeful: "What would a good outcome look like for your team?"
+        case .confident: "What gives you confidence in that approach?"
+        case .impatient: "Which decision should we get to first?"
         }
     }
 

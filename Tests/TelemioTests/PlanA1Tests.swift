@@ -46,11 +46,33 @@ final class PlanA1Tests: XCTestCase {
         XCTAssertFalse(coach.commitment?.verified ?? false)
     }
 
+    func testSalesExpressionsStayBoundToWordsAndTime() {
+        let turns = [turn(1,"My concern is migration."), turn(5,"I'm not convinced about the ROI."),
+                     turn(9,"That's outside our budget."), turn(13,"That puts my mind at ease."),
+                     turn(17,"I'm no longer worried about migration.")]
+        let events = visible(turns)
+        XCTAssertEqual(events.map(\.label), [.concerned, .skeptical, .concerned, .reassured, .concerned])
+        XCTAssertEqual(events.map(\.topic), ["migration", "ROI", "budget", "", "migration"])
+        XCTAssertEqual(events.map(\.evidence), [.expressed, .tentative, .tentative, .tentative, .expressed])
+        XCTAssertEqual(events.map(\.resolved), [false,false,false,false,true])
+        XCTAssertEqual(visible(turns, at: 6).count, 1)
+        XCTAssertTrue(events.allSatisfy { $0.track == nil && $0.anchor != nil })
+        for phrase in ["I'm not satisfied.", "If I am concerned, I will call.", "He said I'm skeptical.",
+                       "Is that outside our budget?", "That is not outside our budget.", "Our customer is frustrated.",
+                       "We have doubts about it.", "I am surprised if it works.", "I am confident that you are worried."] {
+            XCTAssertTrue(visible([turn(1, phrase)]).isEmpty, phrase)
+        }
+        for label in ReactionLabel.allCases { XCTAssertTrue(ConversationCoach.prompt(label).hasSuffix("?")) }
+    }
+
     func testNarrowVocabularyWithDistinctTentativeCues() {
         let lines = ["I'm frustrated.", "I feel bored.", "I am interested in the trial.",
                      "I'm annoyed about the delays.", "I’m happy with support.", "I’m curious about the price.",
                      "We’re really excited about the product!", "I'm hesitant about the timeline.",
-                     "I’m confused by the contract."].enumerated().map { turn(Double($0.offset * 3), $0.element) }
+                     "I’m confused by the contract.", "I’m worried about the cost.", "I’m skeptical of the ROI.",
+                     "I'm surprised by the fees.", "I'm disappointed with support.", "I feel overwhelmed.",
+                     "I'm reassured by the demo.", "I'm relieved.", "I'm hopeful about renewal.",
+                     "We are confident in the plan.", "I'm impatient.", "I'm satisfied."].enumerated().map { turn(Double($0.offset * 3), $0.element) }
         XCTAssertEqual(visible(lines).map(\.label), ReactionLabel.allCases)
         let tentative = visible([turn(3,"I might be interested in the demo."),turn(7,"I'm not sure about the pricing.")])
         XCTAssertEqual(tentative.map(\.label), [.interested,.hesitant])

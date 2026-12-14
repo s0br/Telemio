@@ -340,6 +340,7 @@ final class Session: ObservableObject {
     // The floating overlay uses currentFrame. Only the in-app stage is throttled.
     var stageFrame: AnalysisFrame? { mode == .live ? livePreview?.frame : currentFrame }
     @Published var liveOverlayEnabled = true
+    private(set) var assistantStartsWithWording = false
     private(set) var assistantLines: [TranscriptLine] = []
     private(set) var assistantTime = 0.0
     @Published var marks: [MomentMark] = [] { didSet { cachedMoments = nil } }
@@ -1618,7 +1619,8 @@ final class Session: ObservableObject {
         return recordingTrace(at: limit).last
     }
 
-    func choose(_ choice: DeskSheet) {
+    func choose(_ choice: DeskSheet, reviewWording: Bool = false) {
+        assistantStartsWithWording = choice == .assistant && reviewWording
         message = ""
         if mode == .recording { pause() }
         if choice == .notebook && goalsEnabled && !decision.verified && decision == seededDecision && !removeSavedDecision {
@@ -2443,9 +2445,10 @@ extension Session {
     }
 
     func acceptAssistantWording(_ wording: AssistantWording, revision: UUID) -> Bool {
-        guard mode != .idle, !liveEnded, revision == transcriptRevision || mode == .live,
-              assistantLines.contains(wording.line),
-              let event = wording.accepted(in: lines, through: time, live: mode == .live, prior: context.review)
+        guard sheet == .assistant, mode != .idle, !liveEnded, revision == transcriptRevision || mode == .live,
+              (mode == .recording ? lines : assistantLines).contains(wording.line),
+              let event = wording.accepted(in: lines, through: mode == .recording ? duration : time,
+                                           live: mode == .live, prior: context.review)
         else { return false }
         context.change { $0.edits.append(event) }
         return true
