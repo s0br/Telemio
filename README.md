@@ -67,6 +67,8 @@ Core analysis runs on your Mac without an account. Get permission from everyone 
 
 **Ask AI** supports Apple Intelligence on compatible Macs, a local llama.cpp server and ChatGPT. Start at 00:00 to review the opening of a recording or choose **Just my question** for general coaching. **Reactions → Review wording on Mac** suggests labels with exact quotes and a follow-up question. Each annotation takes a separate human decision. Inspect the selected captions and measurements before sending to a server. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
 
+**Jev** is an optional sales classifier. Open **Sales coach → Jev** or **Ask AI → Jev** and preview a turn for free. To send a request, add a TypeSafe API key under **Settings → Jev** and enable manual reviews. One approved call checks the sales exchange, its topic and optionally a stated reaction. The default limits are 10 requests per UTC day and 100,000 input tokens per UTC month on this Mac. [Setup, prompts and cost controls](docs/guide.md#jev-sales-review)
+
 A change in pitch or facial movement is a reason to replay a moment. It cannot establish deception, emotion, intent or agreement. Tracks are temporary, and the meeting audio may contain several voices. Missing measurements appear as gaps.
 
 ## Verify a recording

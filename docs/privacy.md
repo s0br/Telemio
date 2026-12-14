@@ -31,6 +31,14 @@ At desktop startup, Telemio checks the temporary directory and its current and l
 - **Meetings** reads from the configured loopback service. Closing the recording removes its temporary copy. Server originals and server logs remain under that service's control.
 - **Ask AI → On Mac** processes the selected text with the on-device model and has no server fallback. **Just my question** excludes captions, names and signals. Choosing ChatGPT with a connected account automatically requests its model catalog, without meeting content. At the start of a recording the caption selection can include future turns. Check the range and exact request in **Review & send…** before approving a local server or ChatGPT request. The local server uses loopback. ChatGPT sends the approved question, checked captions with labels and times and any included signal or goal context to OpenAI. Signing out or closing a session cannot recall data already transmitted. Review the server or provider's logging and retention settings separately.
 
+## Jev
+
+Jev starts disabled. The TypeSafe key uses a dedicated, device-only Keychain item. Settings and aggregate UTC counters are kept separately in Telemio’s Application Support folder. The ledger contains no keys, prompts, captions or provider results. Removing the key disables sending and preserves the usage counters.
+
+A manual request submits the exact previewed JSON to [TypeSafe](https://api.typesafe.ai/docs). This includes fixed classification questions, the selected caption text and optionally one adjacent turn on either side. Telemio omits separate speaker labels, timestamps, media, measurements, facial data, goals and notes. Names or personal details inside the spoken words remain. Review the text and obtain permission. Check TypeSafe’s retention terms before sharing confidential data.
+
+A result is a temporary suggestion. Only the classification, usage and a request digest are cached in memory for reuse within a transcript revision and settings configuration. The app does not add Jev output to a saved review or send it to another model. A cancelled request may already have reached the provider.
+
 ## Automatic reaction cues
 
 For live speaker suggestions Telemio keeps up to 512 samples from roughly the last 21 seconds in memory, containing timestamps, temporary face tracks, boxes and mouth aperture measurements. This buffer contains no video, voice samples or full landmark meshes. A discontinuity or capture stop clears it. A match is a temporary display hint for one utterance. It never adds a persistent speaker link or assigns a sales role. A label in an overlay can be visible during screen sharing.
