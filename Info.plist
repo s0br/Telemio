@@ -10,7 +10,7 @@
     <key>NSHumanReadableCopyright</key><string>Public alpha · GPLv3 · github.com/s0br/Telemio</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>19</string>
-    <key>CFBundleShortVersionString</key><string>0.6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.6.1</string>
     <key>CFBundleIconFile</key><string>Telemio</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
