@@ -69,9 +69,20 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          base_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/telemio-base.XXXXXX")"
+          trap 'rm -rf "$base_dir"' EXIT
+          git archive "$BASE" | tar -x -C "$base_dir"
           for lang in swift rust; do
-            /usr/bin/xcrun python3 -B scripts/changed_coverage.py "$BASE" --language "$lang" --output ".build/coverage/$lang-changed.json"
-            cat ".build/coverage/$lang-changed.json"
+            out=".build/coverage/$lang-changed.json"
+            set +e
+            /usr/bin/xcrun python3 -B scripts/changed_coverage.py "$base_dir" --language "$lang" --output "$out"
+            rc=$?
+            set -e
+            if [ "$rc" -eq 2 ] && /usr/bin/xcrun python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("reason")=="noChangedExecutableNonUILines" else 1)' "$out"; then
+              echo "No changed executable non-UI $lang lines in this PR."
+            elif [ "$rc" -ne 0 ]; then
+              exit "$rc"
+            fi
           done
       - uses: actions/upload-artifact@v6
         if: always()
