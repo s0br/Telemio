@@ -35,7 +35,8 @@ final class ConversationCoachTests: XCTestCase {
     func testRolloutDecisionAndPilotPromptsAreSpecific() {
         for (text,fragment) in [("Who signs off on this?","signs off"),("Can we start a pilot?","pilot"),
             ("How long does implementation take?","rollout"),("How much time would we save?","impact"),
-            ("How are we measuring adoption across teams?","success"),
+            ("How are we measuring adoption across teams?","adoption"),
+            ("How are we measuring the results of this change?","success"),
             ("Can you send a proposal?","next step"),("How much does this cost?","price")] {
             XCTAssertTrue(build([line(text)]).first?.title.contains(fragment) == true,text)
         }
