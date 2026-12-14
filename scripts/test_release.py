@@ -70,6 +70,28 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.source_files(root)
 
+    def test_app_files_allows_optional_stapled_ticket(self):
+        with TemporaryDirectory() as directory:
+            app = Path(directory).resolve() / release.APP
+            for name in release.CONTENTS:
+                file = app / "Contents" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"fixture")
+            base = set(release.app_files(app))
+            self.assertEqual(base, {f"{release.APP}/Contents/{name}" for name in release.CONTENTS})
+            ticket = app / "Contents/CodeResources"
+            ticket.write_bytes(b"stapled-ticket")
+            stapled = set(release.app_files(app))
+            self.assertEqual(stapled, base | {f"{release.APP}/Contents/CodeResources"})
+            stray = app / "Contents/Extra.txt"
+            stray.write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "Unexpected app contents"):
+                release.app_files(app)
+            stray.unlink()
+            (app / "Contents/Info.plist").unlink()
+            with self.assertRaisesRegex(ValueError, "Unexpected app contents"):
+                release.app_files(app)
+
     def test_archive_rejects_modified_bytes_and_unlisted_members(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

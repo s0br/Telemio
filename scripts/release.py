@@ -129,6 +129,7 @@ ARTIFACTS = tuple(item for name in ARCHIVES for item in (name, name + ".sha256")
 APP = "Telemio.app"
 CONTENTS = {"Info.plist", "MacOS/Telemio", "Resources/LICENSE", "Resources/Telemio.icns", "Resources/DeviceCheck.png",
             "_CodeSignature/CodeResources"} | {"Resources/" + name for name in MODEL_FILES}
+OPTIONAL_CONTENTS = {"CodeResources"}
 LICENSE_SHA = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
 
 
@@ -200,7 +201,9 @@ def app_files(app):
         require(not file.is_symlink(), "Links are not permitted in the app")
         if not file.is_dir():
             present.add(file.relative_to(app).as_posix())
-    require(present == {"Contents/" + name for name in CONTENTS}, "Unexpected app contents")
+    required = {"Contents/" + name for name in CONTENTS}
+    optional = {"Contents/" + name for name in OPTIONAL_CONTENTS}
+    require(required <= present <= (required | optional), "Unexpected app contents")
     return validate_files(app.parent, [APP + "/" + name for name in present])
 
 
@@ -236,6 +239,8 @@ def verify_app(app):
                                       stderr=subprocess.STDOUT, text=True)
     ent = subprocess.check_output(["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", app])
     mode = signing_mode(details, plistlib.loads(ent) if ent.strip() else {})
+    if mode == "ad-hoc development alpha":
+        require(not (contents / "CodeResources").exists(), "Unexpected stapled ticket in ad-hoc app")
     if os.environ.get("TELEMIO_OFFLINE") == "1":
         require(mode == "ad-hoc development alpha", "Offline rebuild must be ad hoc")
     arch = subprocess.check_output(["/usr/bin/xcrun", "lipo", "-archs", exe], text=True).strip()
