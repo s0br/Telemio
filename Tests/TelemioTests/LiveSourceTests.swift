@@ -65,6 +65,50 @@ final class LiveSourceTests: XCTestCase {
         XCTAssertFalse(CaptureGeometry.fills(pixels, content: .zero))
     }
 
+    @MainActor
+    func testWindowCursorPickerCoordinateConversionAndZOrderHitTesting() {
+        let qPt = WindowCursorPicker.quartzPoint(fromCocoa: CGPoint(x: 420, y: 700), primaryScreenHeight: 1000)
+        XCTAssertEqual(qPt.x, 420, accuracy: 0.001)
+        XCTAssertEqual(qPt.y, 300, accuracy: 0.001)
+
+        let back = WindowCursorPicker.cocoaRect(fromQuartz: CGRect(x: 100, y: 200, width: 500, height: 300),
+                                                primaryScreenHeight: 1000)
+        XCTAssertEqual(back, CGRect(x: 100, y: 500, width: 500, height: 300))
+
+        let backWin = WindowCursorPicker.Candidate(id: 10, frame: CGRect(x: 0, y: 0, width: 1200, height: 800))
+        let frontWin = WindowCursorPicker.Candidate(id: 20, frame: CGRect(x: 200, y: 150, width: 500, height: 400))
+        let sideWin = WindowCursorPicker.Candidate(id: 30, frame: CGRect(x: -800, y: 50, width: 700, height: 500))
+        let candidates = [backWin, frontWin, sideWin]
+
+        // Overlapping point picks frontmost Z-order candidate (ignoring unlisted ID 99).
+        XCTAssertEqual(
+            WindowCursorPicker.hitTest(quartzPoint: CGPoint(x: 350, y: 250),
+                                       zOrderedIDs: [99, 20, 10, 30], candidates: candidates),
+            20
+        )
+        // Reversed Z-order picks 10 when 10 is in front of 20.
+        XCTAssertEqual(
+            WindowCursorPicker.hitTest(quartzPoint: CGPoint(x: 350, y: 250),
+                                       zOrderedIDs: [10, 20, 30], candidates: candidates),
+            10
+        )
+        // Secondary display on the left (negative X) hits cleanly.
+        XCTAssertEqual(
+            WindowCursorPicker.hitTest(quartzPoint: CGPoint(x: -400, y: 200),
+                                       zOrderedIDs: [20, 10, 30], candidates: candidates),
+            30
+        )
+        // Point outside all windows returns nil.
+        XCTAssertNil(
+            WindowCursorPicker.hitTest(quartzPoint: CGPoint(x: 1500, y: 900),
+                                       zOrderedIDs: [20, 10, 30], candidates: candidates)
+        )
+
+        XCTAssertTrue(CaptureWindow.matchesMeetingKeywords(appName: "Google Chrome", windowTitle: "Meet - Weekly Standup"))
+        XCTAssertTrue(CaptureWindow.matchesMeetingKeywords(appName: "zoom.us", windowTitle: "Zoom Meeting"))
+        XCTAssertFalse(CaptureWindow.matchesMeetingKeywords(appName: "Finder", windowTitle: "Downloads"))
+    }
+
     func testSuspendAndResumeCannotRedisplayInFlightFrame() {
         let gate = CaptureVideoState()
         gate.configure(window: window, pixels: pixels)

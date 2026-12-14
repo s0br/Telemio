@@ -10,6 +10,7 @@ struct DeskPanel: View {
   @State private var consent = false
   @State private var capturePose = false
   @State private var wantsReplay = false
+  @State private var windowFilter = ""
 
   private var title: String {
     switch choice {
@@ -47,7 +48,7 @@ struct DeskPanel: View {
       case .history: history
       case .assistant, .moments, .replay, .voices, .sequences: EmptyView()
       }
-    }.padding(22).frame(width: choice == .compare ? 790 : 590,
+    }.padding(22).frame(width: choice == .compare ? 790 : (choice == .live ? 720 : 590),
                           height: choice == .transcript ? 548 : nil, alignment: .topLeading)
       .background(HUDStyle.panel).tint(HUDStyle.aqua)
       .confirmationDialog(
@@ -168,15 +169,179 @@ struct DeskPanel: View {
       Toggle("Everyone has agreed to the selected analysis.", isOn: $consent)
         .onChange(of: [s.appAudio, s.micAudio, capturePose, s.recognizeCaptions, s.transcribeApp, wantsReplay, s.options.showReactions, s.options.suggestSpeakers]) { _, _ in consent = false }
       .onChange(of: s.appAudio) { _, value in if !value { s.transcribeApp = false } }
-      List(s.windows) { window in
-        HStack {
-          Image(systemName: "macwindow").foregroundStyle(HUDStyle.aqua)
-          Text(window.title).lineLimit(1).truncationMode(.middle)
+      HStack(spacing: 10) {
+        Button {
+          s.pickWindowWithCursor()
+        } label: {
+          Label("Pick with cursor", systemImage: "scope")
+        }
+        .buttonStyle(.bordered)
+        .disabled(s.windows.isEmpty || s.busy || s.pickingWindow)
+
+        Button("Refresh windows") { s.refresh(.live) }
+          .disabled(s.busy)
+
+        if s.windows.isEmpty && !s.busy {
+          Button {
+            s.openScreenRecordingSettings()
+          } label: {
+            Label("Open Screen Recording Settings", systemImage: "gearshape")
+          }
+          .buttonStyle(.borderedProminent)
+        }
+
+        Spacer()
+        if !s.windows.isEmpty {
+          TextField("Filter windows (Meet, Zoom…)", text: $windowFilter)
+            .textFieldStyle(.roundedBorder)
+            .frame(width: 210)
+          Text("\(s.windows.count) open")
+            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        }
+      }
+
+      let query = windowFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let visibleWindows = query.isEmpty ? s.windows : s.windows.filter {
+        $0.title.lowercased().contains(query) || $0.appName.lowercased().contains(query)
+      }
+
+      ScrollViewReader { proxy in
+        ScrollView {
+          if visibleWindows.isEmpty {
+            VStack(spacing: 8) {
+              Image(systemName: s.busy ? "macwindow" : "rectangle.dashed")
+                .font(.system(size: 28)).foregroundStyle(.secondary)
+              Text(s.busy ? "Loading open windows…" : (s.windows.isEmpty ? "No selectable windows yet." : "No windows match “\(windowFilter)”."))
+                .font(.callout).foregroundStyle(.secondary)
+              if !s.busy && s.windows.isEmpty {
+                Text("Grant Screen & System Audio Recording access, then click Refresh windows.")
+                  .font(.caption).foregroundStyle(.secondary)
+              }
+            }
+            .frame(maxWidth: .infinity, minHeight: 230)
+          } else {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+              ForEach(visibleWindows) { window in
+                let isSelected = s.selectedWindowID == window.id
+                Button {
+                  s.selectedWindowID = window.id
+                } label: {
+                  VStack(alignment: .leading, spacing: 7) {
+                    ZStack {
+                      RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.black.opacity(0.45))
+                      if let thumb = s.windowThumbnails[window.id] {
+                        Image(decorative: thumb, scale: 1)
+                          .resizable()
+                          .aspectRatio(contentMode: .fit)
+                          .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                      } else if let icon = window.appIcon {
+                        Image(nsImage: icon)
+                          .resizable()
+                          .aspectRatio(contentMode: .fit)
+                          .frame(width: 40, height: 40)
+                          .opacity(0.85)
+                      } else {
+                        Image(systemName: "macwindow")
+                          .font(.system(size: 26))
+                          .foregroundStyle(HUDStyle.aqua.opacity(0.65))
+                      }
+                      VStack {
+                        HStack {
+                          if window.isLikelyMeeting {
+                            Text("Meeting")
+                              .font(.caption2.weight(.semibold))
+                              .padding(.horizontal, 7).padding(.vertical, 2)
+                              .background(Capsule().fill(Color.black.opacity(0.72)))
+                              .foregroundStyle(HUDStyle.aqua)
+                              .padding(6)
+                          }
+                          Spacer()
+                          if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                              .font(.system(size: 16))
+                              .foregroundStyle(HUDStyle.aqua)
+                              .padding(6)
+                          }
+                        }
+                        Spacer()
+                      }
+                    }
+                    .frame(height: 126)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                    HStack(spacing: 7) {
+                      if let icon = window.appIcon {
+                        Image(nsImage: icon)
+                          .resizable()
+                          .frame(width: 18, height: 18)
+                      } else {
+                        Image(systemName: "macwindow")
+                          .foregroundStyle(HUDStyle.aqua)
+                      }
+                      VStack(alignment: .leading, spacing: 1) {
+                        Text(window.appName)
+                          .font(.caption.weight(.semibold))
+                          .lineLimit(1)
+                        Text(window.windowTitle.isEmpty ? window.sizeLabel : window.windowTitle)
+                          .font(.caption2)
+                          .foregroundStyle(.secondary)
+                          .lineLimit(1)
+                          .truncationMode(.middle)
+                      }
+                      Spacer(minLength: 4)
+                      Text(window.sizeLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                  }
+                  .padding(8)
+                  .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .fill(isSelected ? HUDStyle.aqua.opacity(0.14) : Color.white.opacity(0.04))
+                  )
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .stroke(isSelected ? HUDStyle.aqua : Color.white.opacity(0.10), lineWidth: isSelected ? 2 : 1)
+                  )
+                }
+                .buttonStyle(.plain)
+                .id(window.id)
+              }
+            }
+            .padding(2)
+          }
+        }
+        .frame(height: 290)
+        .onChange(of: s.selectedWindowID) { _, id in
+          if let id { withAnimation(.easeInOut(duration: 0.18)) { proxy.scrollTo(id, anchor: .center) } }
+        }
+      }
+
+      HStack {
+        if let chosen = s.windows.first(where: { $0.id == s.selectedWindowID }) {
+          HStack(spacing: 6) {
+            if let icon = chosen.appIcon {
+              Image(nsImage: icon).resizable().frame(width: 16, height: 16)
+            }
+            Text("Selected: \(chosen.title)")
+              .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+          }
           Spacer()
-          Button("Start") { s.start(window, includePosture: capturePose, wantsReplay: wantsReplay) }.disabled(!consent)
-        }.padding(.vertical, 5)
-      }.frame(height: 260)
-      Button("Refresh windows") { s.refresh(.live) }.disabled(s.busy)
+          Button("Start") {
+            s.start(chosen, includePosture: capturePose, wantsReplay: wantsReplay)
+          }
+          .buttonStyle(.borderedProminent)
+          .disabled(!consent)
+        } else {
+          Text("Click a window card above or use Pick with cursor.")
+            .font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          Button("Start") {}
+            .buttonStyle(.borderedProminent)
+            .disabled(true)
+        }
+      }
     }
   }
 

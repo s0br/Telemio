@@ -364,6 +364,11 @@ final class Session: ObservableObject {
     @Published var note = ""
     @Published var agreed: Bool?
     @Published var windows: [CaptureWindow] = []
+    @Published var windowThumbnails: [CGWindowID: CGImage] = [:]
+    @Published var selectedWindowID: CGWindowID?
+    @Published var pickingWindow = false
+    private var thumbnailTask: Task<Void, Never>?
+    private var cursorPicker: WindowCursorPicker?
     @Published var meetings: [MeetingSummary] = []
     @Published var endpoint = "http://127.0.0.1:8797"
     @Published var transcribeApp = false
@@ -1753,6 +1758,39 @@ final class Session: ObservableObject {
         busy = false
         connectionID = UUID()
         chooserTask?.cancel()
+        clearWindowPickerState()
+    }
+
+    private func clearWindowPickerState() {
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
+        cursorPicker?.cancel()
+        cursorPicker = nil
+        pickingWindow = false
+        windowThumbnails = [:]
+        selectedWindowID = nil
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func pickWindowWithCursor() {
+        guard !windows.isEmpty, !pickingWindow else { return }
+        pickingWindow = true
+        let host = NSApp.windows.first(where: { $0.isVisible && !$0.isSheet })
+        let picker = WindowCursorPicker()
+        cursorPicker = picker
+        picker.begin(windows: windows, hostWindow: host) { [weak self] picked in
+            guard let self else { return }
+            self.pickingWindow = false
+            self.cursorPicker = nil
+            if let picked {
+                self.selectedWindowID = picked.id
+            }
+        }
     }
 
     func refresh(_ choice: DeskSheet, id: String? = nil) {
@@ -1763,7 +1801,10 @@ final class Session: ObservableObject {
         connectionID = request
         let address = endpoint
         if choice == .sources && id == nil { meetings = []; loadedFrom = nil }
-        if choice == .live { windows = [] }
+        if choice == .live {
+            windows = []
+            clearWindowPickerState()
+        }
         chooserTask = Task {
             defer { if request == connectionID { busy = false } }
             do {
@@ -1787,8 +1828,38 @@ final class Session: ObservableObject {
                     let result = try await capture.windows()
                     try Task.checkCancellation()
                     windows = result
+                    if selectedWindowID == nil { selectedWindowID = result.first?.id }
+                    loadWindowThumbnails(result, request: request)
                 }
             } catch { if request == connectionID { message = error.localizedDescription } }
+        }
+    }
+
+    private func loadWindowThumbnails(_ list: [CaptureWindow], request: UUID) {
+        thumbnailTask?.cancel()
+        guard !list.isEmpty else { return }
+        let cap = capture
+        thumbnailTask = Task { [weak self] in
+            // Capture small in-memory thumbnails up to 4 at a time so the picker grid populates smoothly.
+            var index = 0
+            while index < list.count {
+                guard let self, self.connectionID == request, self.sheet == .live, !Task.isCancelled else { return }
+                let batch = Array(list[index..<min(index + 4, list.count)])
+                index += batch.count
+                await withTaskGroup(of: (CGWindowID, CGImage?).self) { group in
+                    for win in batch {
+                        group.addTask { @MainActor in
+                            (win.id, await cap.thumbnail(for: win))
+                        }
+                    }
+                    for await (id, image) in group {
+                        guard self.connectionID == request, self.sheet == .live, !Task.isCancelled else { return }
+                        if let image {
+                            self.windowThumbnails[id] = image
+                        }
+                    }
+                }
+            }
         }
     }
 

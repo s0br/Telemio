@@ -312,7 +312,8 @@ enum UpdateChecker {
 
         var parsed: [ReleaseInfo] = []
         for gh in releases {
-            guard let version = AppVersion(parsing: gh.tagName, build: extractBuildNumber(from: gh.body)),
+            let buildSource = [gh.name, gh.body].compactMap { $0 }.joined(separator: "\n")
+            guard let version = AppVersion(parsing: gh.tagName, build: extractBuildNumber(from: buildSource)),
                   let pageURL = URL(string: gh.htmlURL),
                   isAllowedURL(pageURL, allowLoopback: allowLoopback) else { continue }
             let byName = Dictionary(uniqueKeysWithValues: gh.assets.map { ($0.name, $0) })
@@ -520,39 +521,75 @@ enum UpdateChecker {
         }
     }
 
+    private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let destination: URL
+        let expectedBytes: Int64?
+        let onProgress: @Sendable (Double) -> Void
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+
+        init(destination: URL, expectedBytes: Int64?, onProgress: @escaping @Sendable (Double) -> Void,
+             continuation: CheckedContinuation<Void, Error>) {
+            self.destination = destination
+            self.expectedBytes = expectedBytes
+            self.onProgress = onProgress
+            self.continuation = continuation
+        }
+
+        private func finish(_ result: Result<Void, Error>) {
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(with: result)
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite: Int64) {
+            let total = max(expectedBytes ?? 0, totalBytesExpectedToWrite)
+            guard total > 0 else { return }
+            onProgress(min(0.99, Double(totalBytesWritten) / Double(total)))
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                finish(.failure(UpdateError.network("Download returned HTTP \(http.statusCode)")))
+                return
+            }
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: location, to: destination)
+                onProgress(1.0)
+                finish(.success(()))
+            } catch {
+                finish(.failure(error))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                finish(.failure(UpdateError.network(error.localizedDescription)))
+            }
+        }
+    }
+
     private static func downloadFile(from url: URL, to destination: URL, expectedBytes: Int64?,
                                      onProgress: @escaping @Sendable (Double) -> Void) async throws {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
         request.setValue("TelemioUpdater/1.0", forHTTPHeaderField: "User-Agent")
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw UpdateError.network("Download returned HTTP \(http.statusCode)")
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let delegate = DownloadDelegate(destination: destination, expectedBytes: expectedBytes,
+                                            onProgress: onProgress, continuation: cont)
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            let task = session.downloadTask(with: request)
+            task.resume()
+            session.finishTasksAndInvalidate()
         }
-        let total = max(expectedBytes ?? 0, response.expectedContentLength)
-        FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        buffer.reserveCapacity(256 * 1024)
-        var received: Int64 = 0
-        var lastReport: Int64 = 0
-        for try await byte in bytes {
-            buffer.append(byte)
-            received += 1
-            if buffer.count >= 256 * 1024 {
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-                if total > 0 && received - lastReport >= 256 * 1024 {
-                    lastReport = received
-                    onProgress(min(0.99, Double(received) / Double(total)))
-                }
-            }
-        }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-        }
-        onProgress(1.0)
     }
 
     private static func extractAppBundle(from archiveURL: URL, into extractDir: URL) throws -> URL {
@@ -601,11 +638,14 @@ enum UpdateChecker {
         if [ -e "$target" ]; then
             mv "$target" "$backup"
         fi
-        if ! mv "$staged" "$target"; then
-            if [ -e "$backup" ]; then mv "$backup" "$target"; fi
-            rm -rf "$stage_root"
-            exit 1
+        if ! mv "$staged" "$target" 2>/dev/null; then
+            if ! /usr/bin/ditto "$staged" "$target"; then
+                if [ -e "$backup" ]; then mv "$backup" "$target"; fi
+                rm -rf "$stage_root"
+                exit 1
+            fi
         fi
+        chmod 755 "$target" 2>/dev/null || true
         rm -rf "$backup" "$stage_root"
         open -n "$target"
         """

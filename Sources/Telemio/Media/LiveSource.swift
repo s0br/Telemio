@@ -6,12 +6,31 @@ import AppKit
 struct CaptureWindow: Identifiable {
     fileprivate let source: SCWindow
     let ownerPID: pid_t
+    let appName: String
+    let windowTitle: String
+    let appIcon: NSImage?
     var id: CGWindowID { source.windowID }
     var frame: CGRect { source.frame }
+    var sizeLabel: String { "\(Int(frame.width.rounded()))×\(Int(frame.height.rounded()))" }
+    var isLikelyMeeting: Bool {
+        Self.matchesMeetingKeywords(appName: appName, windowTitle: windowTitle)
+    }
     var title: String {
-        let app = source.owningApplication?.applicationName ?? "Window"
-        let name = source.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? "\(app) (\(id))" : "\(app) — \(name)"
+        windowTitle.isEmpty ? "\(appName) (\(id))" : "\(appName) — \(windowTitle)"
+    }
+
+    static func matchesMeetingKeywords(appName: String, windowTitle: String) -> Bool {
+        let combined = (appName + " " + windowTitle).lowercased()
+        let keywords = ["meet", "zoom", "teams", "webex", "facetime", "huddle", "discord", "whereby", "skype", "call"]
+        return keywords.contains { combined.contains($0) }
+    }
+
+    init(source: SCWindow, ownerPID: pid_t, appIcon: NSImage? = nil) {
+        self.source = source
+        self.ownerPID = ownerPID
+        self.appName = source.owningApplication?.applicationName ?? "Window"
+        self.windowTitle = source.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.appIcon = appIcon
     }
 }
 
@@ -68,7 +87,7 @@ struct CaptureWatch {
 }
 
 private enum CaptureError: String, LocalizedError {
-    case permission = "Allow screen recording in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app."
+    case permission = "Allow screen recording in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app. If Telemio is already enabled from an older build, remove it (−) and re-add it."
     case microphone = "Microphone input requires macOS 15 or newer and permission in System Settings."
     case closed = "The selected window is no longer available."
     case noVideo = "The selected window sent no usable video. Make sure it is visible and allows screen capture."
@@ -86,7 +105,17 @@ final class LiveSource {
     private var configuredScreen: CGRect?
     private var draining: Task<Void, Never>?
     private var sleepObserver: NSObjectProtocol?
+    private var shareableAuthorized = false
     var overlayTiming: CaptureTiming? { output?.timing }
+
+    private static let ignoredBundleIDs: Set<String> = [
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.WindowManager",
+        "com.apple.Spotlight",
+        "com.apple.SystemUIServer"
+    ]
 
     private func display(for rect: CGRect) -> NSScreen? {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
@@ -95,20 +124,55 @@ final class LiveSource {
     }
 
     func windows() async throws -> [CaptureWindow] {
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+        // Query ScreenCaptureKit directly as the authoritative macOS 14+ permission check,
+        // avoiding false negatives when CGPreflightScreenCaptureAccess lags behind TCC updates.
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            shareableAuthorized = true
+        } catch {
+            shareableAuthorized = false
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
             throw CaptureError.permission
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        var iconCache: [pid_t: NSImage] = [:]
         return content.windows.compactMap { window -> CaptureWindow? in
             guard let owner = window.owningApplication,
                   owner.processID != ProcessInfo.processInfo.processIdentifier,
-                  window.windowLayer == 0, !window.frame.isEmpty else { return nil }
-            let item = CaptureWindow(source: window, ownerPID: owner.processID)
+                  window.windowLayer == 0,
+                  window.frame.width >= 120, window.frame.height >= 90,
+                  !Self.ignoredBundleIDs.contains(owner.bundleIdentifier) else { return nil }
+            let icon = iconCache[owner.processID] ?? {
+                let resolved = NSRunningApplication(processIdentifier: owner.processID)?.icon
+                if let resolved { iconCache[owner.processID] = resolved }
+                return resolved
+            }()
+            let item = CaptureWindow(source: window, ownerPID: owner.processID, appIcon: icon)
             #if DEBUG
             guard FixtureMetricsProbe.permits(item) else { return nil }
             #endif
             return item
-        }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }.sorted { lhs, rhs in
+            if lhs.isLikelyMeeting != rhs.isLikelyMeeting { return lhs.isLikelyMeeting }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    /// Captures an in-memory visual thumbnail of a window for the picker UI.
+    /// Never written to disk; caller clears thumbnails when the picker closes.
+    func thumbnail(for window: CaptureWindow, maxWidth: Int = 360, maxHeight: Int = 225) async -> CGImage? {
+        let filter = SCContentFilter(desktopIndependentWindow: window.source)
+        let cfg = SCStreamConfiguration()
+        let w = max(1, window.frame.width)
+        let h = max(1, window.frame.height)
+        let scale = min(Double(maxWidth) / Double(w), Double(maxHeight) / Double(h), 1.0)
+        cfg.width = max(64, Int((Double(w) * scale).rounded()))
+        cfg.height = max(40, Int((Double(h) * scale).rounded()))
+        cfg.scalesToFit = true
+        cfg.showsCursor = false
+        return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
     }
 
     func currentFrame(_ window: CaptureWindow) -> CGRect? {
@@ -201,7 +265,7 @@ final class LiveSource {
         await draining?.value
         try Task.checkCancellation()
         guard generation == token else { throw CancellationError() }
-        guard CGPreflightScreenCaptureAccess() else { throw CaptureError.permission }
+        guard CGPreflightScreenCaptureAccess() || shareableAuthorized else { throw CaptureError.permission }
         guard let bounds = currentFrame(window) else { throw CaptureError.closed }
         var mic = microphone
         if microphone != nil {
@@ -291,7 +355,7 @@ final class LiveSource {
                     let density = screen?.backingScaleFactor ?? scale
                     let action = watch.observe(size: next?.frame.size, scale: density,
                                                visible: next?.visible == true,
-                                               authorized: !check || CGPreflightScreenCaptureAccess(),
+                                               authorized: !check || CGPreflightScreenCaptureAccess() || (self.shareableAuthorized && sink.video.receivedVideo),
                                                received: sink.video.receivedVideo, now: now, screen: screen?.frame)
                     switch action {
                     case .closed: throw CaptureError.closed
