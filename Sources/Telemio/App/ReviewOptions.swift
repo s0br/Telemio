@@ -22,6 +22,11 @@ struct ReviewOptions: Codable, Equatable, Sendable {
     }
     var posture = false
     var speed = Speed.balanced
+    private var preferNativeVideo: Bool?
+    var nativeVideo: Bool {
+        get { preferNativeVideo ?? false }
+        set { preferNativeVideo = newValue }
+    }
     var device = FaceDetector.ComputePreference.automatic
     var goals = true
     // Optional storage keeps settings saved before live coaching readable.
@@ -163,6 +168,11 @@ struct MacCheck: Encodable, Sendable {
                 guard let points = try? body.recognizedPoints(.all) else { return false }
                 return (points[.leftShoulder]?.confidence ?? 0) >= 0.5 && (points[.rightShoulder]?.confidence ?? 0) >= 0.5
             }.count ?? 0
+        }
+        if report.shoulders.count == 0, let image, report.surfaces,
+           ShoulderFraming.control(image, preference: preference) {
+            report.shoulders.count = 1
+            report.shoulders.result = "Shoulders verified with native crop and border"
         }
         return report
     }

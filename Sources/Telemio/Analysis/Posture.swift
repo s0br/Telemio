@@ -60,6 +60,7 @@ struct PostureSample: Codable, Sendable {
 /// One instance per serial video stream. Never queues or retains a pixel buffer.
 final class PostureDetector {
     private var request = VNDetectHumanBodyPoseRequest()
+    private let preference: FaceDetector.ComputePreference
     private var mayRetryWithoutPreference = false
     private let scene = SceneContext()
     private(set) var requests = 0
@@ -70,6 +71,7 @@ final class PostureDetector {
     private var previousFaces: [Int: CGRect] = [:]
 
     init(preference: FaceDetector.ComputePreference = .automatic) {
+        self.preference = preference
         if let device = FaceDetector.preferredComputeDevice(preference, for: request) {
             request.setComputeDevice(device, for: .main)
             mayRetryWithoutPreference = true
@@ -126,6 +128,17 @@ final class PostureDetector {
             }
             let poses = Self.associate(bodies, faces: faces, at: time, size: size)
             return scene.inspect(buffer, orientation: orientation, at: time, faces: faces, poses: poses)
+        }
+    }
+
+    func retryFraming(_ crop: CGImage, face: FaceSample, at time: Double) -> PostureSample? {
+        guard failures == 0, let layout = ShoulderFraming(width: crop.width, height: crop.height) else { return nil }
+        requests += 1
+        do { return try layout.measure(crop, face: face, time: time, preference: preference) }
+        catch {
+            failures += 1
+            lastVisionCode = (error as NSError).code
+            return nil
         }
     }
 
