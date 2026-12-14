@@ -57,6 +57,27 @@ final class RollingReplayTests: XCTestCase {
         replay.stop()
     }
 
+    @MainActor
+    func testDeliveryReplayTargetsLeadingEdgeAndRespectsOptIn() async throws {
+        let s = Session(readHistory: false)
+        defer { s.shutdown() }
+        s.beginLiveReview(title: "Generated replay")
+        s.replayRecentDelivery()
+        XCTAssertNil(s.replayTarget)
+        let replay = RollingReplay(appAudio: true, microphone: true, clock: { 0 })
+        s.rollingReplay = replay
+        let image = try buffer()
+        for time in [3.0, 12.0, 17.9] {
+            replay.append(image, analysis: .init(time: time, faces: []))
+            await replay.drain()
+        }
+        s.replayRecentDelivery()
+        XCTAssertEqual(s.sheet, .replay)
+        XCTAssertEqual(s.replayTarget, 4.5)
+        s.stopLive()
+        XCTAssertNil(replay.window())
+    }
+
     func testRetentionCadenceAndNoLookaheadAcrossStalls() async throws {
         let clock = Clock()
         let replay = RollingReplay(appAudio: true, microphone: false, clock: { clock.read() })

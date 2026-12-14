@@ -43,6 +43,11 @@ struct ReviewOptions: Codable, Equatable, Sendable {
     private var coachingEnabled: Bool?
     private var coachingFrequency: CoachPolicy.Frequency?
     private var coachingOverlay: Bool?
+    private var deliveryPreference: Bool?
+    var deliveryCoaching: Bool {
+        get { deliveryPreference ?? true }
+        set { deliveryPreference = newValue }
+    }
     var coachNow: Bool {
         get { coachingEnabled ?? true }
         set { coachingEnabled = newValue }

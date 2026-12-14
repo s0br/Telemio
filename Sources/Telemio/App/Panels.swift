@@ -137,6 +137,11 @@ struct DeskPanel: View {
         Toggle("Upper body", isOn: $capturePose)
         Toggle("Caption drafts", isOn: $s.recognizeCaptions)
       }
+      if s.micAudio && s.options.coachNow && s.options.audioContext && s.options.deliveryCoaching {
+        Text(s.appAudio ? "Live coaching uses mic rhythm, pitch and turn timing with the app mix."
+                        : "Live coaching uses mic rhythm and pitch. Add App audio for turn timing.")
+          .font(.callout).foregroundStyle(HUDStyle.secondary)
+      }
       if s.appAudio {
         Toggle("Transcribe app audio on this Mac", isOn: $s.transcribeApp)
       }

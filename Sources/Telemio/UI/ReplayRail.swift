@@ -39,14 +39,22 @@ struct ReplayRail: View {
     private var coaching: Bool { s.options.timeline == .coach }
     private var moments: [ReplayMoment] {
         let rows = s.mode == .live ? Array(s.timelineMoments.suffix(6).reversed()) : s.timelineMoments
-        guard coaching, let active = s.guidance.current, !s.seekPending else { return rows }
-        return rows.filter { !$0.duplicatesPrompt(active.line) }
+        guard coaching, !showWords, let prompt = s.guidance.prompt(s) else { return rows }
+        switch prompt {
+        case .sales(let item): return rows.filter { !$0.duplicatesPrompt(item.line) }
+        case .nudge(let item): return rows.filter { !$0.duplicatesPrompt(item.line) }
+        case .delivery: return rows
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if coaching && !showWords && !s.seekPending && s.options.coachNow {
-                if let cue = s.guidance.current {
+                let prompt = s.guidance.prompt(s)
+                if case .nudge(let item) = prompt {
+                    NudgeCard(s: s, item: item)
+                        .padding(.horizontal, 10).padding(.top, 10).layoutPriority(1)
+                } else if case .sales(let cue) = prompt {
                     CoachPromptCard(s: s, cue: cue, live: s.mode == .live, canReplay: s.canReplayTurn(cue.line),
                                     replay: { s.replayTurn(cue.line) },
                                     ask: { s.choose(.assistant, coachLine: cue.line) },
@@ -172,7 +180,7 @@ struct ReplayRail: View {
                             Button("Import captions…") { s.captions() }
                         }
                     }.padding(17).foregroundStyle(HUDStyle.aqua)
-                } else if moments.isEmpty && s.guidance.current == nil {
+                } else if moments.isEmpty && s.guidance.prompt(s) == nil {
                     Text(coaching ? "No coaching moments found yet. Mark a point to revisit it." :
                         "No observations yet. Click a face to follow it or press B to bookmark this point.")
                         .font(.callout).foregroundStyle(HUDStyle.secondary).padding(18)
@@ -237,8 +245,22 @@ struct ReplayRail: View {
     }
 
     @ViewBuilder private func participantReaction(_ id: Int) -> some View {
-        if let cue = s.reactionFeed.visible(s, frame: s.stageFrame)[id],
-           s.focus.pin?.epoch == cue.epoch, s.pinnedFace != nil {
+        let cue = s.reactionFeed.visible(s, frame: s.stageFrame)[id]
+        if s.options.showReactions, s.pinnedFace != nil, let turn = s.linkedTurns(s.stageFrame)[id],
+           let question = turn.question, turn.line.end <= (s.stageFrame?.time ?? -1),
+           turn.line.end > (cue?.end ?? -.infinity) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(question.title).font(.headline)
+                    Spacer()
+                    Button { s.replayTurn(turn.line) } label: {
+                        Label(HUDTime.clock(turn.line.start), systemImage: "play.fill").monospacedDigit()
+                    }.disabled(!s.canReplayTurn(turn.line)).deskControl("participant.replayQuestion", "Replay linked question")
+                }.foregroundStyle(HUDStyle.aqua)
+                Text("Linked turn").foregroundStyle(HUDStyle.secondary)
+                Text(verbatim: turn.line.text).lineLimit(3).help(turn.line.text)
+            }.font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
+        } else if let cue, s.focus.pin?.epoch == cue.epoch, s.pinnedFace != nil {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(cue.title).font(.system(size: 15, weight: .semibold))
@@ -247,6 +269,10 @@ struct ReplayRail: View {
                         Button { s.replay(moment) } label: {
                             Label(HUDTime.clock(cue.end), systemImage: "play.fill").monospacedDigit()
                         }.deskControl("participant.replayCue", "Replay this reaction")
+                    } else if let question = cue.matchedQuestion, s.canReplayTurn(question) {
+                        Button { s.replayTurn(question) } label: {
+                            Label(HUDTime.clock(cue.end), systemImage: "play.fill").monospacedDigit()
+                        }.deskControl("participant.replayMatch", "Replay possible speaker's question")
                     } else { Text(HUDTime.clock(cue.end)).monospacedDigit() }
                 }.foregroundStyle(HUDStyle.aqua)
                 Text(cue.origin == .sync ? "Possible speaker · mouth and audio timing" : cue.origin.rawValue)

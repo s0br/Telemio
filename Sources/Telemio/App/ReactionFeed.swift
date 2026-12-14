@@ -19,6 +19,8 @@ struct ParticipantCue: Sendable, Equatable {
     var resolved = false
     var repeatCount = 1
     var continuity: RecurringSpeaker.Continuity?
+    var reaction: ReactionEvent?
+    var matchedQuestion: TranscriptLine?
 
     var label: String {
         switch origin {
@@ -248,6 +250,7 @@ final class ReactionFeed {
                 var cue = ParticipantCue(id: "r-" + item.id, track: id, epoch: epoch, end: item.end,
                     available: available, origin: kind, title: title, quote: line?.text, details: facts,
                     prompt: ConversationCoach.prompt(item.label), resolved: item.resolved)
+                cue.reaction = item
                 if kind == .sync, let anchor = item.anchor, let evidence = matches[anchor] {
                     cue.apply(evidence, through: now.time)
                 }
@@ -259,9 +262,11 @@ final class ReactionFeed {
                case .corroborated = evidence.assessment,
                !recent.contains(where: { $0.end >= latest.end || $0.track == evidence.track }),
                ReactionExtractor.events(in: [latest]).isEmpty {
+                let question = ParticipantBadge(question: latest, tentativeSpeaker: true)
                 var cue = ParticipantCue(id: "timing-\(epoch)-\(latest.end)", track: evidence.track,
                     epoch: epoch, end: latest.end, available: latest.end, origin: .sync,
-                    title: "Timing match", quote: latest.text, details: [])
+                    title: question?.title ?? "Timing match", quote: latest.text, details: [])
+                if question != nil { cue.matchedQuestion = latest }
                 cue.apply(evidence, through: now.time)
                 result.append(cue)
             }

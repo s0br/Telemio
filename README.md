@@ -20,6 +20,12 @@ A buyer has named a success metric. You offered a smaller rollout, and the price
 
 Use **Settings → Coaching** to adjust when captions finish, turn on the floating prompt or opt into on-device question selection. Saved ratings can change future wording. [Implementation and verification plan](docs/adaptive-coaching.md)
 
+## Catch a change while you talk
+
+Choose **Microphone** in a live window to compare rhythm and pitch range with your earlier delivery. Add **App audio** to see when voices overlap or when you resume speaking before a reply. A single prompt explains what changed. With instant replay enabled, listen back to the last 15 seconds.
+
+Click a participant badge to inspect the source of a question, a stated reaction or a reviewer note. A **Speaker?** label keeps uncertain timing matches visible. [Live coaching examples and limits](docs/live-delivery.md)
+
 ## Follow one person through a conversation
 
 **New in 0.6.0 alpha.** Click a face in a recording to pin its close-up. If tracking drops, the inspector keeps the last clear frame with its timestamp or follows visible motion under **Zoom only**. Measurements resume when the selected track returns. Set a loop around a moment, check the words and listen to it again at half speed. With a speaker-labelled transcript, Telemio can flag a statement such as “I’m frustrated with setup.” You can correct the label, dismiss it or connect that turn to a visible track after checking the recording.

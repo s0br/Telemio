@@ -21,6 +21,7 @@ final class Session: ObservableObject {
     @Published var diagnostics = false
     private var preferences: UserDefaults?
     let reactionFeed = ReactionFeed()
+    private(set) var participantLinks = ParticipantLinkIndex()
     private var liveMatchConsent = false
     var canSuggestSpeaker: Bool {
         options.showReactions && options.suggestSpeakers &&
@@ -30,6 +31,7 @@ final class Session: ObservableObject {
         didSet {
             if let preferences { options.save(preferences) }
             if options.coachNow != oldValue.coachNow || options.coachFrequency != oldValue.coachFrequency ||
+               options.deliveryCoaching != oldValue.deliveryCoaching || options.audioContext != oldValue.audioContext ||
                options.localCoaching != oldValue.localCoaching || options.personalCoaching != oldValue.personalCoaching {
                 guidance.invalidateAdvice()
                 updateGuidance(force: true)
@@ -74,7 +76,7 @@ final class Session: ObservableObject {
     func installAvailableUpdate() {
         guard case .available(_, let latest) = updateState else { return }
         updateState = .downloading(latest: latest, progress: 0)
-        Task {
+        Task { [self] in
             do {
                 let finalState = try await UpdateChecker.downloadAndInstall(release: latest) { [weak self] progressState in
                     Task { @MainActor in self?.updateState = progressState }
@@ -142,6 +144,7 @@ final class Session: ObservableObject {
             cachedMoments = nil
             if reactionCache == nil {
                 reactionRevision = UUID()
+                participantLinks = ParticipantLinkIndex()
                 reactionFeed.reset()
                 reactionFeed.schedule(self)
             }
@@ -1685,6 +1688,15 @@ final class Session: ObservableObject {
         return recordingTrace(at: limit).last
     }
 
+    func replayRecentDelivery() {
+        guard mode == .live, !liveEnded, let range = rollingReplay?.window()?.range else {
+            message = "Live replay is not available yet."
+            return
+        }
+        // The replay player adds a 1.5 second lead-in and starts on a target.
+        replayLive(at: range.lowerBound + min(1.5, (range.upperBound - range.lowerBound) / 2))
+    }
+
     func replayLive(at time: Double) {
         guard mode == .live, !liveEnded, time.isFinite, let range = rollingReplay?.window()?.range,
               range.contains(time) else {
@@ -2178,6 +2190,7 @@ final class Session: ObservableObject {
     func loseInput(_ input: LiveInput, detail: String) {
         guard mode == .live, !liveEnded else { return }
         rollingReplay?.disable(input)
+        if input == .mic || input == .app { guidance.delivery.reset() }
         switch input {
         case .mic:
             microphone.append(liveMic.close(), live: true)

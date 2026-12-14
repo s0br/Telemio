@@ -1,89 +1,213 @@
 import SwiftUI
 
-/// Shared by playback and the live overlay. Never show quotes on a floating window.
+/// The floating window is anonymous and click-through. On the stage only
+/// evidence labels intercept a click. Reticles and names belong to the video.
 struct ParticipantOverlay: View {
     @ObservedObject var s: Session
     let frame: AnalysisFrame?
     var bottomInset: CGFloat = 0
+    var floating = false
 
     var body: some View {
-        let pin = s.focus.pin
-        let selected = pin?.face(in:frame)?.id
-        let cues = s.reactionFeed.visible(s, frame: frame)
         let style = s.options
-        let linked = s.linkedHUDSpeakers(frame)
-        return Canvas { ctx, size in
-            guard let frame, style.frames || style.labels else { return }
-            let bounds = CGRect(x:0,y:0,width:size.width,height:max(0,size.height-bottomInset))
-            ctx.clip(to: Path(bounds))
-            let scale = CGAffineTransform(scaleX:size.width,y:size.height)
-            let faces = frame.faces.filter { !$0.box.isEmpty && $0.id > 0 }.sorted {
-                ($0.id == selected ? 0 : 1, $0.id) < ($1.id == selected ? 0 : 1, $1.id)
-            }
-            let boxes = faces.map { $0.box.applying(scale).insetBy(dx:-4,dy:-4) }
-            var occupied = boxes
-            if let preview = pin?.zoomOnly(in:frame), preview.separateDetection == nil {
-                let rect = preview.box.applying(scale)
-                if style.frames {
-                    ctx.stroke(Path(roundedRect:rect,cornerRadius:6),with:.color(HUDStyle.aqua),
-                               style:StrokeStyle(lineWidth:2,dash:[6,4]))
-                }
-                occupied.append(rect)
-                if style.labels {
-                    let label = ctx.resolve(Text("Pinned zoom").font(.system(size:12,weight:.semibold)).foregroundColor(.black))
-                    let width = label.measure(in:CGSize(width:200,height:24)).width + 16
-                    if let badge = HUDPlacement.badge(near:rect,size:CGSize(width:width,height:22),
-                        bounds:bounds.insetBy(dx:3,dy:3),obstacles:occupied) {
-                        ctx.fill(Path(roundedRect:badge,cornerRadius:5),with:.color(HUDStyle.aqua))
-                        ctx.draw(label,at:CGPoint(x:badge.midX,y:badge.midY))
-                        occupied.append(badge)
+        if let frame, style.frames || style.labels {
+            let pin = s.focus.pin
+            let selected = pin?.face(in: frame)?.id
+            let zoom = pin?.zoomOnly(in: frame)
+            let cues = style.labels ? s.reactionFeed.visible(s, frame: frame) : [:]
+            let turns = floating ? [:] : s.linkedTurns(frame)
+            GeometryReader { geometry in
+                let layout = ParticipantLayout(frame: frame, selected: selected,
+                    zoom: zoom?.separateDetection == nil ? zoom?.box : nil, size: geometry.size,
+                    bottomInset: bottomInset, style: style, floating: floating, cues: cues, turns: turns)
+                ZStack(alignment: .topLeading) {
+                    if style.frames {
+                        Canvas { ctx, _ in
+                            ctx.clip(to: Path(layout.bounds))
+                            if let rect = layout.zoom {
+                                ctx.stroke(Path(roundedRect: rect, cornerRadius: 6), with: .color(HUDStyle.aqua),
+                                           style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                            }
+                            for face in layout.faces {
+                                Self.corners(ctx, box: face.box, pinned: face.id == selected, focused: pin != nil)
+                            }
+                        }.allowsHitTesting(false)
+                    }
+                    ForEach(layout.labels) { item in
+                        Group {
+                            if item.badge != nil && !floating {
+                                Button {
+                                    guard !s.seekPending, !s.liveEnded,
+                                          TrackPin(id: item.id, epoch: frame.sourceEpoch).face(in: s.currentFrame) != nil
+                                    else { return }
+                                    s.inspectTrack(item.id)
+                                } label: {
+                                    ParticipantTag(item: item).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("participant.badge.\(item.id)")
+                                .help("Show evidence for " + item.name)
+                            } else {
+                                ParticipantTag(item: item).allowsHitTesting(false)
+                            }
+                        }
+                        .position(x: item.rect.midX, y: item.rect.midY)
                     }
                 }
+                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             }
-            for (i,face) in faces.enumerated() {
-                let box = boxes[i]
-                let pinned = face.id == selected
-                let accent = pinned ? HUDStyle.aqua : Color.white.opacity(0.90)
-                if style.frames {
-                    let rect = Path(roundedRect:box,cornerRadius:6)
-                    ctx.stroke(rect,with:.color(.black.opacity(0.45)),lineWidth:pinned ? 4 : 2.8)
-                    ctx.stroke(rect,with:.color(accent.opacity(pin == nil || pinned ? 0.95 : 0.62)),lineWidth:pinned ? 2.3 : 1.2)
-                }
-                guard style.labels else { continue }
-                let name = linked[face.id] ?? "Person \(face.id)"
-                let primary = (pinned ? "Pinned  ·  " : "") + name
-                let titles = cues[face.id].map { [primary + "  ·  " + $0.label, $0.label] } ?? []
-                for title in titles + [primary, name, "#\(face.id)"] {
-                    let resolved = ctx.resolve(Text(title).font(.system(size:12,weight:.semibold))
-                        .foregroundColor(pinned ? .black : .white))
-                    let extent = resolved.measure(in:CGSize(width:400,height:24))
-                    guard let badge = HUDPlacement.badge(near:box,size:CGSize(width:ceil(extent.width)+16,height:22),
-                        bounds:bounds.insetBy(dx:3,dy:3),obstacles:occupied) else { continue }
-                    let reaction = titles.contains(title)
-                    let fill = pinned ? HUDStyle.aqua : reaction ? Color(red:0.11,green:0.24,blue:0.29) : Color.black.opacity(0.78)
-                    ctx.fill(Path(roundedRect:badge,cornerRadius:5),with:.color(fill))
-                    ctx.draw(resolved,at:CGPoint(x:badge.midX,y:badge.midY))
-                    occupied.append(badge)
-                    break
-                }
+            .allowsHitTesting(!floating)
+            .transaction { $0.disablesAnimations = true }
+        }
+    }
+
+    private static func corners(_ ctx: GraphicsContext, box: CGRect, pinned: Bool, focused: Bool) {
+        let length = min(16, min(box.width, box.height) * 0.13)
+        var ticks = Path()
+        for x in [box.minX, box.maxX] {
+            for y in [box.minY, box.maxY] {
+                ticks.move(to: CGPoint(x: x, y: y + (y == box.minY ? length : -length)))
+                ticks.addLine(to: CGPoint(x: x, y: y))
+                ticks.addLine(to: CGPoint(x: x + (x == box.minX ? length : -length), y: y))
             }
-        }.allowsHitTesting(false)
+        }
+        ctx.stroke(ticks, with: .color(.black.opacity(0.42)), lineWidth: pinned ? 4 : 2.6)
+        let tint = HUDStyle.aqua.opacity(pinned ? 1 : focused ? 0.55 : 0.82)
+        ctx.stroke(ticks, with: .color(tint), lineWidth: pinned ? 2.5 : 1.2)
     }
 }
 
-extension Session {
-    func linkedHUDSpeakers(_ frame: AnalysisFrame?) -> [Int:String] {
-        guard let frame, !seekPending, options.labels, !speakerLinks.isEmpty, mode == .recording else { return [:] }
-        var names = [Int:Set<String>]()
-        for link in speakerLinks where link.anchor.start <= frame.time && frame.time < link.anchor.end {
-            guard let ref = speakerLinkFrames.exact(at:link.sampleTime)?.frame,
-                  ref.sourceEpoch == frame.sourceEpoch,
-                  let source = TrackPin(id:link.track,epoch:ref.sourceEpoch).face(in:ref),
-                  FocusedAnalysis.overlap(source.box,link.box) >= 0.7,
-                  TrackPin(id:link.track,epoch:ref.sourceEpoch).face(in:frame) != nil,
-                  let line = link.anchor.resolve(in: lines), !line.speaker.isEmpty else { continue }
-            names[link.track,default:[]].insert(String(line.speaker.prefix(24)))
+struct ParticipantLayout {
+    struct Item: Identifiable {
+        let id: Int
+        let rect: CGRect
+        let name: String
+        let pinned: Bool
+        let badge: ParticipantBadge?
+        let stacked: Bool
+    }
+
+    let bounds: CGRect
+    let faces: [(id: Int, box: CGRect)]
+    let zoom: CGRect?
+    private(set) var labels = [Item]()
+
+    init(frame: AnalysisFrame, selected: Int?, zoom: CGRect?, size: CGSize, bottomInset: CGFloat,
+         style: ReviewOptions, floating: Bool, cues: [Int: ParticipantCue], turns: [Int: ParticipantLinkIndex.Turn]) {
+        let scale = CGAffineTransform(scaleX: size.width, y: size.height)
+        let area = CGRect(x: 0, y: 0, width: size.width, height: max(0, size.height - bottomInset))
+        bounds = area
+        self.zoom = zoom?.applying(scale)
+        faces = frame.faces.compactMap { face -> (id: Int, box: CGRect)? in
+            guard face.id > 0, !face.box.isEmpty else { return nil }
+            let box = face.box.applying(scale).insetBy(dx: -4, dy: -4)
+            return box.intersects(area) ? (face.id, box) : nil
+        }.sorted { ($0.id == selected ? 0 : 1, $0.id) < ($1.id == selected ? 0 : 1, $1.id) }
+        guard style.labels, area.width > 6, area.height > 6 else { return }
+        let space = area.insetBy(dx: 3, dy: 3)
+        var occupied = faces.map(\.box)
+        if let zoom = self.zoom { occupied.append(zoom) }
+
+        func place(_ id: Int, near box: CGRect, name: String, pinned: Bool, badge: ParticipantBadge?) -> Item? {
+            let nameWidth = ParticipantTag.width(name, font: ParticipantTag.nameFont) + (pinned ? 34 : 18)
+            let semanticWidth = badge.map(ParticipantTag.width) ?? 0
+            for stacked in [false, true] {
+                if stacked && badge == nil { break }
+                let width = stacked ? max(nameWidth, semanticWidth) : nameWidth + semanticWidth + (badge == nil ? 0 : 5)
+                let size = CGSize(width: width, height: stacked ? 54 : badge == nil ? 24 : 26)
+                guard let rect = HUDPlacement.badge(near: box, size: size, bounds: space, obstacles: occupied)
+                        ?? HUDPlacement.panel(near: box, size: size, bounds: space, obstacles: occupied) else { continue }
+                occupied.append(rect)
+                return Item(id: id, rect: rect, name: name, pinned: pinned, badge: badge, stacked: stacked)
+            }
+            return nil
         }
-        return names.compactMapValues { $0.count == 1 ? $0.first : nil }
+
+        if let zoom = self.zoom, let label = place(0, near: zoom, name: "Pinned zoom", pinned: true, badge: nil) {
+            labels.append(label)
+        }
+        var seen = Set<Int>()
+        for (id, box) in faces where seen.insert(id).inserted {
+            let label = ParticipantLabel(track: id, time: frame.time, cue: cues[id], turn: turns[id],
+                                         showReactions: style.showReactions, floating: floating)
+            let pinned = id == selected
+            if let badge = label.badge, let item = place(id, near: box, name: label.name, pinned: pinned, badge: badge) {
+                labels.append(item)
+            } else if let item = place(id, near: box, name: label.name, pinned: pinned, badge: nil)
+                        ?? place(id, near: box, name: "#\(id)", pinned: pinned, badge: nil) {
+                labels.append(item)
+            }
+        }
+    }
+}
+
+private struct ParticipantTag: View {
+    let item: ParticipantLayout.Item
+    static let nameFont = NSFont.systemFont(ofSize: 13, weight: .bold)
+    static let titleFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let sourceFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+
+    static func width(_ value: String, font: NSFont) -> CGFloat {
+        ceil((value as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    static func width(_ badge: ParticipantBadge) -> CGFloat {
+        let source = badge.source.isEmpty ? 0 : width(badge.source, font: sourceFont) + 5
+        return width(badge.title, font: titleFont) + source + 39
+    }
+
+    var body: some View {
+        let layout = item.stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 5))
+        layout {
+            HStack(spacing: 4) {
+                if item.pinned {
+                    Image(systemName: "pin.fill").font(.system(size: 11)).frame(width: 12).accessibilityLabel("Pinned")
+                }
+                Text(verbatim: item.name).font(Font(Self.nameFont))
+            }
+            .foregroundStyle(item.pinned ? HUDStyle.aqua : Color.white)
+            .padding(.horizontal, 8).frame(height: 24)
+            .background(.black.opacity(0.76), in: Capsule())
+            .overlay { if item.pinned { Capsule().strokeBorder(HUDStyle.aqua, lineWidth: 1) } }
+            if let badge = item.badge {
+                HStack(spacing: 5) {
+                    Image(systemName: badge.icon).font(.system(size: 12, weight: .bold)).frame(width: 13)
+                        .accessibilityHidden(!badge.reviewed).accessibilityLabel("Reviewed")
+                    if !badge.source.isEmpty {
+                        Text(verbatim: badge.source).font(Font(Self.sourceFont))
+                    }
+                    Text(verbatim: badge.title).font(Font(Self.titleFont)).foregroundStyle(.white)
+                }
+                .foregroundStyle(badge.tint)
+                .padding(.horizontal, 9).frame(height: 26)
+                .background(HUDStyle.panel.opacity(0.91), in: Capsule())
+                .background { Capsule().fill(badge.tint.opacity(0.2)) }
+                .overlay { Capsule().strokeBorder(badge.tint.opacity(0.92), lineWidth: 1) }
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.9)
+        .frame(width: item.rect.width, height: item.rect.height)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private extension ParticipantBadge {
+    var tint: Color {
+        switch kind {
+        case .question: Color(red: 0.56, green: 0.76, blue: 1)
+        case .interest: HUDStyle.mint
+        case .concern: Color(red: 1, green: 0.78, blue: 0.38)
+        case .statement: HUDStyle.aqua
+        case .note: HUDStyle.reviewed
+        }
+    }
+
+    var icon: String {
+        if reviewed { return "checkmark.circle.fill" }
+        switch kind {
+        case .question: return "questionmark"
+        case .note: return "note.text"
+        default: return "quote.opening"
+        }
     }
 }

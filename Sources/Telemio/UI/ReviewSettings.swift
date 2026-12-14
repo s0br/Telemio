@@ -15,8 +15,13 @@ struct ReviewSettings: View {
                 VStack(alignment:.leading,spacing:14) {
                     if s.settingsTab == 0 {
                         Text("Real-time coaching").font(.headline)
-                        Toggle("Suggest a question after a completed turn", isOn: $s.options.coachNow)
+                        Toggle("Show real-time coaching", isOn: $s.options.coachNow)
                             .accessibilityIdentifier("coach.enabled")
+                        Toggle("Coach my voice and turn timing", isOn: $s.options.deliveryCoaching)
+                            .disabled(!s.options.coachNow || !s.options.audioContext)
+                            .accessibilityIdentifier("coach.delivery")
+                        Text("Choose Microphone before a live call for rhythm and pitch cues. Add App audio for overlaps and reply timing. All analysis stays on this Mac.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Picker("Prompt frequency", selection: $s.options.coachFrequency) {
                             ForEach(CoachPolicy.Frequency.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
                         }.pickerStyle(.segmented).disabled(!s.options.coachNow)
@@ -47,7 +52,7 @@ struct ReviewSettings: View {
                         Text("Sales coach connects the conversation to a question you can ask. Observations lists individual movements and pauses.")
                             .foregroundStyle(.secondary)
                         Toggle("Include nearby visual changes as context", isOn: $s.options.visualContext)
-                        Toggle("Include pauses in the meeting audio", isOn: $s.options.audioContext)
+                        Toggle("Use audio context for pauses and delivery", isOn: $s.options.audioContext)
                         Toggle("Show reaction cues on participants and timeline", isOn: $s.options.showReactions)
                         Toggle("Suggest speakers using lip movement and audio", isOn: $s.options.suggestSpeakers)
                             .disabled(!s.options.showReactions || (s.mode == .live && !s.liveEnded))

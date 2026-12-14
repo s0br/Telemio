@@ -131,7 +131,16 @@ struct Desk: View {
                 Button("Edit or export transcript") { s.choose(.transcript) }.accessibilityIdentifier("desk.transcript").focused($focused, equals: .transcript).padding(12)
               }
             } else { captionBar }
-            if s.goalsEnabled {
+            if !s.diagnostics, case .delivery(let cue) = s.guidance.prompt(s) {
+              DeliveryStrip(title: cue.title, reason: cue.reason,
+                  mic: s.microphone.recent(at: s.time, span: DeliveryHistory.duration),
+                  meeting: s.appAudio ? s.voice.recent(at: s.time, span: DeliveryHistory.duration) : [],
+                  overlaps: s.guidance.delivery.timing.overlaps, now: s.time,
+                  replay: s.rollingReplay == nil ? nil : { s.replayRecentDelivery() },
+                  dismiss: { s.guidance.dismissPrompt(.delivery(cue), in: s) },
+                  snooze: { s.guidance.dismissPrompt(.delivery(cue), in: s, snooze: true) })
+                .padding(.vertical, 9)
+            } else if s.goalsEnabled {
               MomentumStrip(snapshot: s.coach, time: s.time, goal: s.goal, onSeek: s.seek,
                             onSetup: { s.showSetup = true })
                 .frame(height: 100).padding(.vertical, 5)

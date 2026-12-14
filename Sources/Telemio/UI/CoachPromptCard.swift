@@ -156,15 +156,25 @@ struct CoachPromptCard: View {
 }
 
 struct CoachOverlayBanner: View {
-    let cue: SalesIntelligence.Cue
+    let prompt: CoachStream.Prompt
+
+    var copy: (String, String, Color) {
+        switch prompt {
+        case .sales(let cue): (cue.kind.title, cue.question, cueAccent(cue))
+        case .delivery(let cue): ("Turn coaching", cue.title, cue.urgent ? HUDStyle.gold : HUDStyle.aqua)
+        case .nudge(let item) where item.kind == .checkIn:
+            ("Check in", "Invite another perspective.", HUDStyle.aqua)
+        case .nudge(let item): (item.title, item.question, HUDStyle.aqua)
+        }
+    }
 
     var body: some View {
-        let accent = cueAccent(cue)
+        let (title, question, accent) = copy
         HStack(spacing: 12) {
             RoundedRectangle(cornerRadius: 2, style: .continuous).fill(accent).frame(width: 3, height: 50)
             VStack(alignment: .leading, spacing: 5) {
-                Text(cue.kind.title.uppercased()).font(.system(size: 11, weight: .semibold)).tracking(0.6).foregroundStyle(accent).lineLimit(1)
-                Text(cue.question).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white).lineLimit(2)
+                Text(title.uppercased()).font(.system(size: 11, weight: .semibold)).tracking(0.6).foregroundStyle(accent).lineLimit(1)
+                Text(question).font(.system(size: 16, weight: .semibold)).foregroundStyle(.white).lineLimit(2)
             }
             Spacer(minLength: 0)
         }
@@ -172,5 +182,40 @@ struct CoachOverlayBanner: View {
         .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(accent.opacity(0.42), lineWidth: 1))
         .allowsHitTesting(false).accessibilityElement(children: .combine).accessibilityIdentifier("coach.overlay.banner")
+    }
+}
+
+struct NudgeCard: View {
+    @ObservedObject var s: Session
+    let item: ConversationNudge
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(item.title, systemImage: "bubble.left.and.bubble.right")
+                .font(.caption.weight(.semibold)).foregroundStyle(HUDStyle.aqua)
+            Text(item.question).font(.system(size: 14, weight: .semibold))
+            Text(item.reason).font(.callout).foregroundStyle(HUDStyle.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(item.line.speaker) · \(HUDTime.clock(item.line.start))")
+                    .font(.caption).foregroundStyle(HUDStyle.secondary).lineLimit(1)
+                Text(verbatim: item.line.text).lineLimit(2).font(.callout)
+            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+            HStack {
+                if s.canReplayTurn(item.line) {
+                    Button("Replay") { s.replayTurn(item.line) }
+                        .accessibilityIdentifier("coach.nudge.replay")
+                }
+                Button("Ask AI") { s.choose(.assistant, coachLine: item.line) }
+                Spacer()
+                Button("Pause 1 min") { s.guidance.dismissPrompt(.nudge(item), in: s, snooze: true) }
+                Button { s.guidance.dismissPrompt(.nudge(item), in: s) } label: {
+                    Image(systemName: "xmark").frame(width: 18, height: 18)
+                }.accessibilityLabel("Dismiss prompt")
+            }.buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(HUDStyle.aqua)
+        }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(HUDStyle.panel, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(HUDStyle.aqua.opacity(0.36)))
+            .accessibilityIdentifier("coach.nudge")
     }
 }

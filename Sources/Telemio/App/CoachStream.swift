@@ -59,7 +59,57 @@ final class CoachStream {
         refining = false
     }
 
+    enum Prompt: Equatable {
+        case delivery(DeliveryCoach.Cue)
+        case nudge(ConversationNudge)
+        case sales(SalesIntelligence.Cue)
+    }
+
+    let delivery = DeliveryCoach()
+    private var nudge: ConversationNudge?
+    private var through = 0.0
+    private var dismissed: SalesAnchor?
     private var policy = CoachPolicy()
+
+    /// The stage, sidebar and opt-in floating banner use one priority order.
+    /// Never ask a follow-up over someone else's reply.
+    func prompt(_ s: Session) -> Prompt? {
+        guard s.options.coachNow, !s.liveEnded, !s.seekPending,
+              !isSnoozed(s.time), s.mode != .idle else { return nil }
+        let audio = s.mode == .live && s.options.deliveryCoaching && s.options.audioContext && s.micAudio
+        if audio, let cue = delivery.cue, cue.urgent { return .delivery(cue) }
+        if audio && delivery.timing.ready && delivery.timing.meetingActive { return nil }
+        let contextual = nudge.flatMap { item -> ConversationNudge? in
+            let end = item.kind == .checkIn ? through : item.line.end
+            guard (0...18).contains(s.time - end), dismissed != SalesAnchor(item.line),
+                  s.options.coachFrequency != .essential else { return nil }
+            return item
+        }
+        if let contextual, contextual.kind != .checkIn { return .nudge(contextual) }
+        if let current, dismissed != SalesAnchor(current.line) { return .sales(current) }
+        if let contextual { return .nudge(contextual) }
+        if audio, let cue = delivery.cue { return .delivery(cue) }
+        return nil
+    }
+
+    func dismissPrompt(_ prompt: Prompt, in s: Session, snooze: Bool = false) {
+        guard self.prompt(s) == prompt else { return }
+        if snooze {
+            policy.snooze(at: s.time)
+            delivery.reset()
+            invalidateAdvice()
+            current = nil
+            evidence = []
+        } else {
+            switch prompt {
+            case .delivery: delivery.dismiss(at: s.time)
+            case .nudge(let item): dismissed = SalesAnchor(item.line)
+            case .sales(let cue): dismiss(cue, in: s)
+            }
+        }
+        s.objectWillChange.send()
+    }
+
     private var active: Input?
     private var scan: Task<Void, Never>?
     private var lastSelection = -Double.infinity
@@ -74,6 +124,8 @@ final class CoachStream {
             if active != nil { stop() }
             return
         }
+        if s.time < lastSelection - 0.05 { dismissed = nil }
+        if !isSnoozed(s.time) { delivery.update(s) }
         let count = track.completed(at: s.time)
         let goal = s.goalsEnabled ? s.goal : nil
         let learning = s.options.personalCoaching ? LearningKey(revision: s.learningRevision, excluding: s.currentLearningSource) : nil
@@ -95,6 +147,7 @@ final class CoachStream {
         evidence = []
         advice = [:]
         active = input
+        nudge = nil
         current = nil
         candidates = []
         guard count > 0 else {
@@ -103,6 +156,7 @@ final class CoachStream {
         }
         let start = DispatchTime.now().uptimeNanoseconds
         let lines = track.recent(completed: count)
+        through = lines.map(\.end).max() ?? 0
         let instant = s.time
         // Cancellation propagates even if the next seek returns to the same count.
         let preferences = learned?.0 == learning ? learned?.1 : nil
@@ -118,13 +172,15 @@ final class CoachStream {
                                                 through: instant)
                 if !item.evidence.isEmpty { proposals[cue.id] = item }
             }
-            return (cues.filter { proposals[$0.id] != nil }, proposals, preferred)
+            let nudge = ConversationNudge.choose(lines: lines, sellers: input.sellers, buyers: input.buyers, at: instant)
+            return (cues.filter { proposals[$0.id] != nil }, proposals, preferred, nudge)
         }
         scan = Task { [weak self, weak s] in
             let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             guard !Task.isCancelled, let self, let s, self.active == input else { return }
             self.candidates = result.0
             self.advice = result.1
+            self.nudge = result.3
             if let learning { self.learned = (learning, result.2) }
             self.select(s, input: input)
             self.lastProcessingMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -182,6 +238,7 @@ final class CoachStream {
 
     func resume(_ s: Session) {
         policy.resume()
+        delivery.update(s)
         if let active { select(s, input: active) }
         s.objectWillChange.send()
     }
@@ -190,7 +247,13 @@ final class CoachStream {
         guard current == cue else { return }
         invalidateAdvice()
         evidence = []
-        if snooze { policy.snooze(at: s.time) } else { policy.dismiss(cue) }
+        if snooze {
+            policy.snooze(at: s.time)
+            delivery.reset()
+        } else {
+            dismissed = SalesAnchor(cue.line)
+            policy.dismiss(cue)
+        }
         current = nil
         s.objectWillChange.send()
     }
@@ -212,9 +275,15 @@ final class CoachStream {
         return result.isEmpty ? nil : Array(result.suffix(200))
     }
 
-    func wait() async { await scan?.value }
+    func wait() async {
+        await scan?.value
+        await delivery.wait()
+    }
 
     func stop() {
+        delivery.reset()
+        nudge = nil
+        dismissed = nil
         invalidateAdvice()
         advice = [:]
         evidence = []
