@@ -41,6 +41,8 @@ final class WorkflowJourney {
                                      "reviewerMark", "anchorCleared", "persist", "goalEvidence"]
         if desktop {
             required.formUnion(["sources.snapshot", "recording.snapshot", "transcript.snapshot", "reactions.snapshot",
+                                "singleTranscript", "transcriptClosed", "commitSpeaker", "consentCleared",
+                                "noDirectSend", "unapproved", "sendAvailable", "previewClosed",
                                 "query", "stopKey", "hidden", "compact", "detailed", "detailDisabled",
                                 "reviewEdited", "markCancelled", "topicRejected", "reaction.loop.range",
                                 "reaction.replay.range", "historyVisible", "saveClosed", "inspectorHidden"])

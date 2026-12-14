@@ -8,6 +8,7 @@ struct Desk: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var focused: DeskSheet?
   @State private var returnFocus: DeskSheet?
+  @State private var presented: DeskSheet?
   private let ink = Color(white: 0.048)
   private let muted = HUDStyle.secondary
 
@@ -18,12 +19,21 @@ struct Desk: View {
       content.buttonStyle(.plain)
     } else {
       content
-        .onChange(of: s.sheet) { _, presented in
-          if let presented { returnFocus = presented }
+        // SwiftUI calls onDismiss before AppKit has finished retiring the
+        // sheet. Publishing another item during that transition can queue two
+        // copies. Keep the requested panel in the session and cancel stale work.
+        .task(id: s.sheet) {
+          guard let choice = s.sheet else { presented = nil; return }
+          await Task.yield()
+          guard !Task.isCancelled, s.sheet == choice else { return }
+          returnFocus = choice
+          presented = choice
         }
-        .sheet(item: $s.sheet, onDismiss: {
-          s.dismiss()
-          focused = returnFocus
+        .sheet(item: $presented, onDismiss: {
+          if s.sheet == nil || s.sheet == returnFocus {
+            s.dismiss()
+            focused = returnFocus
+          }
           returnFocus = nil
         }) { choice in
           VStack(spacing: 0) {

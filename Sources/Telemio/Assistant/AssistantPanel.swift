@@ -426,6 +426,7 @@ struct AssistantPanel: View {
             }
             HStack {
                 Button("Back") { approved = nil; previewed = nil }.keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("assistant.done")
                 Spacer()
                 Button(local ? "Send to 127.0.0.1" : "Send to OpenAI") {
                     guard canSend else { return }
