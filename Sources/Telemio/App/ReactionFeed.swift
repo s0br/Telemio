@@ -17,10 +17,14 @@ struct ParticipantCue: Sendable, Equatable {
     var details: [String]
     var prompt: String?
     var resolved = false
+    var repeatCount = 1
+    var continuity: RecurringSpeaker.Continuity?
 
     var label: String {
         switch origin {
-        case .sync: return "Speaker? · " + title
+        case .sync:
+            let count = repeatCount > 1 ? "\(repeatCount) turns · " : ""
+            return "Speaker? · " + count + title
         case .note: return "Note · " + title
         case .linked, .visual: return title
         }
@@ -97,6 +101,7 @@ final class ReactionFeed {
         let epoch: UInt64
         let revision: UUID
         let ids: [String]
+        let speakerThrough: Double?
         let audioThrough: Double
     }
 
@@ -138,6 +143,30 @@ final class ReactionFeed {
         return lo
     }
 
+    // CaptionTrack is ordered by start. Limit the UI lookup even on
+    // malformed imports with thousands of coincident captions.
+    private static func latest(_ lines: [TranscriptLine], through time: Double) -> TranscriptLine? {
+        let hi = upperBound(lines, at: time, by: \.start)
+        let lo = max(hi - 64, upperBound(lines, at: time - 20, by: \.start))
+        return lines[lo..<hi].filter {
+            $0.end <= time && time - $0.end < 8 && (2...12).contains($0.end - $0.start)
+        }.max { $0.end < $1.end }
+    }
+
+    /// A scene can reuse a track number after a short occlusion. Retire the
+    /// transient hint on any break, even if the old box is occupied again.
+    private func advance(in trace: [AnalysisFrame]) {
+        guard !cues.isEmpty else { return }
+        for i in cues.indices.reversed() where cues[i].origin == .sync {
+            guard var check = cues[i].continuity,
+                  check.advance(track: cues[i].track, epoch: cues[i].epoch, in: trace) else {
+                cues.remove(at: i)
+                continue
+            }
+            cues[i].continuity = check
+        }
+    }
+
     func refresh(_ s: Session) {
         guard s.options.showReactions, s.mode != .idle, !s.seekPending, !s.liveEnded,
               let now = s.currentFrame, let epoch = now.sourceEpoch, epoch > 0,
@@ -152,15 +181,17 @@ final class ReactionFeed {
         let live = s.mode == .live
         let match = s.canSuggestSpeaker
         let options = s.options
-        let audioEnd = min(recent.last?.end ?? 0, s.voice.points.last?.time ?? 0)
-        if recent.isEmpty && request == nil { return }
+        let latest = match ? Self.latest(s.lines, through: now.time) : nil
+        let audioEnd = min(max(latest?.end ?? 0, recent.last?.end ?? 0), s.voice.points.last?.time ?? 0)
+        if recent.isEmpty && latest == nil && request == nil { return }
         let key = Request(scope: s.speakerLinkScope, epoch: epoch, revision: revision,
-                          ids: recent.map(\.id), audioThrough: audioEnd)
-        guard key != request else { return }
+                          ids: recent.map(\.id), speakerThrough: latest?.end, audioThrough: audioEnd)
+        guard key != request else { advance(in: s.trace); return }
         pending?.cancel()
         request = key
         cues = []
-        guard !recent.isEmpty else { return }
+        guard !recent.isEmpty || latest != nil else { return }
+        let links = s.speakerLinks
         let store = s.speakerLinkFrames
         let history = mouths.samples
         // The downsampled history deliberately skips frames. A manual note can
@@ -169,6 +200,20 @@ final class ReactionFeed {
         let lines = s.lines, audio = s.voice, events = s.events
         let worker = Task.detached(priority: .userInitiated) { () -> [ParticipantCue] in
             var result = [ParticipantCue]()
+            var matches: [SalesAnchor: RecurringSpeaker.Match] = [:]
+            if match, latest != nil, !audio.points.isEmpty {
+                let frames: [MouthSynchronization.Snapshot]
+                if live {
+                    // Include every delivered frame in the recent trace, even
+                    // if the downsampled ring omitted a brief occlusion.
+                    let first = exactLive.first?.time ?? .infinity
+                    frames = history.prefix { $0.time < first } + exactLive.map(MouthSynchronization.Snapshot.init)
+                } else {
+                    frames = RecurringSpeaker.samples(in: store, through: now.time)
+                }
+                matches = RecurringSpeaker.matches(lines: lines, links: links, frames: frames, audio: audio,
+                    source: live ? .application : .file(track: key.scope.track), epoch: epoch, through: now.time)
+            }
             for item in recent {
                 guard !Task.isCancelled else { return [] }
                 let line = item.anchor?.resolve(in: lines)
@@ -188,13 +233,9 @@ final class ReactionFeed {
                     kind = item.evidence == .reviewer ? .note : .linked
                     available = max(time, item.end)
                 } else {
-                    guard item.track == nil, match, item.evidence != .reviewer, let line,
-                          (2...12).contains(line.end - line.start), !samples.isEmpty else { continue }
-                    let frames = live ? history : store.nearby(at: line.end, seconds: line.end - line.start + 0.001,
-                        maxFrames: 1_440).map(MouthSynchronization.Snapshot.init)
-                    guard let candidate = ReactionAttribution.suggestedTrack(for: line, lines: lines, samples: frames,
-                        audio: samples, epoch: epoch) else { continue }
-                    id = candidate
+                    guard item.track == nil, item.evidence != .reviewer,
+                          let anchor = item.anchor, let candidate = matches[anchor] else { continue }
+                    id = candidate.track
                     kind = .sync
                     available = item.end
                 }
@@ -205,9 +246,25 @@ final class ReactionFeed {
                     ReactionContext.details(for: $0, track: id, epoch: epoch,
                         movements: options.visualContext ? events : [], audio: options.audioContext ? samples : [])
                 } ?? []
-                result.append(ParticipantCue(id: "r-" + item.id, track: id, epoch: epoch, end: item.end,
+                var cue = ParticipantCue(id: "r-" + item.id, track: id, epoch: epoch, end: item.end,
                     available: available, origin: kind, title: title, quote: line?.text, details: facts,
-                    prompt: ConversationCoach.prompt(item.label), resolved: item.resolved))
+                    prompt: ConversationCoach.prompt(item.label), resolved: item.resolved)
+                if kind == .sync, let anchor = item.anchor, let evidence = matches[anchor] {
+                    cue.apply(evidence, through: now.time)
+                }
+                result.append(cue)
+            }
+            // A neutral utterance can corroborate timing without inventing a
+            // reaction. Do not resurrect dismissed wording or replace a note.
+            if let latest, let evidence = matches[SalesAnchor(latest)],
+               case .corroborated = evidence.assessment,
+               !recent.contains(where: { $0.end >= latest.end || $0.track == evidence.track }),
+               ReactionExtractor.events(in: [latest]).isEmpty {
+                var cue = ParticipantCue(id: "timing-\(epoch)-\(latest.end)", track: evidence.track,
+                    epoch: epoch, end: latest.end, available: latest.end, origin: .sync,
+                    title: "Timing match", quote: latest.text, details: [])
+                cue.apply(evidence, through: now.time)
+                result.append(cue)
             }
             return result
         }
@@ -215,6 +272,7 @@ final class ReactionFeed {
             let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             guard !Task.isCancelled, let self, let s, self.request == key, s.speakerLinkScope == key.scope else { return }
             self.cues = result
+            self.advance(in: s.trace)
             s.objectWillChange.send()
         }
     }
@@ -262,6 +320,15 @@ final class ReactionFeed {
 }
 
 extension ParticipantCue {
+    fileprivate mutating func apply(_ evidence: RecurringSpeaker.Match, through time: Double) {
+        continuity = RecurringSpeaker.Continuity(time: time, box: evidence.lastBox)
+        guard case let .corroborated(total, confirmed) = evidence.assessment else { return }
+        repeatCount = total
+        let detail = confirmed == 0 ? "Mouth timing matched this track in \(total) separate turns." :
+            "\(total) separate turns on this track, including \(confirmed) reviewed earlier."
+        details.insert(detail + " This turn is unconfirmed.", at: 0)
+    }
+
     static func tilt(_ m: ReplayMoment) -> Self? {
         guard m.kind == .tilt,
               !m.id.allSatisfy(\.isWhitespace),
