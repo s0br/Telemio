@@ -84,6 +84,7 @@ struct MouthSynchronization {
         var firstBox: CGRect
         var lastTime: Double
         var interrupted = false
+        var visibleBins = 0
     }
 
     let window: Window
@@ -142,11 +143,14 @@ struct MouthSynchronization {
             }
         }
         func uniqueBox(for id: Int) -> CGRect? {
-            let hits = faces.filter { $0.id == id }
-            guard hits.count == 1, let hit = hits.first, !hit.box.isEmpty,
-                  !faces.contains(where: { $0.id != id && FocusedAnalysis.overlap($0.box, hit.box) >= 0.25 })
-            else { return nil }
-            return hit.box
+            guard let hit = faces.firstIndex(where: { $0.id == id }) else { return nil }
+            let box = faces[hit].box
+            guard !box.isEmpty else { return nil }
+            for index in faces.indices where index != hit {
+                let other = faces[index]
+                if other.id == id || FocusedAnalysis.overlap(other.box, box) >= 0.25 { return nil }
+            }
+            return box
         }
     }
 
@@ -165,22 +169,41 @@ struct MouthSynchronization {
         epoch = frame.sourceEpoch
         let bin = Int(floor((frame.time - window.start) * 10 + 1e-6))
         guard audio.indices.contains(bin) else { return }
-        var seen = Set<Int>()
+        let binCount = audio.count
+        let time = frame.time
+        func update(_ track: inout Track, box: CGRect, gap: Double) {
+            if !track.firstBox.intersects(box) || time - track.lastTime > 0.25 {
+                track.interrupted = true
+            }
+            track.lastTime = time
+            if track.bins[bin].count == 0 { track.visibleBins += 1 }
+            track.bins[bin].total += gap
+            track.bins[bin].count += 1
+        }
+
+        // Track IDs need not be dense. Most frames use the first 64 IDs.
+        var seen: UInt64 = 0
+        var otherIDs = Set<Int>()
         for face in frame.faces {
-            guard face.id > 0, seen.insert(face.id).inserted else { interrupted = true; return }
+            guard face.id > 0 else { interrupted = true; return }
+            if face.id <= 64 {
+                let bit = UInt64(1) << (face.id - 1)
+                guard seen & bit == 0 else { interrupted = true; return }
+                seen |= bit
+            } else if !otherIDs.insert(face.id).inserted {
+                interrupted = true
+                return
+            }
             guard let gap = face.gap, (0...100).contains(gap) else { continue }
-            if tracks[face.id] == nil {
+            if let index = tracks.index(forKey: face.id) {
+                update(&tracks.values[index], box: face.box, gap: gap)
+            } else {
                 guard tracks.count < 32 else { interrupted = true; return }
-                tracks[face.id] = Track(bins: Array(repeating: Bin(), count: audio.count),
-                                        firstBox: face.box, lastTime: frame.time)
+                var track = Track(bins: Array(repeating: Bin(), count: binCount),
+                                  firstBox: face.box, lastTime: time)
+                update(&track, box: face.box, gap: gap)
+                tracks[face.id] = track
             }
-            guard let box = tracks[face.id]?.firstBox, let last = tracks[face.id]?.lastTime else { continue }
-            if !box.intersects(face.box) || frame.time - last > 0.25 {
-                tracks[face.id]?.interrupted = true
-            }
-            tracks[face.id]?.lastTime = frame.time
-            tracks[face.id]?.bins[bin].total += gap
-            tracks[face.id]?.bins[bin].count += 1
         }
     }
 
@@ -203,31 +226,45 @@ struct MouthSynchronization {
     /// Return only per-window evidence. The labelled target point is never
     /// consulted until Summary scores an independently selected candidate.
     func assessment() -> Assessment {
-        let available = audio.compactMap { $0 }.count
-        let visible = tracks.values.lazy.filter { !$0.interrupted }
-            .map { $0.bins.filter { $0.count > 0 }.count }.max() ?? 0
+        let binCount = audio.count
+        var available = 0
+        for sample in audio where sample != nil {
+            available += 1
+        }
+        let visible = tracks.values.lazy.filter { !$0.interrupted }.map { $0.visibleBins }.max() ?? 0
         var ranked: [Candidate] = []
         func report(_ reason: Assessment.Refusal?) -> Assessment {
-            Assessment(expectedBins: audio.count, audioBins: available, mouthBins: visible,
+            Assessment(expectedBins: binCount, audioBins: available, mouthBins: visible,
                        pitchedBins: periodic, ranked: ranked, refusal: reason)
         }
         guard window.exclude != true else { return report(.excluded) }
         guard !interrupted else { return report(.discontinuous) }
-        guard available * 5 >= audio.count * 4 else { return report(.missingAudio) }
+        // Require at least 80% coverage, rounded up to a whole number of bins.
+        let minPairs = (binCount * 4 + 4) / 5
+        guard available >= minPairs else { return report(.missingAudio) }
         guard periodic >= 6 else { return report(.quiet) }
-        guard visible * 5 >= audio.count * 4 else { return report(.missingVideo) }
-        for (id, track) in tracks where !track.interrupted {
+        guard visible >= minPairs else { return report(.missingVideo) }
+
+        var means = [Double?](repeating: nil, count: binCount)
+        var pairs = [(Double, Double)]()
+        pairs.reserveCapacity(binCount)
+        for (id, track) in tracks where !track.interrupted && track.visibleBins >= minPairs {
+            for i in means.indices { means[i] = track.bins[i].mean }
             var best = -1.0, delay = 0, paired = 0
             for lag in -3...3 {
-                var pairs: [(Double, Double)] = []
-                for i in audio.indices {
-                    let j = i + lag
-                    guard track.bins.indices.contains(j), let x = audio[i], let y = track.bins[j].mean else { continue }
-                    pairs.append((x, y))
+                let start = max(0, -lag)
+                let end = min(binCount, binCount - lag)
+                guard end - start >= minPairs else { continue }
+                pairs.removeAll(keepingCapacity: true)
+                for i in start..<end {
+                    if let x = audio[i], let y = means[i + lag] {
+                        pairs.append((x, y))
+                    }
                 }
+                guard pairs.count >= minPairs, let score = correlation(pairs[...]),
+                      score > best else { continue }
                 let half = pairs.count / 2
-                guard pairs.count * 5 >= audio.count * 4, let score = correlation(pairs[...]),
-                      score > best, let early = correlation(pairs.prefix(half)), early >= 0.45,
+                guard let early = correlation(pairs.prefix(half)), early >= 0.45,
                       let late = correlation(pairs.suffix(half)), late >= 0.45 else { continue }
                 best = score
                 delay = lag * 100

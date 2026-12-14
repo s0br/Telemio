@@ -115,7 +115,7 @@ final class FaceDetector {
             return faces
         }
         let size = Self.orientedSize(of: buffer, orientation: orientation)
-        return try detect(VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation), size: size)
+        return try detect(size: size) { VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation) }
     }
 
     func detect(_ image: CGImage) throws -> [Detection] {
@@ -123,7 +123,9 @@ final class FaceDetector {
         if let engine = coreML, let faces = try? engine.detect(image) {
             return faces
         }
-        return try detect(VNImageRequestHandler(cgImage: image), size: CGSize(width: image.width, height: image.height))
+        return try detect(size: CGSize(width: image.width, height: image.height)) {
+            VNImageRequestHandler(cgImage: image)
+        }
     }
 
     /// Stage 1: runs revision-3 face rectangle detection, returning clean observations
@@ -190,19 +192,23 @@ final class FaceDetector {
                                   faceConfidences: faceConfidences, faceCentroids: faceCentroids)
     }
 
-    private func detect(_ handler: VNImageRequestHandler, size: CGSize) throws -> [Detection] {
+    private func detect(size: CGSize, makeHandler: () -> VNImageRequestHandler) throws -> [Detection] {
+        let handler = makeHandler()
         try handler.perform([rectanglesRequest])
         let faces = rectanglesRequest.results ?? []
         guard !faces.isEmpty else { return [] }
         request.inputFaceObservations = faces
         defer { request.inputFaceObservations = nil }
         try handler.perform([request])
-        return withHeadPitch(extractDetections(request.results ?? [], size: size), on: handler)
+        // Automatic landmark localization can leave a pitch-less rectangle
+        // result on its handler. Use a fresh handler for the revision-3 pass
+        // on the same image, only when pitch is missing.
+        return withHeadPitch(extractDetections(request.results ?? [], size: size), on: makeHandler())
     }
 
-    private func withHeadPitch(_ input: [Detection], on handler: VNImageRequestHandler) -> [Detection] {
+    private func withHeadPitch(_ input: [Detection], on handler: @autoclosure () -> VNImageRequestHandler) -> [Detection] {
         guard input.contains(where: { $0.geometry != nil && $0.geometry?.pitch == nil }) else { return input }
-        do { try handler.perform([poseRequest]) } catch { return input }
+        do { try handler().perform([poseRequest]) } catch { return input }
         guard let results = poseRequest.results, !results.isEmpty else { return input }
         let boxes = results.map { face in
             let b = face.boundingBox

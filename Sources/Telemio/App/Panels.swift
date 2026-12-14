@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct DeskPanel: View {
   @ObservedObject var s: Session
   let choice: DeskSheet
+  @Environment(\.dismiss) private var dismissPanel
   @State private var pending: Review?
   @State private var linking: Review?
   @State private var consent = false
@@ -29,7 +30,7 @@ struct DeskPanel: View {
         Text(title).font(.title2.weight(.semibold))
         Spacer()
         if s.busy { ProgressView().controlSize(.small) }
-        Button("Close", action: s.dismiss).accessibilityIdentifier("panel.close").keyboardShortcut(.cancelAction)
+        Button("Close") { dismissPanel() }.accessibilityIdentifier("panel.close").keyboardShortcut(.cancelAction)
       }
       Divider()
       if !s.message.isEmpty {
@@ -46,7 +47,8 @@ struct DeskPanel: View {
       case .history: history
       case .assistant, .moments, .replay, .voices, .sequences: EmptyView()
       }
-    }.padding(22).frame(width: choice == .compare ? 790 : 590)
+    }.padding(22).frame(width: choice == .compare ? 790 : 590,
+                          height: choice == .transcript ? 548 : nil, alignment: .topLeading)
       .background(HUDStyle.panel).tint(HUDStyle.aqua)
       .confirmationDialog(
         "Remove the saved review for \(pending?.title ?? "")?",
@@ -135,6 +137,11 @@ struct DeskPanel: View {
         Toggle("Upper body", isOn: $capturePose)
         Toggle("Caption drafts", isOn: $s.recognizeCaptions)
       }
+      if s.micAudio && s.options.coachNow && s.options.audioContext && s.options.deliveryCoaching {
+        Text(s.appAudio ? "Live coaching uses mic rhythm, pitch and turn timing with the app mix."
+                        : "Live coaching uses mic rhythm and pitch. Add App audio for turn timing.")
+          .font(.callout).foregroundStyle(HUDStyle.secondary)
+      }
       if s.appAudio {
         Toggle("Transcribe app audio on this Mac", isOn: $s.transcribeApp)
       }
@@ -203,8 +210,15 @@ struct DeskPanel: View {
       if s.reviewToEdit == nil {
         ArchivePrivacyControls(store: s.reviewArchive, updated: { s.reloadHistory() })
       }
+      if !s.goalsEnabled && s.reviewToEdit == nil && s.history.contains(where: { $0.coachingFeedback?.isEmpty == false }) {
+        MeetingLearningView(s: s)
+      }
       if s.goalsEnabled && s.reviewToEdit == nil {
-        Text("OUTCOMES  /  DISTINCT MEETINGS").font(.caption.bold()).tracking(1).foregroundStyle(HUDStyle.aqua)
+        HStack {
+          Text("OUTCOMES  /  DISTINCT MEETINGS").font(.caption.bold()).tracking(1).foregroundStyle(HUDStyle.aqua)
+          Spacer()
+          MeetingLearningView(s: s)
+        }
         ScrollView {
           Text(s.goalReport + "\n\nNEXT-STEP AGREEMENT\n" + s.learning).font(.callout).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)

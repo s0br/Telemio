@@ -38,11 +38,73 @@ struct ReplayRail: View {
     @State private var showWords = false
     private var coaching: Bool { s.options.timeline == .coach }
     private var moments: [ReplayMoment] {
-        s.mode == .live ? Array(s.timelineMoments.suffix(6).reversed()) : s.timelineMoments
+        let rows = s.mode == .live ? Array(s.timelineMoments.suffix(6).reversed()) : s.timelineMoments
+        guard coaching, !showWords, let prompt = s.guidance.prompt(s) else { return rows }
+        switch prompt {
+        case .sales(let item): return rows.filter { !$0.duplicatesPrompt(item.line) }
+        case .nudge(let item): return rows.filter { !$0.duplicatesPrompt(item.line) }
+        case .delivery: return rows
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if coaching && !showWords && !s.seekPending && s.options.coachNow {
+                let prompt = s.guidance.prompt(s)
+                if case .nudge(let item) = prompt {
+                    NudgeCard(s: s, item: item)
+                        .padding(.horizontal, 10).padding(.top, 10).layoutPriority(1)
+                } else if case .sales(let cue) = prompt {
+                    CoachPromptCard(s: s, cue: cue, live: s.mode == .live, canReplay: s.canReplayTurn(cue.line),
+                                    replay: { s.replayTurn(cue.line) },
+                                    ask: { s.choose(.assistant, coachLine: cue.line) },
+                                    dismiss: { s.guidance.dismiss(cue, in: s) },
+                                    snooze: { s.guidance.dismiss(cue, in: s, snooze: true) },
+                                    rate: { s.guidance.rate(cue, helpful: $0) })
+                        .padding(.horizontal, 10).padding(.top, 10).layoutPriority(1)
+                } else if s.guidance.isSnoozed(s.time) {
+                    HStack {
+                        Text("Coaching paused").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Resume") { s.guidance.resume(s) }.foregroundStyle(HUDStyle.aqua)
+                    }.padding(14)
+                }
+            }
+            if s.selected != nil || s.pendingPick != nil {
+                if preview {
+                    // ImageRenderer cannot snapshot the AppKit scroll container.
+                    VStack(alignment: .leading, spacing: 0) { pinned }
+                        .fixedSize(horizontal: false, vertical: true).layoutPriority(0.5)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) { pinned }
+                    }.frame(maxHeight: 382).layoutPriority(0.5)
+                }
+            }
+            header
+            if !preview && coaching && !showWords && !s.lines.isEmpty {
+                HStack {
+                    TurnReview(s: s)
+                    Spacer()
+                    if s.options.coachNow {
+                        Text(s.mode == .live ? "Completed turns" : "Full recording")
+                            .font(.caption).foregroundStyle(HUDStyle.secondary)
+                    }
+                }.padding(.horizontal,18).padding(.bottom,10)
+            }
+            timeline
+            Spacer(minLength:0)
+            Divider()
+            if s.mode == .recording {
+                Label(s.loop.isActive && !s.loop.repeating ? "Playing selected range" : "Replay includes surrounding context",
+                      systemImage: "play.rectangle")
+                    .font(.system(size:12,weight:.medium)).foregroundStyle(HUDStyle.secondary).padding(16)
+            }
+        }.buttonStyle(.plain).frame(maxHeight:.infinity,alignment:.topLeading)
+            .background(HUDStyle.panel)
+    }
+
+    @ViewBuilder private var pinned: some View {
             if let pick = s.pendingPick {
                 VStack(alignment:.leading,spacing:8) {
                     HStack {
@@ -59,6 +121,7 @@ struct ReplayRail: View {
                     Label("Pinned  ·  Person \(id)", systemImage: "pin.fill")
                         .font(.system(size: 15, weight: .semibold))
                     Spacer()
+                    if !preview { ParticipantInsightsView(s: s, track: id) }
                     Button { s.inspectTrack(nil) } label: {
                         Image(systemName: "xmark").frame(width: 26,height: 26)
                     }.deskControl("track.clear","Unpin participant")
@@ -73,6 +136,9 @@ struct ReplayRail: View {
                 }
                 Divider().padding(.top,12)
             }
+    }
+
+    private var header: some View {
             HStack {
                 Text(showWords ? "Reactions" : coaching ? "Sales coach" : "Observations")
                     .font(.system(size: 20,weight: .semibold))
@@ -98,6 +164,9 @@ struct ReplayRail: View {
                     }.deskControl("review.wording",showWords ? "Return to timeline" : "Review reactions")
                 }
             }.padding(.horizontal,18).frame(height:54)
+    }
+
+    @ViewBuilder private var timeline: some View {
             if (s.mode == .recording || coaching) && !showWords {
                 if coaching && s.lines.isEmpty {
                     VStack(alignment:.leading,spacing:8) {
@@ -111,7 +180,7 @@ struct ReplayRail: View {
                             Button("Import captions…") { s.captions() }
                         }
                     }.padding(17).foregroundStyle(HUDStyle.aqua)
-                } else if moments.isEmpty {
+                } else if moments.isEmpty && s.guidance.prompt(s) == nil {
                     Text(coaching ? "No coaching moments found yet. Mark a point to revisit it." :
                         "No observations yet. Click a face to follow it or press B to bookmark this point.")
                         .font(.callout).foregroundStyle(HUDStyle.secondary).padding(18)
@@ -137,15 +206,6 @@ struct ReplayRail: View {
                     if let track = s.selected { BodyReviewPanel(s: s, track: track).padding(16) }
                 }
             }
-            Spacer(minLength:0)
-            Divider()
-            if s.mode == .recording {
-                Label(s.loop.isActive && !s.loop.repeating ? "Playing selected range" : "Replay includes surrounding context",
-                      systemImage: "play.rectangle")
-                    .font(.system(size:12,weight:.medium)).foregroundStyle(HUDStyle.secondary).padding(16)
-            }
-        }.buttonStyle(.plain).frame(maxHeight:.infinity,alignment:.topLeading)
-            .background(HUDStyle.panel)
     }
 
     private var visualChanges: some View {
@@ -185,8 +245,22 @@ struct ReplayRail: View {
     }
 
     @ViewBuilder private func participantReaction(_ id: Int) -> some View {
-        if let cue = s.reactionFeed.visible(s, frame: s.stageFrame)[id],
-           s.focus.pin?.epoch == cue.epoch, s.pinnedFace != nil {
+        let cue = s.reactionFeed.visible(s, frame: s.stageFrame)[id]
+        if s.options.showReactions, s.pinnedFace != nil, let turn = s.linkedTurns(s.stageFrame)[id],
+           let question = turn.question, turn.line.end <= (s.stageFrame?.time ?? -1),
+           turn.line.end > (cue?.end ?? -.infinity) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(question.title).font(.headline)
+                    Spacer()
+                    Button { s.replayTurn(turn.line) } label: {
+                        Label(HUDTime.clock(turn.line.start), systemImage: "play.fill").monospacedDigit()
+                    }.disabled(!s.canReplayTurn(turn.line)).deskControl("participant.replayQuestion", "Replay linked question")
+                }.foregroundStyle(HUDStyle.aqua)
+                Text("Linked turn").foregroundStyle(HUDStyle.secondary)
+                Text(verbatim: turn.line.text).lineLimit(3).help(turn.line.text)
+            }.font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
+        } else if let cue, s.focus.pin?.epoch == cue.epoch, s.pinnedFace != nil {
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(cue.title).font(.system(size: 15, weight: .semibold))
@@ -195,6 +269,10 @@ struct ReplayRail: View {
                         Button { s.replay(moment) } label: {
                             Label(HUDTime.clock(cue.end), systemImage: "play.fill").monospacedDigit()
                         }.deskControl("participant.replayCue", "Replay this reaction")
+                    } else if let question = cue.matchedQuestion, s.canReplayTurn(question) {
+                        Button { s.replayTurn(question) } label: {
+                            Label(HUDTime.clock(cue.end), systemImage: "play.fill").monospacedDigit()
+                        }.deskControl("participant.replayMatch", "Replay possible speaker's question")
                     } else { Text(HUDTime.clock(cue.end)).monospacedDigit() }
                 }.foregroundStyle(HUDStyle.aqua)
                 Text(cue.origin == .sync ? "Possible speaker · mouth and audio timing" : cue.origin.rawValue)

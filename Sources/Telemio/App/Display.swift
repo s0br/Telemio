@@ -35,13 +35,15 @@ private struct OverlayView: View {
     @ObservedObject var session: Session
     var body: some View {
         GeometryReader { geo in
-            let regions = LiveHUDRegions(size: geo.size, goals: session.goalsEnabled,
+            let prompt = session.options.coachNow && session.options.coachOnCall && !session.diagnostics
+                ? session.guidance.prompt(session) : nil
+            let regions = LiveHUDRegions(size: geo.size, goals: session.goalsEnabled || prompt != nil,
                                          captions: session.recognizeCaptions || session.transcribeApp,
                                          streams: (session.appAudio ? 1 : 0) + (session.micAudio ? 1 : 0),
                                          faces: session.currentFrame?.faces ?? [])
             ZStack(alignment: .bottom) {
                 if !session.diagnostics {
-                    ParticipantOverlay(s:session,frame:session.currentFrame,bottomInset:regions.bottomInset)
+                    ParticipantOverlay(s:session,frame:session.currentFrame,bottomInset:regions.bottomInset, floating:true)
                 } else if session.showHUD {
                     FaceHUD(frame: session.currentFrame, history: session.trace,
                             selected: session.selected, showDetails: session.showDetails,
@@ -68,7 +70,9 @@ private struct OverlayView: View {
                         .frame(width: 58, height: 58).position(x: 48, y: 48).accessibilityHidden(true)
                 }
                 #endif
-                if regions.showGoal {
+                if regions.showGoal, let prompt {
+                    CoachOverlayBanner(prompt: prompt).padding(.horizontal, 10).padding(.bottom, regions.goalOffset)
+                } else if regions.showGoal {
                     MomentumStrip(snapshot: session.coach, time: session.time, goal: session.goal,
                                   onSeek: { _ in }).frame(height: 90).padding(.horizontal, 10).padding(.bottom, regions.goalOffset)
                 }
@@ -139,13 +143,6 @@ struct Stage: View {
                         .position(x: p.x*viewport.width+10,y:p.y*viewport.height+11)
                 }
                 #endif
-                if !s.diagnostics && !s.seekPending && !s.liveEnded {
-                    ParticipantOverlay(s:s,frame:displayed)
-                } else if s.diagnostics && s.showHUD {
-                    FaceHUD(frame: displayed, history: s.trace, selected: s.selected, showDetails: s.showDetails,
-                            reviewedCue: s.reviewedHUDCue)
-                        .allowsHitTesting(false)
-                }
             }.frame(width: viewport.width, height: viewport.height).clipShape(RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
                 .onTapGesture { point in
@@ -158,6 +155,15 @@ struct Stage: View {
                     } else if s.mode == .recording && !s.playing && displayed == nil && !viewport.isEmpty {
                         s.pickAheadOfIndex(CGPoint(x: point.x/viewport.width, y: point.y/viewport.height))
                     } else { s.togglePlayback() }
+                }
+                .overlay {
+                    if !s.diagnostics && !s.seekPending && !s.liveEnded {
+                        ParticipantOverlay(s:s,frame:displayed)
+                    } else if s.diagnostics && s.showHUD {
+                        FaceHUD(frame: displayed, history: s.trace, selected: s.selected, showDetails: s.showDetails,
+                                reviewedCue: s.reviewedHUDCue)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .position(x: viewport.midX, y: viewport.midY)
         }.background(Color.black.opacity(0.4))

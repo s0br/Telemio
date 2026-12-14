@@ -35,9 +35,9 @@ Tools/scenario_client.py Tools/test_scenario_client.py scripts/review-scenarios.
 Tools/replay_demo.py Tools/test_replay_demo.py
 engine/Cargo.toml engine/Cargo.lock engine/src/lib.rs engine/src/assignment.rs
 engine/src/tests.rs engine/src/voice.rs engine/src/shoulder.rs
-docs/guide.md docs/reaction-signals.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
+docs/guide.md docs/adaptive-coaching.md docs/live-delivery.md docs/reaction-signals.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
 docs/voice-validation.md docs/privacy.md docs/ui-journey.md docs/hardware-lab.md
-docs/images/replay.jpg docs/images/start.png docs/images/telemio.png docs/images/reactions.jpg
+docs/images/coach.png docs/images/replay.jpg docs/images/start.png docs/images/telemio.png docs/images/reactions.jpg
 """.split() + ["Assets/Models/" + name for name in MODEL_FILES]
 SCRIPTS = """
 benchmark-recording build.sh changed_coverage.py check-abi.c check-abi.sh check-metrics.sh
@@ -54,16 +54,16 @@ SWIFT_MODULES = {
 Models
 """.split(),
     "Sources/Telemio/Analysis": """
-OrderedSoftwareDetector PinnedAnalysis ZoomContinuity ReplayMoment
+OrderedSoftwareDetector PinnedAnalysis ParticipantInsights RecurringSpeaker ShoulderFraming ZoomContinuity ReplayMoment
 AcousticReport AcousticTurns BodyDynamics CaptionReader CoreMLFaceEngine CorrelationEngine CorrelationExport
 CorrelationQuery DetectorExperiment FaceDetector FaceDynamics FocusedAnalysis LiveTranscriber
 LocalTranscriber MotionEngine MotionEvent MouthSynchronization ParticipantHistory Posture
 ReactionAttribution ReactionContext ReactionExtractor ReactionTimeline ResearchValidation ReviewEvent SceneContext SceneCuts SearchScope
 ShoulderHistory SoftwareFaceBoxes SpeakerLinker SpeechIntervals TranscriptValidation
-ValidationCoverage VoiceEngine VoiceValidation
+ValidationCoverage VoiceEngine VoiceValidation DeliveryTrend TurnTiming
 """.split(),
     "Sources/Telemio/App": """
-PinController ReactionFeed ReplayIndex ReviewOptions
+CoachStream DeliveryCoach PinController ReactionFeed ReplayIndex ReviewOptions
 ActionReview Delivery Desk DeskAccess DesktopJourney Display GoalReview IntervalPlayback
 LiveHardware LiveMetrics Main MetricsCommand Panels Pipeline RecordedFrameStore RecordedPosePass
 RecordingMetrics ReviewContext ReviewTake ScenarioAssertions ScenarioDriver Session Signals
@@ -75,10 +75,10 @@ ReviewStore SavedSearchStore SourceIdentity TranscriptParser
 """.split(),
     "Sources/Telemio/Assistant": """
 AssistantApproval AssistantClient DeviceAssistant AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
-JevClient JevReview JevPanel LocalModel
+CoachRouting OnDeviceCoach JevClient JevReview JevPanel LocalModel
 """.split(),
     "Sources/Telemio/Coaching": """
-ConversationCoach
+CoachPolicy ConversationNudge DialogueCoach ConversationCoach MeetingLearning SalesIntelligence
 GoalEvidence MeetingCoach OutcomeComparison ReviewFeedback Sales SalesAction
 """.split(),
     "Sources/Telemio/Media": """
@@ -86,13 +86,17 @@ AudioAudit AudioReader ConversionProcess FFmpegAudio FFmpegVideo FrameExport Liv
 LiveSource PixelBufferSampler PlaybackAudio RollingReplay VideoReader WebMImport
 """.split(),
     "Sources/Telemio/UI": """
-ReplayRail ParticipantOverlay ReviewSettings JevSettings
+CoachContextView CoachPromptCard MeetingLearningView ParticipantInsightsView TurnReview
+ReplayRail ParticipantOverlay ParticipantBadge DeliveryStrip ReviewSettings JevSettings
 CorrelationPanel FaceHUD FacialSignals HUDLayout IntervalControls LiveParticipantCrop
 ManualSpeakerLink MomentExplorer MomentumStrip ParticipantDetail ParticipantTimeline ReactionEditor
 ReactionLane ReviewTimeline RollingReplayView SavedSearchMenu SignalStrip SourceChooser
 TelemioBanner TranscriptEditor VoiceLab
 """.split(),
     "Tests/TelemioTests": """
+DeliveryCoachTests DeliveryTrendTests TurnTimingTests DeliveryStripTests ConversationNudgeTests ParticipantBadgeTests
+AdaptiveIntegrationTests DialogueCoachTests OnDeviceCoachTests RecurringSpeakerTests
+CoachPolicyTests CoachRoutingTests CoachingPerfTests MeetingLearningTests ParticipantInsightsTests SalesIntelligenceTests
 ReplayPinTests ZoomContinuityTests ConversationCoachTests
 ReactionAttributionTests ReactionContextTests ReactionLanguageTests ReactionFeedTests FacePoseJoinTests
 AccuracyImprovementsTests AcousticTests ActionHistoryTests ArchiveTests AssistantTests
@@ -102,7 +106,7 @@ FFmpegVideoTests FaceDetectorTests FaceMeshTests Fixture FixtureMetricsProbeTest
 GoalEvidenceRegressionTests HUDLayoutTests HUDTests HardwareTimingTests InspectorIntegrationTests
 IntegrationCoverageTests KinematicTests LiveContractTests LiveHardwareOptimizationTests
 LiveLifecycleTests LiveMetricsTests LiveSourceTests LiveTranscriberTests LocalModelTests
-LocalTranscriberTests MediaTests MeetingsFixtureTests MomentExplorerTests MotionTests
+LocalTranscriberTests NativeBuffersTests MediaTests MeetingsFixtureTests MomentExplorerTests MotionTests
 AssistantReviewTests JevTests FocusAndSceneReviewTests HistoryProtectionReviewTests TranscriptEdgeReviewTests
 MotionTimingTests ParticipantDetailTests ParticipantHistoryTests PerformancePipelineTests
 PlanA1Tests PlanA2Tests PlanA3Tests PlanA4Tests PlanA5Tests PlanB1Tests PlanB2Tests PlanB3Tests

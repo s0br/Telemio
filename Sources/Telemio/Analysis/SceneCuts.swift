@@ -207,7 +207,7 @@ final class SceneCuts {
         pending.removeAll(keepingCapacity: true)
     }
 
-    // Convert upright, top-left-origin coordinates back to encoded BGRA pixels.
+    // Convert upright, top-left-origin coordinates back to encoded pixel coordinates.
     static func rawPosition(_ x: Double, _ y: Double, _ orientation: CGImagePropertyOrientation) -> (Double, Double) {
         switch orientation {
         case .up: (x, y)

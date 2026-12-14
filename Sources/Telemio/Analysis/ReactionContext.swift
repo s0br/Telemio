@@ -3,6 +3,17 @@ import Foundation
 /// Observations around a turn, never votes for a feeling. The audio lane is
 /// always the mixed stream, including when a face is linked to the turn.
 enum ReactionContext {
+    private static let lookback = 6.0
+    private static let opening = 4.0
+
+    /// Compare the start of the turn with the preceding mix, even for long captions.
+    static func details(for line: TranscriptLine, track: Int? = nil, epoch: UInt64? = nil,
+                        movements: [MotionEvent] = [], voice: VoiceTrace?) -> [String] {
+        let end = min(line.end, line.start + opening)
+        let samples = voice?.recent(at: end, span: end - line.start + lookback) ?? []
+        return details(for: line, track: track, epoch: epoch, movements: movements, audio: samples)
+    }
+
     static func details(for line: TranscriptLine, track: Int?, epoch: UInt64?,
                         movements: [MotionEvent], audio: [VoicePoint]) -> [String] {
         guard line.start.isFinite, line.end.isFinite, line.start >= 0, line.end > line.start else { return [] }
@@ -21,7 +32,7 @@ enum ReactionContext {
                 break
             }
         }
-        let samples = audio.filter { $0.time > line.start - 6 && $0.time <= line.end && $0.time <= line.start + 4 }
+        let samples = audio.filter { $0.time > line.start - lookback && $0.time <= line.end && $0.time <= line.start + opening }
         guard let first = samples.first else { return facts }
         switch first.source {
         case .file, .application: break

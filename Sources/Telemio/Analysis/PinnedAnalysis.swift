@@ -98,7 +98,15 @@ enum PinnedAnalysis {
             .offsetBy(dx: -region.minX, dy: -region.minY)
             .applying(.init(scaleX: 1/region.width, y: 1/region.height))
         let local = FaceSample(id: face.id, box: scaled, points: [], quality: face.quality, brow: nil, eye: nil, mouth: nil)
-        let poses = detector.detect(buffer, orientation: .up, at: frame.time, faces: [local])
+        var poses = detector.detect(buffer, orientation: .up, at: frame.time, faces: [local])
+        if poses.isEmpty, !Task.isCancelled,
+           !frame.faces.contains(where: { other in
+               guard other.id != face.id else { return false }
+               let box = other.box.applying(.init(scaleX: CGFloat(image.width), y: CGFloat(image.height)))
+               return region.contains(CGPoint(x: box.midX, y: box.midY))
+           }), let retry = detector.retryFraming(crop, face: local, at: frame.time) {
+            poses = [retry]
+        }
         guard poses.count == 1, let pose = poses.first, pose.track == face.id, pose.isStable,
               let left = pose.joints[.leftShoulder], let right = pose.joints[.rightShoulder],
               min(left.y,right.y) > scaled.midY, min(left.x,right.x) < scaled.midX,

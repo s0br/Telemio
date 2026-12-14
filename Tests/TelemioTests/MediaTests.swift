@@ -18,6 +18,29 @@ final class MediaTests: XCTestCase {
         XCTAssertEqual(times, [0, 0.1, 0.2])
     }
 
+    func testNativePreferencePreservesOrderingAndNeverRetriesAfterConsumption() async throws {
+        let url = try makeMovie()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var times = [Double]()
+        try await VideoReader.read(url, preferNativeVideo: true) { buffer, orientation, time, _ in
+            XCTAssertNotNil(PixelBufferSampler(buffer))
+            XCTAssertEqual(orientation, .right)
+            times.append(time)
+        }
+        XCTAssertEqual(times, [0, 0.1, 0.2])
+
+        enum ConsumerStop: Error { case stop }
+        var frames = 0
+        do {
+            try await VideoReader.read(url, preferNativeVideo: true) { _, _, _, _ in
+                frames += 1
+                throw ConsumerStop.stop
+            }
+            XCTFail("Expected the consumer failure")
+        } catch ConsumerStop.stop {}
+        XCTAssertEqual(frames, 1)
+    }
+
     func testCancellationFromConsumerStopsReading() async throws {
         let url = try makeMovie()
         defer { try? FileManager.default.removeItem(at: url) }

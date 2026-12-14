@@ -14,13 +14,45 @@ struct ReviewSettings: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
                     if s.settingsTab == 0 {
+                        Text("Real-time coaching").font(.headline)
+                        Toggle("Show real-time coaching", isOn: $s.options.coachNow)
+                            .accessibilityIdentifier("coach.enabled")
+                        Toggle("Coach my voice and turn timing", isOn: $s.options.deliveryCoaching)
+                            .disabled(!s.options.coachNow || !s.options.audioContext)
+                            .accessibilityIdentifier("coach.delivery")
+                        Text("Choose Microphone before a live call for rhythm and pitch cues. Add App audio for overlaps and reply timing. All analysis stays on this Mac.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Picker("Prompt frequency", selection: $s.options.coachFrequency) {
+                            ForEach(CoachPolicy.Frequency.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+                        }.pickerStyle(.segmented).disabled(!s.options.coachNow)
+                        Toggle("Use Apple Intelligence to refine the question", isOn: $s.options.localCoaching)
+                            .disabled(!s.options.coachNow || (!DeviceAssistant.available && !s.options.localCoaching))
+                            .accessibilityIdentifier("coach.local")
+                        Text(DeviceAssistant.available
+                             ? "Only the cited turns and goal are used on this Mac. The first suggestion appears immediately. No cloud fallback."
+                             : "Apple Intelligence is unavailable. Local coaching still works.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("Adapt questions using my saved ratings", isOn: $s.options.personalCoaching)
+                            .accessibilityIdentifier("coach.adapt")
+                        Text("After at least three distinct reviews, consistently unhelpful topics get different wording.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Picker("Live captions", selection: $s.options.speechMode) {
+                            ForEach(LiveTranscriber.Mode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+                        }.pickerStyle(.segmented).accessibilityIdentifier("coach.speech")
+                        Text("Applies to the next capture. Shorter windows deliver questions sooner but can split a thought. Continuous speech limits are 5, 8 and 14 seconds.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("Show coaching on the floating call overlay", isOn: $s.options.coachOnCall)
+                            .disabled(!s.options.coachNow).accessibilityIdentifier("coach.callOverlay")
+                        Text("Coaching runs on this Mac. Enable app audio and local transcription before a call, or log quotes yourself. Screen sharing can expose floating prompts.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Divider()
                         Picker("Timeline", selection: $s.options.timeline) {
                             ForEach(ReviewOptions.Timeline.allCases, id:\.self) { Text($0.rawValue) }
                         }
                         Text("Sales coach connects the conversation to a question you can ask. Observations lists individual movements and pauses.")
                             .foregroundStyle(.secondary)
                         Toggle("Include nearby visual changes as context", isOn: $s.options.visualContext)
-                        Toggle("Include pauses in the meeting audio", isOn: $s.options.audioContext)
+                        Toggle("Use audio context for pauses and delivery", isOn: $s.options.audioContext)
                         Toggle("Show reaction cues on participants and timeline", isOn: $s.options.showReactions)
                         Toggle("Suggest speakers using lip movement and audio", isOn: $s.options.suggestSpeakers)
                             .disabled(!s.options.showReactions || (s.mode == .live && !s.liveEnded))
@@ -92,6 +124,20 @@ struct ReviewSettings: View {
     }
 
     @ViewBuilder private var hardware: some View {
+        if let m = s.speechMetrics {
+            Text("Speech · \(m.mode.rawValue.capitalized) · \(m.finalTurns) final turns").font(.headline)
+            Text(String(format: "Last window %.2f s · queued audio %.2f s", m.lastAudioSeconds, m.lastBacklogSeconds))
+            if let ms = m.lastFinalizeMS {
+                Text(String(format: "Recognition after closing window %.0f ms", ms))
+            }
+        }
+        if s.options.localCoaching {
+            Text("Apple Intelligence · " + s.guidance.modelStatus).font(.callout)
+        }
+        if let ms = s.guidance.lastProcessingMS {
+            Text(String(format: "Local question processing %.1f ms", ms)).monospacedDigit()
+            Text("Excludes speech recognition, optional model refinement and display delay.").font(.caption).foregroundStyle(.secondary)
+        }
         if let check = s.check {
             Text("\(check.processors) CPU cores   ·   Metal  \(check.metal ?? "unavailable")").font(.headline)
             readout("Face location",check.rectangles)
@@ -109,6 +155,7 @@ struct ReviewSettings: View {
             if let fps = v.framesPerSecond {
                 Text(String(format:"Indexed %.1f frames/s",fps)).monospacedDigit()
             }
+            if let decoder = v.decoder { Text("Decoder · " + decoder).foregroundStyle(.secondary) }
             if v.boxesOnly {
                 Text("Recording backend · software face tracking").foregroundStyle(HUDStyle.gold)
             } else if v.frames > 0 {

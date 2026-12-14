@@ -8,6 +8,7 @@ struct Desk: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var focused: DeskSheet?
   @State private var returnFocus: DeskSheet?
+  @State private var presented: DeskSheet?
   private let ink = Color(white: 0.048)
   private let muted = HUDStyle.secondary
 
@@ -18,12 +19,21 @@ struct Desk: View {
       content.buttonStyle(.plain)
     } else {
       content
-        .onChange(of: s.sheet) { _, presented in
-          if let presented { returnFocus = presented }
+        // SwiftUI calls onDismiss before AppKit has finished retiring the
+        // sheet. Publishing another item during that transition can queue two
+        // copies. Keep the requested panel in the session and cancel stale work.
+        .task(id: s.sheet) {
+          guard let choice = s.sheet else { presented = nil; return }
+          await Task.yield()
+          guard !Task.isCancelled, s.sheet == choice else { return }
+          returnFocus = choice
+          presented = choice
         }
-        .sheet(item: $s.sheet, onDismiss: {
-          s.dismiss()
-          focused = returnFocus
+        .sheet(item: $presented, onDismiss: {
+          if s.sheet == nil || s.sheet == returnFocus {
+            s.dismiss()
+            focused = returnFocus
+          }
           returnFocus = nil
         }) { choice in
           VStack(spacing: 0) {
@@ -57,11 +67,11 @@ struct Desk: View {
                        time: s.mode == .recording ? s.duration : s.time, canSeek: s.mode == .recording,
                        onSeek: s.seek, onApply: s.applySpeakerLabels)
             case .replay:
-              if let replay = s.rollingReplay { RollingReplayView(replay: replay) }
+              if let replay = s.rollingReplay { RollingReplayView(replay: replay, target: s.replayTarget) }
             case .assistant:
               AssistantPanel(lines: s.mode == .recording ? s.lines : s.assistantLines, time: s.assistantTime,
                              recordingDuration: s.mode == .recording ? s.duration : nil,
-                             startWithWording: s.assistantStartsWithWording, jevAt: s.jevFocus,
+                             startWithWording: s.assistantStartsWithWording, jevAt: s.jevFocus, coachLine: s.coachLine,
                              allowLogin: s.mode != .live || s.liveEnded, canSeek: s.mode != .live,
                              onSeek: s.seek, events: s.assistantEvents, voice: s.assistantVoice,
                              milestones: s.assistantMarkers, live: s.mode == .live,
@@ -121,7 +131,16 @@ struct Desk: View {
                 Button("Edit or export transcript") { s.choose(.transcript) }.accessibilityIdentifier("desk.transcript").focused($focused, equals: .transcript).padding(12)
               }
             } else { captionBar }
-            if s.goalsEnabled {
+            if !s.diagnostics, case .delivery(let cue) = s.guidance.prompt(s) {
+              DeliveryStrip(title: cue.title, reason: cue.reason,
+                  mic: s.microphone.recent(at: s.time, span: DeliveryHistory.duration),
+                  meeting: s.appAudio ? s.voice.recent(at: s.time, span: DeliveryHistory.duration) : [],
+                  overlaps: s.guidance.delivery.timing.overlaps, now: s.time,
+                  replay: s.rollingReplay == nil ? nil : { s.replayRecentDelivery() },
+                  dismiss: { s.guidance.dismissPrompt(.delivery(cue), in: s) },
+                  snooze: { s.guidance.dismissPrompt(.delivery(cue), in: s, snooze: true) })
+                .padding(.vertical, 9)
+            } else if s.goalsEnabled {
               MomentumStrip(snapshot: s.coach, time: s.time, goal: s.goal, onSeek: s.seek,
                             onSetup: { s.showSetup = true })
                 .frame(height: 100).padding(.vertical, 5)
@@ -583,7 +602,7 @@ struct Desk: View {
           Button("Use draft", action: s.useCaption)
         }
       }
-      if s.goalsEnabled || s.recognizeCaptions {
+      if s.goalsEnabled || s.recognizeCaptions || s.options.coachNow {
       HStack {
         if s.goalsEnabled {
           Picker("", selection: $s.isBuyer) {

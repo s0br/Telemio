@@ -21,6 +21,7 @@ final class Session: ObservableObject {
     @Published var diagnostics = false
     private var preferences: UserDefaults?
     let reactionFeed = ReactionFeed()
+    private(set) var participantLinks = ParticipantLinkIndex()
     private var liveMatchConsent = false
     var canSuggestSpeaker: Bool {
         options.showReactions && options.suggestSpeakers &&
@@ -29,6 +30,12 @@ final class Session: ObservableObject {
     @Published var options = ReviewOptions() {
         didSet {
             if let preferences { options.save(preferences) }
+            if options.coachNow != oldValue.coachNow || options.coachFrequency != oldValue.coachFrequency ||
+               options.deliveryCoaching != oldValue.deliveryCoaching || options.audioContext != oldValue.audioContext ||
+               options.localCoaching != oldValue.localCoaching || options.personalCoaching != oldValue.personalCoaching {
+                guidance.invalidateAdvice()
+                updateGuidance(force: true)
+            }
             reactionFeed.reset(clearHistory: !options.showReactions || !options.suggestSpeakers)
             reactionFeed.schedule(self)
             if goalsEnabled != options.goals { goalsEnabled = options.goals }
@@ -69,7 +76,7 @@ final class Session: ObservableObject {
     func installAvailableUpdate() {
         guard case .available(_, let latest) = updateState else { return }
         updateState = .downloading(latest: latest, progress: 0)
-        Task {
+        Task { [self] in
             do {
                 let finalState = try await UpdateChecker.downloadAndInstall(release: latest) { [weak self] progressState in
                     Task { @MainActor in self?.updateState = progressState }
@@ -122,7 +129,8 @@ final class Session: ObservableObject {
         return focus.pin?.face(in: frame)
     }
     var focusedRecordingURL: URL? { mode == .recording && mediaStillMatches ? source?.url : nil }
-    @Published private(set) var time = 0.0
+    let guidance = CoachStream()
+    @Published private(set) var time = 0.0 { didSet { updateGuidance() } }
     @Published var duration = 0.0 { didSet { cachedMoments = nil } }
     @Published var aspect: CGFloat = 16/9
     @Published var playing = false { didSet { if oldValue != playing { focus.observe(session: self) } } }
@@ -130,10 +138,13 @@ final class Session: ObservableObject {
     @Published var loop = IntervalPlayback()
     @Published private var context = ReviewContext() { didSet { reactionCache = nil } }
     @Published private var extracted: [ReactionEvent] = [] { didSet { reactionCache = nil } }
+    private(set) var reactionRevision = UUID()
     private var reactionCache: [ReactionEvent]? {
         didSet {
             cachedMoments = nil
             if reactionCache == nil {
+                reactionRevision = UUID()
+                participantLinks = ParticipantLinkIndex()
                 reactionFeed.reset()
                 reactionFeed.schedule(self)
             }
@@ -152,6 +163,7 @@ final class Session: ObservableObject {
             transcriptVersion = nil
             transcriptRevision = UUID()
             refreshExpressions()
+            updateGuidance(force: true)
         }
     }
     private(set) var transcriptRevision = UUID()
@@ -217,6 +229,7 @@ final class Session: ObservableObject {
         didSet {
             guard oldValue != goalsEnabled else { return }
             if options.goals != goalsEnabled { options.goals = goalsEnabled }
+            updateGuidance()
             if goalsEnabled {
                 updateCoach(force: true)
             } else {
@@ -338,7 +351,16 @@ final class Session: ObservableObject {
     @Published var sellers: Set<String> = [] { didSet { cachedCoach = nil; updateCoach(force: true) } }
     @Published var coach = CoachSnapshot()
     @Published var endCoach = CoachSnapshot()
-    @Published var history: [Review] = []
+    private(set) var learningRevision = UUID()
+    @Published var history: [Review] = [] {
+        didSet {
+            learningRevision = UUID()
+            if options.personalCoaching && mode != .idle {
+                guidance.invalidateAdvice()
+                updateGuidance(force: true)
+            }
+        }
+    }
     @Published var note = ""
     @Published var agreed: Bool?
     @Published var windows: [CaptureWindow] = []
@@ -346,6 +368,7 @@ final class Session: ObservableObject {
     @Published var endpoint = "http://127.0.0.1:8797"
     @Published var transcribeApp = false
     @Published var speechDraft = ""
+    @Published private(set) var speechMetrics: LiveTranscriber.Metrics?
     private var liveSpeech: LiveSpeechTask?
     private var liveSpeechID: UUID?
     private var speechDraftHost: Double?
@@ -367,6 +390,8 @@ final class Session: ObservableObject {
     // The floating overlay uses currentFrame. Only the in-app stage is throttled.
     var stageFrame: AnalysisFrame? { mode == .live ? livePreview?.frame : currentFrame }
     @Published var liveOverlayEnabled = true
+    private(set) var replayTarget: Double?
+    private(set) var coachLine: TranscriptLine?
     private(set) var jevFocus: Double?
     private(set) var assistantStartsWithWording = false
     private(set) var assistantLines: [TranscriptLine] = []
@@ -408,7 +433,11 @@ final class Session: ObservableObject {
     let capture = LiveSource()
     private var source: Recording?
     private var sourceID: String?
+    var currentLearningSource: String? { sourceID }
     var detectorMode = DetectorMode.reference
+    // For one-shot comparison runs only. Decode variation changed measured
+    // landmarks in the device trial. Never persist this in user settings.
+    var benchmarkNativeVideo = false
     private var fileFrames = RecordedFrameStore()
     private var poseFrames: RecordedFrameStore?
     private var poseTask: Task<Void, Never>?
@@ -542,6 +571,7 @@ final class Session: ObservableObject {
     }
 
     func disconnect() {
+        guidance.reset()
         liveMatchConsent = false
         reactionFeed.reset(clearHistory: true)
         clearLoop()
@@ -640,6 +670,7 @@ final class Session: ObservableObject {
         microphone = VoiceTrace()
         voiceStatus = ""
         recordingMetrics = RecordingMeasurements()
+        speechMetrics = nil
         performance = LivePerformance()
         assistantLines = []
         deliveryTiming = ""
@@ -659,6 +690,8 @@ final class Session: ObservableObject {
         draftTime = nil
         quoteTime = nil
         self.mode = mode
+        coachLine = nil
+        replayTarget = nil
         self.title = title
         self.sheet = nil
         playing = false
@@ -706,7 +739,12 @@ final class Session: ObservableObject {
         updateCoach()
     }
 
+    private func updateGuidance(force: Bool = false) {
+        guidance.update(self, track: track, force: force)
+    }
+
     private func updateCoach(force: Bool = false) {
+        updateGuidance()
         guard goalsEnabled else { return }
         let count = track.completed(at: time)
         guard force || lastLineCount != count else { return }
@@ -902,7 +940,7 @@ final class Session: ObservableObject {
     /// A read-only export of an actual decoded frame and the same analysis
     /// streams as playback. No history or player state is loaded for exports.
     #if DEBUG
-    func settleTake() async { await coachingTask?.value; await reactionScan?.value }
+    func settleTake() async { await coachingTask?.value; await reactionScan?.value; await guidance.wait() }
     #endif
 
     func prepareExport(_ url: URL, at instant: Double, captions: URL? = nil,
@@ -1160,6 +1198,7 @@ final class Session: ObservableObject {
                                                            me: me, sellers: sellers, buyers: buyers, undo: transcriptUndo,
                                                            decision: decision, seed: seededDecision, checked: checkedAgainst,
                                                            extra: additionalDecisions, removing: removeSavedDecision)
+            guidance.switchTrack(from: audioTrackIndex, to: index)
             audioTrackIndex = index
             let saved = trackCaptions.removeValue(forKey: index)
             lines = saved?.lines ?? []
@@ -1286,7 +1325,9 @@ final class Session: ObservableObject {
         let archive = fileFrames
         let history = participantHistory
         let mode = detectorMode
-        let plan = scanOptions.configuration()
+        var initialPlan = scanOptions.configuration()
+        initialPlan.nativeVideo = benchmarkNativeVideo
+        let plan = initialPlan
         activeDevice = scanOptions.device
         frameCount = 0
         maxFaces = 0
@@ -1647,7 +1688,29 @@ final class Session: ObservableObject {
         return recordingTrace(at: limit).last
     }
 
-    func choose(_ choice: DeskSheet, reviewWording: Bool = false, jevAt: Double? = nil) {
+    func replayRecentDelivery() {
+        guard mode == .live, !liveEnded, let range = rollingReplay?.window()?.range else {
+            message = "Live replay is not available yet."
+            return
+        }
+        // The replay player adds a 1.5 second lead-in and starts on a target.
+        replayLive(at: range.lowerBound + min(1.5, (range.upperBound - range.lowerBound) / 2))
+    }
+
+    func replayLive(at time: Double) {
+        guard mode == .live, !liveEnded, time.isFinite, let range = rollingReplay?.window()?.range,
+              range.contains(time) else {
+            message = "This moment is outside the live replay buffer."
+            return
+        }
+        choose(.replay)
+        replayTarget = time
+    }
+
+    func choose(_ choice: DeskSheet, reviewWording: Bool = false, jevAt: Double? = nil,
+                coachLine: TranscriptLine? = nil) {
+        replayTarget = nil
+        self.coachLine = choice == .assistant ? coachLine : nil
         jevFocus = choice == .assistant ? jevAt : nil
         assistantStartsWithWording = choice == .assistant && reviewWording
         message = ""
@@ -1680,6 +1743,8 @@ final class Session: ObservableObject {
     }
 
     func dismiss() {
+        coachLine = nil
+        replayTarget = nil
         assistantVoice = []
         assistantEvents = []
         assistantMarkers = []
@@ -1838,6 +1903,8 @@ final class Session: ObservableObject {
         var review = Review(sourceID: sourceID, title: title, goal: goalsEnabled ? goal : (saved?.goal ?? ""), notes: note, lastPlayed: time,
                             milestones: markers, agreed: goalsEnabled ? agreed : saved?.agreed, bookmarks: marks.isEmpty ? nil : marks)
         review.goalFeedback = goalsEnabled ? GoalCorrection.applicable(goalFeedback, to: markers) : saved?.goalFeedback
+        review.coachingFeedback = guidance.merging(saved?.coachingFeedback, lines: lines,
+                                                    edited: captionsRevised)
         review.followUp = goalsEnabled ? followUp : saved?.followUp
         review.outcome = saved?.outcome ?? ""
         review.commitment = saved?.commitment
@@ -1851,6 +1918,10 @@ final class Session: ObservableObject {
         review.participantGeneration = saved?.participantGeneration
         review.transcriptDigest = saved?.transcriptDigest
         if mode == .recording { review.audioTrackIndex = audioTrackIndex }
+        if mode == .recording, !lines.isEmpty, review.coachingFeedback?.isEmpty == false,
+           review.transcriptDigest == nil {
+            review.transcriptDigest = currentTranscriptVersion
+        }
         if mode == .recording, goalsEnabled, !lines.isEmpty,
            decision.verified || !additionalDecisions.isEmpty || !preserve || saved == nil {
             review.transcriptDigest = currentTranscriptVersion
@@ -2018,12 +2089,15 @@ final class Session: ObservableObject {
                 }
                 if wantsSpeech {
                     do {
-                        let speech = try await LiveTranscriber.start(onLines: { [weak self] newLines in
+                        let speech = try await LiveTranscriber.start(mode: self.options.speechMode, onLines: { [weak self] newLines in
                             self?.receiveSpeech(newLines, id: speechID)
                         }, onError: { [weak self] detail in
                             self?.speechFailed(id: speechID, detail: detail)
                         }, onDraft: { [weak self] draft in
                             self?.receiveSpeechDraft(draft, id: speechID, host: CACurrentMediaTime())
+                        }, onMetrics: { [weak self] report in
+                            guard let self, self.liveSpeechID == speechID, self.generation == token else { return }
+                            self.speechMetrics = report
                         })
                         guard self.generation == token, !Task.isCancelled else { speech.cancel(); return }
                         self.activateSpeech(speech, id: speechID)
@@ -2116,6 +2190,7 @@ final class Session: ObservableObject {
     func loseInput(_ input: LiveInput, detail: String) {
         guard mode == .live, !liveEnded else { return }
         rollingReplay?.disable(input)
+        if input == .mic || input == .app { guidance.delivery.reset() }
         switch input {
         case .mic:
             microphone.append(liveMic.close(), live: true)
@@ -2357,6 +2432,9 @@ final class Session: ObservableObject {
         rollingReplay?.stop()
         rollingReplay = nil
         liveEnded = true
+        guidance.stop()
+        coachLine = nil
+        replayTarget = nil
         proposedCaption = ""
         draftTime = nil
         liveShoulders = ShoulderHistory()

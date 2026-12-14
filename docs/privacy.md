@@ -32,6 +32,16 @@ At desktop startup, Telemio checks the temporary directory and its current and l
 - **Meetings** reads from the configured loopback service. Closing the recording removes its temporary copy. Server originals and server logs remain under that service's control.
 - **Ask AI → On Mac** processes the selected text with the on-device model and has no server fallback. **Just my question** excludes captions, names and signals. Choosing ChatGPT with a connected account automatically requests its model catalog, without meeting content. At the start of a recording the caption selection can include future turns. Check the range and exact request in **Review & send…** before approving a local server or ChatGPT request. The local server uses loopback. ChatGPT sends the approved question, checked captions with labels and times and any included signal or goal context to OpenAI. Signing out or closing a session cannot recall data already transmitted. Review the server or provider's logging and retention settings separately.
 
+## Coaching
+
+Automatic follow-up questions, participant insights and comparisons run locally. The question overlay is off by default and can appear in screen shares if enabled. Closing an evidence panel does not send its contents anywhere. The Ask AI destination hint runs locally. Only a separately reviewed external request can send selected meeting material.
+
+Helpful and unhelpful votes are pending until you save the review. The review can retain up to 200 ratings with the category, rating, source time and a digest binding the original speaker and words to the turn. A vote adds no raw quote, face image, audio or provider response. Treat digests as sensitive. Deleting the review removes its feedback from comparisons.
+
+Automatic Apple Intelligence selection starts off. When enabled, it receives up to six completed turns, temporary speaker aliases, a goal and three authored choices on this Mac. Words and goals can contain names. The input is limited to 4,096 bytes. The app spaces requests by at least four seconds, allows at most six per minute and suppresses repeat inputs for 45 seconds. It waits up to six seconds for a selection. No automatic path invokes Jev, ChatGPT or a network model. Use **Ask AI** to select a different destination and inspect the request.
+
+**Adapt questions using my saved ratings** uses the reviewed feedback stored on this Mac. Turning it off leaves your saved reviews intact. Clear a saved review to remove its contribution.
+
 ## Jev
 
 Jev starts disabled. The TypeSafe key uses a dedicated, device-only Keychain item. Settings and aggregate UTC counters are kept separately in Telemio’s Application Support folder. The ledger contains no keys, prompts, captions or provider results. Removing the key disables sending and preserves the usage counters.

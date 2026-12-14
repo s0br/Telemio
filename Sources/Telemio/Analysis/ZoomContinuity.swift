@@ -113,6 +113,10 @@ final class ZoomContinuity {
         let unit = CGRect(x:0,y:0,width:1,height:1)
         let output: [ZoomRegion]?? = PixelBufferSampler.withLocked(buffer) { sampler in
             let w = sampler.width, h = sampler.height
+            guard w >= 4, h >= 4 else {
+                locks.removeAll()
+                return nil
+            }
             func sample(_ box: CGRect) -> Patch? {
                 guard unit.contains(box), min(box.width*size.width, box.height*size.height) >= 24 else { return nil }
                 var pixels = [SIMD3<Int32>]()

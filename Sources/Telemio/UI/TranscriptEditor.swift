@@ -50,7 +50,7 @@ struct TranscriptEditor: View {
                     Text(String(decoding: preview.data, as: UTF8.self))
                         .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(height: 330)
+                }.frame(minHeight: 128, idealHeight: 268, maxHeight: 330)
                 HStack {
                     Button("Back") { self.preview = nil }.accessibilityIdentifier("transcript.back")
                     Spacer()
@@ -250,7 +250,7 @@ struct TranscriptEditor: View {
                     }
                 }
             }
-            .frame(height: editing == nil ? 310 : 250)
+            .frame(minHeight: 112, idealHeight: editing == nil ? 310 : 250, maxHeight: .infinity)
             .onAppear {
                 if let i = s.lines.lastIndex(where: { $0.start <= s.time }) {
                     reader.scrollTo(i, anchor: .center)

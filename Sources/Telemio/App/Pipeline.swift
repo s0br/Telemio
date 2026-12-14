@@ -210,8 +210,10 @@ final class Analyzer {
         }
         let pipeline = usePipeline ? RecordedDetectorPipeline(configuration: pipelineConfiguration, accept: emit) : nil
         let pixelFormat: OSType = fallback ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let benchmarkNative = usePipeline && pipelineConfiguration.nativeVideo
         do {
-            try await VideoReader.read(url, pixelFormat: pixelFormat, decoder: { decoder = $0 }) { image, orientation, time, duration in
+            try await VideoReader.read(url, pixelFormat: pixelFormat, preferNativeVideo: benchmarkNative,
+                                       decoder: { decoder = $0 }) { image, orientation, time, duration in
                 if let limit, time > limit { throw Limit.reached }
                 let input = DetectorInput(image: image, orientation: orientation, time: time, duration: duration,
                                           readMS: (CACurrentMediaTime() - nextRead) * 1000, decoder: decoder)

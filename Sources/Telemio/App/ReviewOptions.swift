@@ -24,6 +24,42 @@ struct ReviewOptions: Codable, Equatable, Sendable {
     var speed = Speed.balanced
     var device = FaceDetector.ComputePreference.automatic
     var goals = true
+    // Optional storage keeps settings saved before live coaching readable.
+    private var speechWindow: LiveTranscriber.Mode?
+    private var onDeviceQuestions: Bool?
+    private var learnFromRatings: Bool?
+    var speechMode: LiveTranscriber.Mode {
+        get { speechWindow ?? .balanced }
+        set { speechWindow = newValue }
+    }
+    var localCoaching: Bool {
+        get { onDeviceQuestions ?? false }
+        set { onDeviceQuestions = newValue }
+    }
+    var personalCoaching: Bool {
+        get { learnFromRatings ?? true }
+        set { learnFromRatings = newValue }
+    }
+    private var coachingEnabled: Bool?
+    private var coachingFrequency: CoachPolicy.Frequency?
+    private var coachingOverlay: Bool?
+    private var deliveryPreference: Bool?
+    var deliveryCoaching: Bool {
+        get { deliveryPreference ?? true }
+        set { deliveryPreference = newValue }
+    }
+    var coachNow: Bool {
+        get { coachingEnabled ?? true }
+        set { coachingEnabled = newValue }
+    }
+    var coachFrequency: CoachPolicy.Frequency {
+        get { coachingFrequency ?? .balanced }
+        set { coachingFrequency = newValue }
+    }
+    var coachOnCall: Bool {
+        get { coachingOverlay ?? false }
+        set { coachingOverlay = newValue }
+    }
 
     static func read(_ defaults: UserDefaults) -> Self {
         guard let data = defaults.data(forKey: key), let value = try? JSONDecoder().decode(Self.self, from: data)
@@ -174,6 +210,11 @@ struct MacCheck: Encodable, Sendable {
                     return (points[.leftShoulder]?.confidence ?? 0) >= 0.5 && (points[.rightShoulder]?.confidence ?? 0) >= 0.5
                 }.count ?? 0
             }
+        }
+        if includeShoulders, report.shoulders.count == 0, let image, report.surfaces,
+           ShoulderFraming.control(image, preference: preference) {
+            report.shoulders.count = 1
+            report.shoulders.result = "Shoulders verified with native crop and border"
         }
         return report
     }

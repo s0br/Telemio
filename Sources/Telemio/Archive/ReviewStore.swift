@@ -25,9 +25,11 @@ struct Review: Codable, Identifiable, Sendable {
     /// Zero-based stream selected for the saved evidence. Legacy reviews used the first stream.
     var audioTrackIndex: Int? = nil
     var goalFeedback: [GoalCorrection]? = nil
+    var coachingFeedback: [CoachFeedback]? = nil
 
     var evidenceTrack: Int? {
-        guard participantGeneration != nil || transcriptDigest != nil || !steps.isEmpty || !milestones.isEmpty else { return nil }
+        guard participantGeneration != nil || transcriptDigest != nil || !steps.isEmpty ||
+                !milestones.isEmpty || coachingFeedback?.isEmpty == false else { return nil }
         return audioTrackIndex ?? 0
     }
 

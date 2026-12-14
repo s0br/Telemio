@@ -258,11 +258,11 @@ final class LiveMailbox: @unchecked Sendable {
 
 struct CaptionTrack {
     private(set) var ordered: [TranscriptLine]
-    private let ends: [Double]
+    private let byEnd: [TranscriptLine]
 
     init(_ lines: [TranscriptLine]) {
         ordered = lines.sorted { $0.start < $1.start }
-        ends = lines.map(\.end).sorted()
+        byEnd = lines.sorted { $0.end == $1.end ? $0.start < $1.start : $0.end < $1.end }
     }
 
     func active(at t: Double) -> TranscriptLine? {
@@ -272,7 +272,11 @@ struct CaptionTrack {
         return ordered[..<last].last { $0.end > t } ?? ordered[..<last].last { $0.end + 0.4 > t }
     }
 
-    func completed(at t: Double) -> Int { ends.firstPast { $0 <= t } }
+    func completed(at t: Double) -> Int { byEnd.firstPast { $0.end <= t } }
+
+    func recent(completed count: Int, limit: Int = 80) -> [TranscriptLine] {
+        Array(byEnd.prefix(max(0, count)).suffix(max(0, limit)))
+    }
 }
 
 private extension Array {

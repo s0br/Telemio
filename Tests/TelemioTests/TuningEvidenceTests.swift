@@ -48,9 +48,10 @@ final class TuningEvidenceTests: XCTestCase {
 
     func testTimestampedTextAndDurableDecisions() throws {
         let count = extended ? 500 : 12
-        let lines = (0..<count).map { i in
-            TranscriptLine(start: Double(i * 2), end: Double(i * 2 + 1), speaker: "QA",
-                           text: i % 2 == 0 ? "I'm frustrated with setup." : "I'm interested in setup.")
+        let lines: [TranscriptLine] = (0..<count).map { (i: Int) -> TranscriptLine in
+            let start = Double(i * 2)
+            let text = i.isMultiple(of: 2) ? "I'm frustrated with setup." : "I'm interested in setup."
+            return TranscriptLine(start: start, end: start + 1, speaker: "QA", text: text)
         }
         var cues = [ReactionEvent]()
         time("extract", runs: extended ? 6 : 2) {

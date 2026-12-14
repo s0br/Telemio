@@ -59,15 +59,12 @@ extension WorkflowJourney {
     // Query only this fixture application's own accessibility tree.
     private func surfaces(_ window: NSWindow) -> [NSWindow] {
         if let sheet = window.attachedSheet { return [sheet.attachedSheet ?? sheet] }
-        let app = NSApp as AnyObject
-        let others = (app.accessibilityChildren?() ?? []).compactMap { $0 as? NSWindow }
-        return [window] + others.filter { $0 !== window && $0.isVisible }
+        return [window] + NSApp.windows.filter { $0 !== window && $0.isVisible }
     }
 
     private func find(_ id: String, in window: NSWindow) -> AnyObject? {
         var visited = Set<ObjectIdentifier>()
         var pending: [Any] = surfaces(window).map { $0 as Any }
-        if id.hasPrefix("reaction.") && window.attachedSheet == nil { pending.append(NSApp as AnyObject) }
         while let next = pending.popLast(), visited.count < 5000 {
             // SwiftUI can expose an accessibility node that supports the public
             // AppKit selectors without adopting the full NSAccessibility protocol.
@@ -86,6 +83,14 @@ extension WorkflowJourney {
     }
 
     func press(_ id: String, in window: NSWindow, name: String? = nil) async throws {
+        // SwiftUI publishes controls while the sheet is still resizing.
+        // Wait for the real target to fit and re-resolve the node after layout.
+        try await wait(id + ".laidOut") {
+            guard let node = self.find(id, in: window), let frame = node.accessibilityFrame?(),
+                  frame.width > 0, frame.height > 0 else { return false }
+            if let name, ![node.accessibilityLabel?(), node.accessibilityTitle?()].contains(name) { return false }
+            return self.surfaces(window).contains { $0.frame.insetBy(dx: -1, dy: -1).contains(frame) }
+        }
         let button = try await control(id, in: window)
         if let name {
             try check(id + ".name", [button.accessibilityLabel?(), button.accessibilityTitle?()].contains(name))
@@ -127,6 +132,54 @@ extension WorkflowJourney {
         return value as? String
     }
 
+    /// Setting the AX value alone can change a text field's visible value
+    /// without notifying SwiftUI. Edit through the fixture's field editor.
+    private func enterText(_ string: String, field: AnyObject, in window: NSWindow) async {
+        field.setAccessibilityFocused?(true)
+        await Task.yield()
+        let bounds = field.accessibilityFrame?() ?? .zero
+        let active = surfaces(window).last(where: { $0.frame.contains(bounds) }) ?? window
+        func locate(_ view: NSView) -> NSTextField? {
+            if let text = view as? NSTextField, text.isEditable, let host = view.window,
+               host.convertToScreen(text.convert(text.bounds, to: nil)).contains(
+                    CGPoint(x: bounds.midX, y: bounds.midY)) { return text }
+            for child in view.subviews {
+                if let text = locate(child) { return text }
+            }
+            return nil
+        }
+        if let text = (field as? NSTextField) ?? active.contentView.flatMap(locate) {
+            text.selectText(nil)
+            if let editor = text.currentEditor() as? NSTextView {
+                editor.insertText(string, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                return
+            }
+            text.stringValue = string
+            text.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: text))
+            return
+        }
+        if let editor = active.firstResponder as? NSTextView, editor.isFieldEditor,
+           active.convertToScreen(editor.convert(editor.bounds, to: nil)).intersects(bounds) {
+            editor.insertText(string, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            return
+        }
+        field.setAccessibilityValue?(string)
+    }
+
+    private func snapshotTranscript(in window: NSWindow) throws {
+        guard let sheet = window.attachedSheet else { throw Failure(stage: "transcriptSheet") }
+        try snapshot("transcript", sheet, sheet: true)
+    }
+
+    private func setSpeaker(in window: NSWindow) async throws {
+        let field = try await control("transcript.name", in: window)
+        await enterText("Guest", field: field, in: window)
+        try await wait("batchInput") {
+            self.readText(field) == "Guest" &&
+            self.find("transcript.assign", in: window)?.isAccessibilityEnabled?() == true
+        }
+    }
+
     private func transcriptControls(_ window: NSWindow) async throws {
         let s = session, original = s.lines
         try await press("desk.transcript", in: window)
@@ -138,23 +191,34 @@ extension WorkflowJourney {
             guard let button = self.find("transcript.assign", in: window) else { return false }
             return [button.accessibilityLabel?(), button.accessibilityTitle?()].contains("Apply to 2")
         }
-        let field = try await control("transcript.name", in: window)
-        field.setAccessibilityValue?("Guest")
-        try await wait("batchInput") { self.readText(field) == "Guest" }
+        try await setSpeaker(in: window)
+        try check("commitSpeaker", window.attachedSheet?.makeFirstResponder(nil) == true)
         try await press("transcript.assign", in: window, name: "Apply to 2")
         try await wait("batch") { s.lines.filter { $0.speaker == "Guest" }.count == 2 }
         try await press("transcript.preview", in: window)
         _ = try await control("transcript.back", in: window)
-        guard let sheet = window.attachedSheet else { throw Failure(stage: "transcriptSheet") }
-        try snapshot("transcript", sheet, sheet: true)
+        try await wait("previewLaidOut") {
+            guard let sheet = window.attachedSheet,
+                  let back = self.find("transcript.back", in: window)?.accessibilityFrame?(),
+                  let close = self.find("panel.close", in: window)?.accessibilityFrame?() else { return false }
+            return sheet.frame.contains(back) && sheet.frame.contains(close)
+        }
+        try snapshotTranscript(in: window)
         try check("transcriptPreview", s.previewTranscript().map {
             String(decoding: $0.data, as: UTF8.self).contains("Guest")
         } == true)
         try await press("transcript.back", in: window)
         try await press("transcript.undo", in: window)
         try await wait("batchUndo") { s.lines == original }
+        // Undo reconstructs the sheet contents and changes its size. Let
+        // AppKit deliver the layout before resolving the Close button.
+        try await wait("undoReflected") {
+            self.find("transcript.undo", in: window)?.isAccessibilityEnabled?() != true
+        }
+        try check("singleTranscript", s.sheet == .transcript && window.sheets.count == 1)
         try await press("panel.close", in: window)
-        try await wait("transcriptClosed") { s.sheet == nil && window.attachedSheet == nil }
+        try await wait("transcriptDismissed") { s.sheet == nil }
+        try await wait("transcriptClosed") { s.sheet == nil && window.attachedSheet == nil && window.sheets.isEmpty }
         if !s.message.isEmpty {
             try await press("status.dismiss", in: window)
             try await wait("statusDismissed") { s.message.isEmpty }
@@ -166,18 +230,21 @@ extension WorkflowJourney {
         try prepareReaction()
         try await press("desk.inspector", in: window)
         try await wait("inspectorShown") { s.showEvents && s.showSignals }
+        try await press("desk.diagnostics", in: window)
+        try await wait("reviewShown") { !s.diagnostics && s.reviewPanel }
+        try await press("review.wording", in: window, name: "Review reactions")
         try await press("reaction.keep", in: window, name: "Keep Interested")
         try await wait("reactionAccepted") { s.reactionEvents.first?.decision == .accepted }
         _ = try await control("reaction.edit", in: window)
         try snapshot("reactions", window, previous: previous)
         try await press("reaction.edit", in: window)
         let topic = try await control("reaction.topic", in: window)
-        topic.setAccessibilityValue?(String(repeating: "a", count: 81))
+        await enterText(String(repeating: "a", count: 81), field: topic, in: window)
         try await wait("topicRejected") {
             self.find("reaction.apply", in: window)?.isAccessibilityEnabled?() == false
                 && self.readText(topic)?.count == 81
         }
-        topic.setAccessibilityValue?("pilot")
+        await enterText("pilot", field: topic, in: window)
         try await wait("topicValid") {
             self.find("reaction.apply", in: window)?.isAccessibilityEnabled?() == true && self.readText(topic) == "pilot"
         }
@@ -217,7 +284,7 @@ extension WorkflowJourney {
         s.undoTranscriptEdit()
         try check("anchorCleared", s.reactionEvents.isEmpty && s.lines[2].text == "Our budget is ready.")
         try await press("desk.inspector", in: window)
-        try await wait("inspectorHidden") { !s.showEvents }
+        try await wait("inspectorHidden") { !s.reviewPanel }
     }
 
     private func desktop(_ window: NSWindow) async throws {
@@ -268,15 +335,26 @@ extension WorkflowJourney {
         s.seek(3.5)
         try await wait("cutoff") { !s.seekPending && abs(s.time - 3.5) < 0.02 }
         try await press("desk.assistant", in: window)
+        // The editor opens a separate request review. Only that review can
+        // enable dispatch. Exercise both states without ever pressing Send.
+        try check("noDirectSend", find("assistant.send", in: window) == nil)
+        try await press("assistant.preview", in: window)
         let send = try await control("assistant.send", in: window)
         try check("unapproved", send.isAccessibilityEnabled?() == false)
-        try await press("assistant.preview", in: window)
         let payload = try await control("assistant.payload", in: window)
         let body = readText(payload) ?? payload.accessibilityLabel?() ?? ""
         try check("preview", body.contains("budget") && !body.contains("Later private turn"))
+        try await press("assistant.consent", in: window)
+        try await wait("sendAvailable") {
+            self.find("assistant.send", in: window)?.isAccessibilityEnabled?() == true
+        }
+        try await press("assistant.done", in: window)
+        try await press("assistant.preview", in: window)
+        let again = try await control("assistant.send", in: window)
+        try check("consentCleared", again.isAccessibilityEnabled?() == false)
         try await press("assistant.done", in: window)
         try await press("assistant.close", in: window)
-        try await wait("previewClosed") { s.sheet == nil && window.attachedSheet == nil && s.assistantLines.isEmpty }
+        try await wait("previewClosed") { s.sheet == nil && window.attachedSheet == nil && window.sheets.isEmpty && s.assistantLines.isEmpty }
         try await transcriptControls(window)
         try await reactionControls(window, previous: recording)
         try await goalsAndHistory(window)

@@ -60,9 +60,13 @@ final class AcousticTests: XCTestCase {
     }
 
     func testProposalsOmitExistingLabelsConflictsUnknownAndOverlappingCues() {
-        let cues = (0..<5).map { i in
-            TranscriptLine(start: Double(i), end: Double(i + 1), speaker: i == 1 ? "Already" : "", text: "line \(i)")
-        } + [TranscriptLine(start: 4.8, end: 5.9, speaker: "", text: "overlap")]
+        var cues = [TranscriptLine]()
+        for i in 0..<5 {
+            let start = Double(i)
+            let speaker = i == 1 ? "Already" : ""
+            cues.append(TranscriptLine(start: start, end: start + 1, speaker: speaker, text: "line \(i)"))
+        }
+        cues.append(TranscriptLine(start: 4.8, end: 5.9, speaker: "", text: "overlap"))
         let turns = [AcousticTurn(start: 0, end: 2.8, cluster: 1, confidence: 0.8),
                      AcousticTurn(start: 2.8, end: 3, cluster: 2, confidence: 0.9),
                      AcousticTurn(start: 3, end: 4, cluster: 2, confidence: 0.3),

@@ -13,14 +13,27 @@ enum VideoReader {
     // supplies backpressure, so even a long recording needs only one frame at a time.
     static func read(_ url: URL, range: Range<Double>? = nil,
                      pixelFormat: OSType = kCVPixelFormatType_32BGRA,
+                     preferNativeVideo: Bool = false,
                      decoder: (String) -> Void = { _ in },
                      consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
-        let settings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
+        // The benchmark opts into tagged NV12. Production requests its format
+        // directly and also accepts untagged buffers from older decoders.
+        let format = preferNativeVideo ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : pixelFormat
+        let native = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+            format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let settings = [kCVPixelBufferPixelFormatTypeKey as String: format]
         var started = false
         do {
             try await readSamples(url, outputSettings: settings, range: range) { sample, orientation, time, duration in
                 guard let image = sample.imageBuffer else { return }
-                if !started { decoder("avfoundation") }
+                if !started {
+                    // Check before delivering any frames so a failed native read
+                    // can safely retry BGRA without replaying the consumer.
+                    if native, PixelBufferSampler(image, requireMatrix: preferNativeVideo) == nil {
+                        throw ReadError.unsupported
+                    }
+                    decoder(CVPixelBufferIsPlanar(image) ? "avfoundation-nv12" : "avfoundation")
+                }
                 started = true
                 try consume(image, orientation, time, duration)
             }
@@ -29,6 +42,10 @@ enum VideoReader {
             // Never replay a partially consumed stream or retry a consumer failure.
             try Task.checkCancellation()
             guard !started, url.isFileURL, !(error is CancellationError) else { throw error }
+            if native {
+                try await read(url, range: range, decoder: decoder, consume: consume)
+                return
+            }
             let asset = AVURLAsset(url: url)
             guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw error }
             let formats = try await track.load(.formatDescriptions)

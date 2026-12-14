@@ -77,6 +77,58 @@ final class ReplayScenarioTests: XCTestCase {
         return try XCTUnwrap(context.data).load(as: UInt8.self)
     }
 
+    /// Set TELEMIO_COACH_MOVIE to run the same journey on a permitted
+    /// captioned recording with at least one identifiable question.
+    @MainActor
+    func testCoachSeekPromptReplayAndSavedRating() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let movie: Recording
+        if let path = ProcessInfo.processInfo.environment["TELEMIO_COACH_MOVIE"] {
+            let url = URL(fileURLWithPath: path)
+            var recording = Recording.local(url)
+            recording.transcript = try TranscriptParser.parse(url.deletingPathExtension().appendingPathExtension("srt"))
+            movie = recording
+        } else {
+            movie = try makeRecording(in: dir)
+        }
+        let store = ReviewStore(directory: dir)
+        let session = Session(store: store)
+        defer { session.shutdown() }
+        session.options.goals = false
+        try await open(movie, in: session)
+        let turns = SalesIntelligence.analyze(session.lines, sellers: [], buyers: [], through: session.duration)
+        let first = try XCTUnwrap(turns.first)
+        XCTAssertNil(session.guidance.current)
+        session.seek(first.line.end + 0.01)
+        try await wait("completed turn") { !session.seekPending && session.guidance.current != nil }
+        let cue = try XCTUnwrap(session.guidance.current)
+        XCTAssertEqual(cue.line, first.line)
+        XCTAssertEqual(cue.kind, first.kind)
+        print("First coach prompt at \(cue.line.end) s, category \(cue.kind.rawValue)")
+        session.choose(.assistant, coachLine: cue.line)
+        let window = AssistantWindow(time: session.time, duration: session.duration, live: false, focus: session.coachLine)
+        XCTAssertEqual(window.excerpt(session.lines, range: window.initial).lines, [cue.line])
+        session.dismiss()
+        session.guidance.rate(cue, helpful: true)
+        await session.settleTake()
+        session.save()
+        let review = try XCTUnwrap(session.activeReview)
+        XCTAssertEqual(review.coachingFeedback?.first?.anchor?.resolve(in: session.lines), cue.line)
+        XCTAssertEqual(review.evidenceTrack, 0)
+        session.replayTurn(cue.line)
+        try await wait("playing turn") { !session.seekPending && session.loop.isActive && session.playing }
+        XCTAssertFalse(session.loop.repeating)
+        XCTAssertEqual(try XCTUnwrap(session.loop.start), max(0, cue.line.start - 2), accuracy: 0.002)
+        session.pause()
+        session.seek(cue.line.end + 0.01)
+        session.seek(0)
+        try await wait("coalesced coach rewind") { !session.seekPending }
+        await session.guidance.wait()
+        XCTAssertNil(session.guidance.current)
+    }
+
     @MainActor
     func testRelinkCorrectAndReopenLabelledActions() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

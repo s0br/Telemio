@@ -236,6 +236,9 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         var softwareOnly: Bool = false
         var adaptiveReacquisition: Bool = true
         var markOptimized: Bool = true
+        // One-shot measurements may require an explicit native color matrix.
+        // Hardware-accelerated scans already request NV12 by default.
+        var nativeVideo = false
 
         static let standard = Configuration()
         static let exact = Configuration(maxChunkFrames: 1, maxChunkSpanSeconds: 0,

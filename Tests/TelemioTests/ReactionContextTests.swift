@@ -84,3 +84,29 @@ final class ReactionContextTests: XCTestCase {
                                       track: 7, epoch: 3))
     }
 }
+
+extension ReactionContextTests {
+    @MainActor
+    func testReplayUsesTheOpeningAudioOfLongCaptions() async throws {
+        let s = Session(readHistory: false)
+        defer { s.shutdown() }
+        let before = voice(1...50)
+        let silence = Array(quiet.suffix(10))
+        let opening = voice(61...100, 210)
+        let tail = voice(101...360)
+        let points = before + silence + opening + tail
+        for duration in [3, 12, 18, 22, 30] {
+            let turn = TranscriptLine(start: 6, end: 6 + Double(duration), speaker: "A", text: "I'm curious about pricing.")
+            s.load(Recording(title: "Synthetic", url: URL(fileURLWithPath: "/fixture.vtt"), transcript: [turn]))
+            s.duration = 40
+            s.options.audioContext = true
+            s.voice.append(points)
+            let expected = ReactionContext.details(for: turn, track: nil, epoch: nil, movements: [], audio: points)
+            XCTAssertEqual(expected.count, 2)
+            let card = try XCTUnwrap(s.replayMoments.first { $0.kind == .wording })
+            XCTAssertEqual(card.context, expected, "Caption duration \(duration)")
+            s.options.audioContext = false
+            XCTAssertEqual(s.replayMoments.first { $0.kind == .wording }?.context, [])
+        }
+    }
+}

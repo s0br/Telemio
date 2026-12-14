@@ -76,7 +76,9 @@ required.update({"batch", "batchUndo", "transcriptPreview", "reactionEvidence", 
                  "reactionDismissed", "reactionUndo", "reactionRestored", "reviewerMark", "anchorCleared",
                  "persist", "goalEvidence"})
 if desktop:
-    required.update({"query", "stopKey", "hidden", "compact", "detailed", "detailDisabled",
+    required.update({"singleTranscript", "transcriptClosed", "commitSpeaker", "consentCleared",
+                     "noDirectSend", "unapproved", "sendAvailable", "previewClosed",
+                     "query", "stopKey", "hidden", "compact", "detailed", "detailDisabled",
                      "reviewEdited", "markCancelled", "topicRejected", "reaction.loop.range",
                      "reaction.replay.range", "historyVisible", "saveClosed", "inspectorHidden"})
     for name in ("sources", "recording", "transcript", "reactions"):

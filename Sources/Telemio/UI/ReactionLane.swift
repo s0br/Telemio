@@ -234,7 +234,6 @@ struct ReactionLane: View {
             if !keep { selection = nil }
         }
         .onDisappear { draft = nil; selection = nil }
-        .accessibilityIdentifier("reaction.lane")
     }
 
     /// ImageRenderer cannot draw AppKit-backed menus or text controls.
