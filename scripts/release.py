@@ -91,7 +91,7 @@ ReplayRail ParticipantOverlay ParticipantBadge DeliveryStrip ReviewSettings JevS
 CorrelationPanel FaceHUD FacialSignals HUDLayout IntervalControls LiveParticipantCrop
 ManualSpeakerLink MomentExplorer MomentumStrip ParticipantDetail ParticipantTimeline ReactionEditor
 ReactionLane ReviewTimeline RollingReplayView SavedSearchMenu SignalStrip SourceChooser
-TelemioBanner TranscriptEditor VoiceLab
+TelemioBanner TranscriptEditor VoiceLab WindowCursorPicker
 """.split(),
     "Tests/TelemioTests": """
 DeliveryCoachTests DeliveryTrendTests TurnTimingTests DeliveryStripTests ConversationNudgeTests ParticipantBadgeTests
