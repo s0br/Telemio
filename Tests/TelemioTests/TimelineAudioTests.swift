@@ -28,9 +28,10 @@ final class TimelineAudioTests: XCTestCase {
     }
 
     func testBoundedOverviewRetainsLevelPeaksAndPitchExtrema() {
-        let points = (1...36000).map { i in
-            VoicePoint(time: Double(i) / 10, pitchHz: i == 12 ? 360 : 90,
-                       levelDB: i == 10 ? -3 : -55)
+        let points: [VoicePoint] = (1...36_000).map { (i: Int) -> VoicePoint in
+            let pitch: Double = i == 12 ? 360 : 90
+            let level: Double = i == 10 ? -3 : -55
+            return VoicePoint(time: Double(i) / 10, pitchHz: pitch, levelDB: level)
         }
         let bins = AudioColumn.reduce(points, duration: 3600, width: 300)
         XCTAssertEqual(bins.count, 300)
