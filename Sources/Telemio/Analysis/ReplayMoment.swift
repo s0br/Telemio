@@ -17,6 +17,12 @@ struct ReplayMoment: Identifiable, Equatable, Sendable {
     var traceDetail: String?
     var motion: MotionEvent.Category?
 
+    /// Hide a duplicated coaching card in the side rail only. Preserve the
+    /// underlying replay target and every non-coaching mark at that time.
+    func duplicatesPrompt(_ line: TranscriptLine) -> Bool {
+        kind == .coaching && abs(start - line.start) < 0.001 && detail.contains("“" + line.text + "”")
+    }
+
     func replayRange(in duration: Double) -> Range<Double>? {
         guard duration.isFinite, start.isFinite, end.isFinite, start >= 0,
               end >= start, start < duration, end <= duration + 0.001 else { return nil }

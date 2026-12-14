@@ -75,15 +75,16 @@ final class NativeBuffersTests: XCTestCase {
         XCTAssertEqual(RecordedDetectorPipeline.frameBudget(for: image, requested: 1), 1)
     }
 
-    func testNativeBuffersRemainOptInAcrossSettingsVersions() throws {
-        let encoder = JSONEncoder(), decoder = JSONDecoder()
-        let previous = try encoder.encode(ReviewOptions())
-        var options = try decoder.decode(ReviewOptions.self, from: previous)
-        XCTAssertFalse(options.configuration().nativeVideo)
-        options.nativeVideo = true
-        let saved = try decoder.decode(ReviewOptions.self, from: encoder.encode(options))
-        XCTAssertTrue(saved.configuration().nativeVideo)
+    func testNativeBuffersAreRestrictedToOneShotMeasurements() throws {
+        let data = try JSONEncoder().encode(ReviewOptions())
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        raw["preferNativeVideo"] = true
+        let saved = try JSONDecoder().decode(ReviewOptions.self, from: JSONSerialization.data(withJSONObject: raw))
+        XCTAssertFalse(saved.configuration().nativeVideo)
         XCTAssertEqual(saved.configuration().stage1ComputePreference, .automatic)
+        XCTAssertTrue(try MetricsCommand.Options(["clip.mov", "--native-video"]).nativeVideo)
+        XCTAssertFalse(try MetricsCommand.Options(["clip.mov"]).nativeVideo)
+        XCTAssertThrowsError(try MetricsCommand.Options(["clip.mov", "--native-video", "--native-video"]))
     }
 
     func testFloatDownmixMatchesEqualWeightAcrossLayoutsAndTails() throws {

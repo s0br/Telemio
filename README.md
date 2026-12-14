@@ -10,6 +10,16 @@
 
 *Telemio running on a [NASA Goddard interview](https://commons.wikimedia.org/wiki/File:Interview_with_Antti_Pulkkinen_3.ogv). This capture used the face-box fallback. Its two graphs show horizontal position and box width.*
 
+## Ask a better follow-up
+
+A buyer has named a success metric. You offered a smaller rollout, and the price came up again. **Sales coach** can connect those turns to **Start a pilot** and suggest one question while the conversation is still happening. Click **Why ask?** to check the exchange, or **Replay** to hear it in context.
+
+![The live pricing prompt and its five supporting turns](docs/images/coach.png)
+
+*Native views with scripted captions. The local rules produced this question. No AI account is required.*
+
+Use **Settings → Coaching** to adjust when captions finish, turn on the floating prompt or opt into on-device question selection. Saved ratings can change future wording. [Implementation and verification plan](docs/adaptive-coaching.md)
+
 ## Follow one person through a conversation
 
 **New in 0.6.0 alpha.** Click a face in a recording to pin its close-up. If tracking drops, the inspector keeps the last clear frame with its timestamp or follows visible motion under **Zoom only**. Measurements resume when the selected track returns. Set a loop around a moment, check the words and listen to it again at half speed. With a speaker-labelled transcript, Telemio can flag a statement such as “I’m frustrated with setup.” You can correct the label, dismiss it or connect that turn to a visible track after checking the recording.
@@ -18,7 +28,7 @@
 
 *This example uses scripted captions and synthetic voices. The interface is a native render. A labelled turn remains unlinked until a reviewer identifies the speaker in that frame.*
 
-**Reactions** in the right sidebar separates what people said from visible changes. Select a person to inspect the evidence. **Speaker?** marks an experimental match between lip motion and the recording or application audio. It lasts one turn and leaves speaker assignments unchanged. [How labels work](docs/reaction-signals.md)
+**Reactions** in the right sidebar separates what people said from visible changes. Select a person to inspect the evidence. **Speaker?** marks an experimental match between lip motion and the recording or application audio. Repeated matches on one continuous track can support the timing hint. You still choose the speaker. [How labels work](docs/reaction-signals.md)
 
 Try `frustrated then interested topic:setup within 20s` in **Sequences** after reviewing both turns. Follow the timestamps back to the exchange. **Meeting goals** separately tracks what each side said, which next step was accepted and what still needs clarification. Changing a reaction leaves the sales outcome alone.
 
@@ -63,7 +73,7 @@ The default build is ad hoc signed. It has no Apple notarization. See [packaging
 
 ## A question you can use on the call
 
-When a speaker says “That’s over our budget,” **Sales coach** can suggest “What range has been approved, and what should we include first?” Open **Evidence** to check the speaker’s words or replay the exchange. Suggestions use completed English captions or quotes you log. They run locally without a model account. The floating call overlay is opt-in.
+When a speaker says “That’s over our budget,” **Sales coach** can suggest “What range has been approved, and what should we include first?” Open **Why ask?** to check the speaker’s words or replay the exchange. Suggestions use completed English captions or quotes you log. They run locally without a model account. The floating call overlay is opt-in.
 
 - **Turns** lists possible objections, approval steps, pricing questions and follow-ups. Assign speaker roles to check for replies. The recording list spans the full file. A live prompt uses only completed speech through the current time.
 - **Pin a face → Insights** brings reviewed words, visible changes and meeting audio together at their source times. Timing guesses stay separate from confirmed links.

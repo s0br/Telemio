@@ -38,14 +38,16 @@ struct ReplayRail: View {
     @State private var showWords = false
     private var coaching: Bool { s.options.timeline == .coach }
     private var moments: [ReplayMoment] {
-        s.mode == .live ? Array(s.timelineMoments.suffix(6).reversed()) : s.timelineMoments
+        let rows = s.mode == .live ? Array(s.timelineMoments.suffix(6).reversed()) : s.timelineMoments
+        guard coaching, let active = s.guidance.current, !s.seekPending else { return rows }
+        return rows.filter { !$0.duplicatesPrompt(active.line) }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !preview && coaching && !showWords && !s.seekPending && s.options.coachNow {
+            if coaching && !showWords && !s.seekPending && s.options.coachNow {
                 if let cue = s.guidance.current {
-                    CoachPromptCard(cue: cue, live: s.mode == .live, canReplay: s.canReplayTurn(cue.line),
+                    CoachPromptCard(s: s, cue: cue, live: s.mode == .live, canReplay: s.canReplayTurn(cue.line),
                                     replay: { s.replayTurn(cue.line) },
                                     ask: { s.choose(.assistant, coachLine: cue.line) },
                                     dismiss: { s.guidance.dismiss(cue, in: s) },
@@ -61,9 +63,15 @@ struct ReplayRail: View {
                 }
             }
             if s.selected != nil || s.pendingPick != nil {
-                ScrollView {
+                if preview {
+                    // ImageRenderer cannot snapshot the AppKit scroll container.
                     VStack(alignment: .leading, spacing: 0) { pinned }
-                }.frame(maxHeight: 382).layoutPriority(0.5)
+                        .fixedSize(horizontal: false, vertical: true).layoutPriority(0.5)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) { pinned }
+                    }.frame(maxHeight: 382).layoutPriority(0.5)
+                }
             }
             header
             if !preview && coaching && !showWords && !s.lines.isEmpty {
@@ -71,7 +79,7 @@ struct ReplayRail: View {
                     TurnReview(s: s)
                     Spacer()
                     if s.options.coachNow {
-                        Text(s.mode == .live ? "On Mac · Final turns" : "On Mac · At playhead")
+                        Text(s.mode == .live ? "Completed turns" : "Full recording")
                             .font(.caption).foregroundStyle(HUDStyle.secondary)
                     }
                 }.padding(.horizontal,18).padding(.bottom,10)

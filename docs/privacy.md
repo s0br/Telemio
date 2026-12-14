@@ -37,6 +37,10 @@ Automatic follow-up questions, participant insights and comparisons run locally.
 
 Helpful and unhelpful votes are pending until you save the review. The review can retain up to 200 ratings with the category, rating, source time and a digest binding the original speaker and words to the turn. A vote adds no raw quote, face image, audio or provider response. Treat digests as sensitive. Deleting the review removes its feedback from comparisons.
 
+Automatic Apple Intelligence selection starts off. When enabled, it receives up to six completed turns, temporary speaker aliases, a goal and three authored choices on this Mac. Words and goals can contain names. The input is limited to 4,096 bytes. The app spaces requests by at least four seconds, allows at most six per minute and suppresses repeat inputs for 45 seconds. It waits up to six seconds for a selection. No automatic path invokes Jev, ChatGPT or a network model. Use **Ask AI** to select a different destination and inspect the request.
+
+**Adapt questions using my saved ratings** uses the reviewed feedback stored on this Mac. Turning it off leaves your saved reviews intact. Clear a saved review to remove its contribution.
+
 ## Jev
 
 Jev starts disabled. The TypeSafe key uses a dedicated, device-only Keychain item. Settings and aggregate UTC counters are kept separately in Telemio’s Application Support folder. The ledger contains no keys, prompts, captions or provider results. Removing the key disables sending and preserves the usage counters.

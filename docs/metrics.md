@@ -8,6 +8,10 @@ Run the signed bundle executable with `--check-device` and an optional `automati
 
 For `--metrics` or `--benchmark-pair`, choose `--power light`, `--power balanced` or `--power fast`. Use `--compute automatic`, `--compute gpu`, `--compute cpu` or `--compute neuralEngine` to set the Vision preference. Compare the same media, device access and power state. Use the reported wall time and check frame, face, landmark and audio counts. The optional pose pass counts matched shoulder readings separately from raw pose detections and reports the number of native crop requests and matches.
 
+The optional `--native-video` flag is confined to one-shot measurements. Check `video.decoder` for `avfoundation-nv12`. Other backends indicate that the native decoder was unavailable or was skipped. Normal playback retains its standard input format. A desktop comparison on a 29-second group recording found fewer landmark samples with native buffers. Compare event and landmark coverage as well as time.
+
+For independent runs on the same clip, the optional fidelity test compares frame timestamps and cut boundaries before matching tracks. It requires unique overlapping boxes across at least three frames and 90% of each candidate track. Ambiguous, conflicting and unpaired candidates still count against event agreement. No identities or track mappings are carried into the app.
+
 ## Probe a recording
 
 The executable accepts one request per process, emits one JSON document on standard output and exits. Use separate standard error for operating system diagnostics. A probe uses the normal Session, AVPlayer, video analysis, voice processing and comparison code. It mutes the player, skips saved reviews and does not launch an interactive window. Run the installed binary locally on permitted MOV, MP4 or M4V media. Convert WebM in Telemio first. Use the same app build for every run in a comparison.
@@ -44,6 +48,8 @@ Use the exit code and validate the JSON. A completed scan can run on a host limi
 Run the Swift test target with the filter \`CoachPolicyTests\`. The delivery test prints p50 and p95 for 100 synthetic final captions, from submitting the bounded local analysis to the main-actor result. It excludes transcription, screen rendering, network and model latency. \`CoachingPerfTests\` separately exercises synthetic mouth-to-audio attribution, including ambiguous input. Compare like-for-like build configurations.
 
 \`ReplayScenarioTests/testCoachSeekPromptReplayAndSavedRating\` tests seeking, selecting one exact turn, saving an anchored rating, replaying context and rewinding. Set \`TELEMIO_COACH_MOVIE\` to a permitted local MP4 with a matching SRT beside it to run that journey on real media. Choose a recording with a distinct, actionable English turn. The test prints the first prompt category and time. These checks measure software behavior. Classification accuracy needs a separately annotated set of calls.
+
+Run `AdaptiveIntegrationTests` for the live mailbox, transcript correction, stop, settings migration and shoulder border checks. Set `TELEMIO_COACH_PREVIEW` to a new PNG filename when running that test to capture the native card and evidence views with fixed scripted turns only. The test refuses to replace an existing file.
 
 ## Read a version 1 recording report
 

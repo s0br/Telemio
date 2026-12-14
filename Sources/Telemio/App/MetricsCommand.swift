@@ -13,6 +13,7 @@ enum MetricsCommand {
         var detector = DetectorMode.reference
         var speed = ReviewOptions.Speed.balanced
         var device = FaceDetector.ComputePreference.automatic
+        var nativeVideo = false
 
         init(_ args: [String]) throws {
             guard let first = args.first, !first.isEmpty, !first.hasPrefix("--") else { throw Failure.arguments }
@@ -29,6 +30,7 @@ enum MetricsCommand {
                     guard let raw = rest.popFirst(), let pref = FaceDetector.ComputePreference(rawValue:raw) else { throw Failure.arguments }
                     device = pref
                 case "--posture": posture = true
+                case "--native-video": nativeVideo = true
                 case "--require-landmarks": requireLandmarks = true
                 case "--audio-track":
                     guard let raw = rest.popFirst(), let n = Int(raw), n > 0 else { throw Failure.arguments }
@@ -116,6 +118,7 @@ enum MetricsCommand {
             session.detectorMode = options.detector
             session.options.speed = options.speed
             session.options.device = options.device
+            session.benchmarkNativeVideo = options.nativeVideo
             session.player.isMuted = true
             session.load(file, includePosture: options.posture, audioTrackIndex: (options.audioTrack ?? 1) - 1)
             while !session.recordingMetrics.finished {

@@ -59,10 +59,12 @@ enum ReviewTake {
         var title: String
         var pickTime: Double
         var pin: Int?
+        var pinAt: CGPoint?
         var kind: String
         var near: Double
         var note: String?
         var returnToPin: Bool?
+        var coachTurn: Bool?
     }
 
     static func moments(_ args: [String]) async throws {
@@ -95,9 +97,8 @@ enum ReviewTake {
             s.marks.append(MomentMark(time: shot.near, label: note))
         }
         guard let cue = s.timelineMoments.first(where: { $0.kind.rawValue == shot.kind && abs($0.start-shot.near) < 0.075 }),
-              let span = cue.replayRange(in:s.duration), span.upperBound - span.lowerBound <= 16,
+              let range = cue.replayRange(in:s.duration), range.upperBound - range.lowerBound <= 16,
               shot.pickTime >= 0, shot.pickTime < s.duration else { throw Failure.evidence }
-        print("Replay",cue.title,cue.start,cue.end,cue.detail,span)
         let file = FileManager.default
         try file.createDirectory(at: output, withIntermediateDirectories: false, attributes: [.posixPermissions:0o700])
         var index = 0, pts = [Double](), losses = [Double]()
@@ -131,9 +132,24 @@ enum ReviewTake {
             return image
         }
         try await go(shot.pickTime)
+        await s.settleTake()
+        let turn = shot.coachTurn == true ? s.guidance.current?.line : nil
+        if shot.coachTurn == true {
+            guard let turn, cue.duplicatesPrompt(turn), s.canReplayTurn(turn) else { throw Failure.evidence }
+        }
+        let span = turn.map { max(0, $0.start - 2)..<min(s.duration, $0.end + 2.5) } ?? range
+        print("Replay", cue.title, cue.start, cue.end, span)
         guard let f = s.currentFrame else { throw Failure.media }
         let still = try await picture(at:f.time)
-        if let target = shot.pin {
+        // IDs are unique to a scan. A scripted click must hit exactly one
+        // current face at the requested point, even if Vision changes order.
+        let selected: Int?
+        if let point = shot.pinAt {
+            let hits = f.faces.filter { $0.box.contains(point) }
+            guard hits.count == 1, shot.pin == nil else { throw Failure.evidence }
+            selected = hits[0].id
+        } else { selected = shot.pin }
+        if let target = selected {
             guard let face = f.faces.first(where: { $0.id == target }) else { throw Failure.evidence }
             let viewport = CGRect(x:0,y:0,width:still.width,height:still.height)
             let hit = HUDViewport.track(at: CGPoint(x:face.box.midX*viewport.width,y:face.box.midY*viewport.height),
@@ -152,13 +168,13 @@ enum ReviewTake {
         }
         s.exportImage = still
         try render(hold:37)
-        s.previewPress = cue.id
+        s.previewPress = turn == nil ? cue.id : "coach.prompt.replay"
         try render(hold:13)
         s.previewPress = nil
         s.exportImage = nil
         let lead = index
         let frameCount = s.recordingMetrics.video.frames
-        s.replay(cue)
+        if let turn { s.replayTurn(turn) } else { s.replay(cue) }
         try await wait { !s.seekPending && !s.loop.pendingResume }
         guard s.playing, s.loop.isActive, !s.loop.repeating, s.loop.start == span.lowerBound, s.loop.end == span.upperBound,
               s.player.currentItem?.forwardPlaybackEndTime.isValid == true else { throw Failure.evidence }
@@ -184,10 +200,16 @@ enum ReviewTake {
             guard cursor < frames.count, t-frames[cursor].0 <= 0.051, frames[cursor].0 <= t+0.000001,
                   let src = CGImageSourceCreateWithData(frames[cursor].1 as CFData,nil),
                   let img = CGImageSourceCreateImageAtIndex(src,0,nil) else { throw Failure.media }
-            s.renderInstant(t,image:img)
+            // Subtracting the lead-in can leave a decimal caption timestamp
+            // just below a frame boundary. Drive the UI with the decoded PTS.
+            s.renderInstant(frames[cursor].0,image:img)
+            await s.guidance.wait()
             s.focus.renderView(img,frame:s.currentFrame)
-            guard s.currentFrame?.time == frames[cursor].0, s.selected == shot.pin else { throw Failure.evidence }
-            if shot.pin != nil && s.pinnedFace == nil { losses.append(t) }
+            guard s.currentFrame?.time == frames[cursor].0, s.selected == selected else {
+                print("Frame mismatch", n, frames[cursor].0, s.currentFrame?.time ?? -1)
+                throw Failure.evidence
+            }
+            if selected != nil && s.pinnedFace == nil { losses.append(t) }
             pts.append(frames[cursor].0)
             try render()
         }
@@ -199,14 +221,14 @@ enum ReviewTake {
             try render(hold:25)
             try await go(shot.pickTime)
             try await wait { !s.focus.pending }
-            guard s.pinnedFace?.id == shot.pin, s.focus.reading?.current.time == f.time else { throw Failure.evidence }
+            guard s.pinnedFace?.id == selected, s.focus.reading?.current.time == f.time else { throw Failure.evidence }
             s.exportImage = still
             try render(hold:40)
         }
         guard s.recordingMetrics.video.frames == frameCount else { throw Failure.evidence }
         let proof: [String:Any] = ["frames":index,"start":span.lowerBound,"end":span.upperBound,"fps":fps,
-            "cueStart":cue.start,"cueEnd":cue.end,"kind":cue.kind.rawValue,"lead":lead,"sourcePTS":pts,
-            "pinUnavailable":losses,"pin":shot.pin ?? 0,"seekError":seekError,"indexed":frameCount,
+            "fromPrompt":turn != nil,"cueStart":cue.start,"cueEnd":cue.end,"kind":cue.kind.rawValue,"lead":lead,"sourcePTS":pts,
+            "pinUnavailable":losses,"pin":selected ?? 0,"seekError":seekError,"indexed":frameCount,
             "audioWindows":s.voice.points.count,"landmarkSamples":s.recordingMetrics.video.landmarkSamples]
         try JSONSerialization.data(withJSONObject:proof,options:.sortedKeys)
             .write(to:output.appendingPathComponent("take.json"),options:.withoutOverwriting)

@@ -5,6 +5,7 @@ private func cueAccent(_ cue: SalesIntelligence.Cue) -> Color {
 }
 
 struct CoachPromptCard: View {
+    @ObservedObject var s: Session
     let cue: SalesIntelligence.Cue
     let live: Bool
     let canReplay: Bool
@@ -18,6 +19,8 @@ struct CoachPromptCard: View {
 
     private var accent: Color { cueAccent(cue) }
     private var statusText: String {
+        if s.guidance.modelSelected { return "On-device AI" }
+        if s.guidance.refining { return "Refining…" }
         if live { return "Live" }
         switch cue.status { case .open: return "Open"; case .missed: return "Missed"; case .addressed: return "Addressed"; case .resolved: return "Resolved" }
     }
@@ -36,15 +39,19 @@ struct CoachPromptCard: View {
                 Spacer(minLength: 4)
                 Text(statusText).font(.system(size: 10, weight: .medium)).foregroundStyle(live ? HUDStyle.aqua : HUDStyle.secondary)
             }
+            if s.guidance.evidence.count > 1 {
+                Text("\(s.guidance.evidence.count) related turns · \(s.goalsEnabled ? s.goal : "Conversation")")
+                    .font(.caption.weight(.medium)).foregroundStyle(HUDStyle.secondary).lineLimit(1)
+            }
             Text(cue.question).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(.white)
-                .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: true)
             Button { showEvidence.toggle() } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Image(systemName: "text.quote").font(.system(size: 10))
                         Text("\(speaker(cue.line)) · \(HUDTime.clock(cue.line.start))").font(.system(size: 10.5, weight: .medium)).monospacedDigit().lineLimit(1)
                         Spacer(minLength: 4)
-                        Text("Evidence").font(.system(size: 10, weight: .semibold)).foregroundStyle(accent)
+                        Text("Why ask?").font(.system(size: 10, weight: .semibold)).foregroundStyle(accent)
                     }.foregroundStyle(HUDStyle.secondary)
                     Text(cue.line.text).font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.84)).lineLimit(2).multilineTextAlignment(.leading)
                 }
@@ -57,7 +64,17 @@ struct CoachPromptCard: View {
             .popover(isPresented: $showEvidence, arrowEdge: .trailing) { evidencePopover }
             HStack(spacing: 4) {
                 pill("Ask AI", icon: "sparkles", tint: HUDStyle.aqua, id: "coach.prompt.ask", label: "Ask AI", help: "Open Ask AI for this turn", action: ask)
-                if canReplay { icon("gobackward", tint: .white.opacity(0.9), id: "coach.prompt.replay", label: "Replay turn", help: "Jump to \(HUDTime.clock(cue.line.start)) in replay", action: replay) }
+                if canReplay {
+                    pill("Replay", icon: "gobackward", tint: HUDStyle.aqua, id: "coach.prompt.replay",
+                         label: "Replay turn", help: "Replay with a lead-in and the next few seconds", action: replay)
+                        .overlay {
+                            if s.previewPress == "coach.prompt.replay" {
+                                box(6).stroke(HUDStyle.aqua, lineWidth: 2)
+                                Image(systemName: "cursorarrow").font(.body).foregroundStyle(.white)
+                                    .shadow(radius: 2).offset(x: 14, y: 10)
+                            }
+                        }
+                }
                 Spacer(minLength: 2)
                 icon(rating == true ? "hand.thumbsup.fill" : "hand.thumbsup", tint: rating == true ? HUDStyle.aqua : HUDStyle.secondary, id: "coach.prompt.useful", label: "Useful", help: "Useful") { submit(true) }
                 icon(rating == false ? "hand.thumbsdown.fill" : "hand.thumbsdown", tint: rating == false ? HUDStyle.gold : HUDStyle.secondary, id: "coach.prompt.notUseful", label: "Not useful", help: "Not useful") { submit(false) }
@@ -74,18 +91,42 @@ struct CoachPromptCard: View {
     }
 
     private var evidencePopover: some View {
-        ScrollView {
+        ScrollView { evidenceContent }
+            .frame(width: 370, height: 400).buttonStyle(.plain).preferredColorScheme(.dark)
+    }
+
+    var evidenceContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(cue.kind.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(accent)
                 Spacer()
                 Text(HUDTime.clock(cue.line.start)).font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(HUDStyle.secondary)
             }
-            Text("\(speaker(cue.line)) · \(cue.line.text)").font(.system(size: 12)).foregroundStyle(.white).fixedSize(horizontal: false, vertical: true)
-            Text(cue.reason).font(.system(size: 11.5)).foregroundStyle(HUDStyle.secondary).fixedSize(horizontal: false, vertical: true)
-            if let reply = cue.reply {
-                Text("Follow-up · \(HUDTime.clock(reply.start)): \(reply.text)").font(.system(size: 11)).foregroundStyle(.white.opacity(0.76)).fixedSize(horizontal: false, vertical: true)
+            Text(cue.question).font(.system(size: 13.5, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+            Text(cue.reason).font(.callout).foregroundStyle(HUDStyle.secondary).fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(s.guidance.evidence.enumerated()), id: \.offset) { _, line in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(speaker(line)).fontWeight(.semibold).lineLimit(1)
+                        Spacer()
+                        Button {
+                            showEvidence = false
+                            s.replayTurn(line)
+                        } label: {
+                            Label(HUDTime.precise(line.start), systemImage: "play.fill").monospacedDigit()
+                        }.disabled(!s.canReplayTurn(line)).foregroundStyle(HUDStyle.aqua)
+                    }
+                    Text(verbatim: line.text).fixedSize(horizontal: false, vertical: true)
+                    if line == cue.line && live && line.speaker.isEmpty && s.goalsEnabled {
+                        Button("Review speaker and wording") {
+                            showEvidence = false
+                            s.reviewLine(line)
+                        }.foregroundStyle(HUDStyle.aqua)
+                    }
+                }
+                .padding(9).background(.white.opacity(line == cue.line ? 0.095 : 0.045), in: box(6))
             }
+            CoachContextView(s: s, line: cue.line)
             Divider().overlay(Color.white.opacity(0.12))
             HStack(spacing: 6) {
                 if canReplay { pill("Replay", icon: "play.fill", tint: HUDStyle.aqua, id: "coach.evidence.replay", label: "Jump to replay", help: "Jump to \(HUDTime.clock(cue.line.start))") { showEvidence = false; replay() } }
@@ -95,7 +136,6 @@ struct CoachPromptCard: View {
             }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        }.frame(width: 290, height: 245).buttonStyle(.plain).preferredColorScheme(.dark)
     }
 
     private func pill(_ title: String, icon: String, tint: Color, id: String, label: String, help: String, action: @escaping () -> Void) -> some View {

@@ -454,6 +454,81 @@ final class PerformancePipelineTests: XCTestCase {
 
     // Deterministic comparison of two detector implementations on the same
     // recording. These source-local track numbers are not biometric identities.
+    // Scan IDs and initial epochs are random/local. Compare only the same
+    // source, at identical timestamps and cut boundaries. A correspondence
+    // must be reciprocal and unique across frames, never just at one onset.
+    private func alignedEvents(_ events: [MotionEvent], frames: [AnalysisFrame],
+                               reference: [AnalysisFrame]) -> [MotionEvent] {
+        struct Key: Hashable { let epoch: UInt64; let id: Int }
+        var mapping: [Key: Key] = [:], inverse: [Key: Key] = [:]
+        var ambiguous = Set<Key>(), conflicted = Set<Key>()
+        var support: [Key: Int] = [:], observed: [Key: Int] = [:]
+        var lastA: UInt64?, lastB: UInt64?
+        func missing(_ event: MotionEvent) -> MotionEvent {
+            var value = event
+            value.sourceEpoch = 0  // Valid recorded identities always have a nonzero epoch.
+            return value
+        }
+        guard frames.count == reference.count else { return events.map(missing) }
+        for (a,b) in zip(frames, reference) {
+            guard a.time == b.time, let ea = a.sourceEpoch, let eb = b.sourceEpoch, ea != 0, eb != 0,
+                  (ea != lastA) == (eb != lastB) else { return events.map(missing) }
+            lastA = ea
+            lastB = eb
+            for face in a.faces {
+                let lhs = Key(epoch: ea, id: face.id)
+                observed[lhs, default: 0] += 1
+                let targets = b.faces.filter { FocusedAnalysis.overlap(face.box, $0.box) >= 0.70 }
+                guard targets.count == 1, let target = targets.first,
+                      a.faces.filter({ FocusedAnalysis.overlap(target.box, $0.box) >= 0.70 }).count == 1 else {
+                    if !targets.isEmpty { ambiguous.insert(lhs) }
+                    continue
+                }
+                let rhs = Key(epoch: eb, id: target.id)
+                if let old = mapping[lhs], old != rhs { ambiguous.insert(lhs) }
+                if let old = inverse[rhs], old != lhs { conflicted.insert(rhs) }
+                mapping[lhs] = rhs
+                inverse[rhs] = lhs
+                support[lhs, default: 0] += 1
+            }
+        }
+        return events.map { event in
+            let key = Key(epoch: event.sourceEpoch, id: event.track)
+            guard let dest = mapping[key], !ambiguous.contains(key), !conflicted.contains(dest),
+                  let count = support[key], count >= 3, count * 10 >= observed[key, default: 0] * 9
+            else { return missing(event) }
+            return MotionEvent(track: dest.id, start: event.start, end: event.end, label: event.label,
+                change: event.change, peakTime: event.peakTime, category: event.category,
+                sourceEpoch: dest.epoch, confirmation: event.confirmation, recovery: event.recovery)
+        }
+    }
+
+    func testIndependentScansNeedMatchingGeometryAndCutBoundaries() {
+        func sample(_ id: Int, _ x: Double) -> FaceSample {
+            .init(id: id, box: CGRect(x: x, y: 0.1, width: 0.14, height: 0.14),
+                  points: [], quality: 1, brow: nil, eye: nil, mouth: nil)
+        }
+        func frames(_ id: Int, _ epoch: UInt64) -> [AnalysisFrame] {
+            (0..<4).map { i in AnalysisFrame(time: Double(i), faces: [sample(id, 0.1), sample(id+1, 0.6)], sourceEpoch: epoch) }
+        }
+        let source = frames(10, 72), candidate = frames(7, 100)
+        let ref = MotionEvent(track: 10, start: 1, end: 2, label: "Blink", change: -40, sourceEpoch: 72)
+        let event = MotionEvent(track: 7, start: 1, end: 2, label: "Blink", change: -40, sourceEpoch: 100)
+        func score(_ rows: [AnalysisFrame]) -> Int {
+            eventF1(candidate: alignedEvents([event], frames: rows, reference: source), reference: [ref]).matched
+        }
+        XCTAssertEqual(score(candidate), 1)
+        var cut = candidate
+        cut[3].sourceEpoch = 101
+        XCTAssertEqual(score(cut), 0)
+        var swapped = candidate
+        swapped[2] = AnalysisFrame(time: 2, faces: [sample(7, 0.6), sample(8, 0.1)], sourceEpoch: 100)
+        XCTAssertEqual(score(swapped), 0)
+        var ambiguous = candidate
+        ambiguous[1] = AnalysisFrame(time: 1, faces: [sample(7, 0.1), sample(8, 0.1)], sourceEpoch: 100)
+        XCTAssertEqual(score(ambiguous), 0)
+    }
+
     private func eventF1(candidate: [MotionEvent], reference: [MotionEvent],
                          tolerance: Double = 0.25) -> (p: Double, r: Double, f1: Double, matched: Int) {
         struct Key: Hashable {
@@ -564,7 +639,8 @@ final class PerformancePipelineTests: XCTestCase {
         ]
         for (name, cfg, minF1) in runList {
             let cand = try await runScan(serial: false, config: cfg)
-            let f1 = eventF1(candidate: cand.events, reference: baseline.events)
+            let aligned = alignedEvents(cand.events, frames: cand.frames, reference: baseline.frames)
+            let f1 = eventF1(candidate: aligned, reference: baseline.events)
             print("PARITY | \(name.padding(toLength: 11, withPad: " ", startingAt: 0)) | fps=\(String(format: "%.2f", cand.fps)) | det p50=\(String(format: "%.1f", pct(cand.detectorCosts, 0.5))) p95=\(String(format: "%.1f", pct(cand.detectorCosts, 0.95))) | lm=\(cand.landmarkSamples) brow=\(cand.browReadings) mov=\(cand.events.count) | F1=\(String(format: "%.3f", f1.f1)) (P=\(String(format: "%.3f", f1.p)) R=\(String(format: "%.3f", f1.r)))")
 
             XCTAssertEqual(cand.frames.map(\.time), baseline.frames.map(\.time), "\(name): timestamps diverged")

@@ -29,7 +29,9 @@ final class Session: ObservableObject {
     @Published var options = ReviewOptions() {
         didSet {
             if let preferences { options.save(preferences) }
-            if options.coachNow != oldValue.coachNow || options.coachFrequency != oldValue.coachFrequency {
+            if options.coachNow != oldValue.coachNow || options.coachFrequency != oldValue.coachFrequency ||
+               options.localCoaching != oldValue.localCoaching || options.personalCoaching != oldValue.personalCoaching {
+                guidance.invalidateAdvice()
                 updateGuidance(force: true)
             }
             reactionFeed.reset(clearHistory: !options.showReactions || !options.suggestSpeakers)
@@ -197,6 +199,7 @@ final class Session: ObservableObject {
         didSet {
             guard oldValue != goalsEnabled else { return }
             if options.goals != goalsEnabled { options.goals = goalsEnabled }
+            updateGuidance()
             if goalsEnabled {
                 updateCoach(force: true)
             } else {
@@ -318,7 +321,16 @@ final class Session: ObservableObject {
     @Published var sellers: Set<String> = [] { didSet { cachedCoach = nil; updateCoach(force: true) } }
     @Published var coach = CoachSnapshot()
     @Published var endCoach = CoachSnapshot()
-    @Published var history: [Review] = []
+    private(set) var learningRevision = UUID()
+    @Published var history: [Review] = [] {
+        didSet {
+            learningRevision = UUID()
+            if options.personalCoaching && mode != .idle {
+                guidance.invalidateAdvice()
+                updateGuidance(force: true)
+            }
+        }
+    }
     @Published var note = ""
     @Published var agreed: Bool?
     @Published var windows: [CaptureWindow] = []
@@ -326,6 +338,7 @@ final class Session: ObservableObject {
     @Published var endpoint = "http://127.0.0.1:8797"
     @Published var transcribeApp = false
     @Published var speechDraft = ""
+    @Published private(set) var speechMetrics: LiveTranscriber.Metrics?
     private var liveSpeech: LiveSpeechTask?
     private var liveSpeechID: UUID?
     private var speechDraftHost: Double?
@@ -390,7 +403,11 @@ final class Session: ObservableObject {
     let capture = LiveSource()
     private var source: Recording?
     private var sourceID: String?
+    var currentLearningSource: String? { sourceID }
     var detectorMode = DetectorMode.reference
+    // For one-shot comparison runs only. Decode variation changed measured
+    // landmarks in the device trial. Never persist this in user settings.
+    var benchmarkNativeVideo = false
     private var fileFrames = RecordedFrameStore()
     private var poseFrames: RecordedFrameStore?
     private var poseTask: Task<Void, Never>?
@@ -623,6 +640,7 @@ final class Session: ObservableObject {
         microphone = VoiceTrace()
         voiceStatus = ""
         recordingMetrics = RecordingMeasurements()
+        speechMetrics = nil
         performance = LivePerformance()
         assistantLines = []
         deliveryTiming = ""
@@ -1277,7 +1295,9 @@ final class Session: ObservableObject {
         let archive = fileFrames
         let history = participantHistory
         let mode = detectorMode
-        let plan = scanOptions.configuration()
+        var initialPlan = scanOptions.configuration()
+        initialPlan.nativeVideo = benchmarkNativeVideo
+        let plan = initialPlan
         activeDevice = scanOptions.device
         frameCount = 0
         maxFaces = 0
@@ -2030,12 +2050,15 @@ final class Session: ObservableObject {
                 }
                 if wantsSpeech {
                     do {
-                        let speech = try await LiveTranscriber.start(onLines: { [weak self] newLines in
+                        let speech = try await LiveTranscriber.start(mode: self.options.speechMode, onLines: { [weak self] newLines in
                             self?.receiveSpeech(newLines, id: speechID)
                         }, onError: { [weak self] detail in
                             self?.speechFailed(id: speechID, detail: detail)
                         }, onDraft: { [weak self] draft in
                             self?.receiveSpeechDraft(draft, id: speechID, host: CACurrentMediaTime())
+                        }, onMetrics: { [weak self] report in
+                            guard let self, self.liveSpeechID == speechID, self.generation == token else { return }
+                            self.speechMetrics = report
                         })
                         guard self.generation == token, !Task.isCancelled else { speech.cancel(); return }
                         self.activateSpeech(speech, id: speechID)
