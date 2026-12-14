@@ -74,13 +74,19 @@ Build a drag-to-Applications `.dmg` installer plus `dist/release.json` manifest 
 TELEMIO_RELEASE_TAG=v0.6.0 ./scripts/dmg.sh
 ```
 
-Or run the complete build, package, DMG, checksum, and GitHub Release upload in one step:
+### Publish a signed release
+
+From the repository root on the release Mac, use the Developer ID certificate installed there and the existing notarization profile in Keychain. This example uses the approved version tag for a v0.6.3 release:
 
 ```sh
-./scripts/publish-release.sh v0.6.0
+TELEMIO_DEVELOPER_ID='Developer ID Application: Gil Lopez (99CZ9N4K3W)' \
+TELEMIO_NOTARY_PROFILE='TelemioNotary' \
+./scripts/publish-release.sh v0.6.3
 ```
 
-Pass `TELEMIO_DEVELOPER_ID` (and optionally `TELEMIO_NOTARY_PROFILE`) to sign and notarize both `Telemio.app` and `Telemio-<version>-arm64.dmg`. Inside the app, **Telemio → Check for Updates…** (and **Settings → This Mac → Software updates**) performs a manual, opt-in check against GitHub Releases (or a VPS-hosted `release.json` configured via `TelemioUpdateFeedURL` in `Info.plist` / `TELEMIO_UPDATE_URL`), verifies SHA-256 and `codesign --verify --strict`, and atomically swaps and relaunches the app.
+The script runs checks, builds, signs and notarizes the app and DMG, verifies the package checksums, and uploads the release assets to GitHub. For a later release, replace the example tag with the approved tag matching `CFBundleShortVersionString` in `Info.plist`; verify the intended release commit before running. This command updates the assets and notes if the tag already has a GitHub Release, so only rerun an existing tag when you intend to replace it. The Keychain profile name is not a credential; keep the private key and notarization credentials out of the repository.
+
+Inside the app, **Telemio → Check for Updates…** (and **Settings → This Mac → Software updates**) performs a manual, opt-in check against GitHub Releases (or a VPS-hosted `release.json` configured via `TelemioUpdateFeedURL` in `Info.plist` / `TELEMIO_UPDATE_URL`), verifies SHA-256 and `codesign --verify --strict`, and atomically swaps and relaunches the app.
 
 ## Rollback
 
