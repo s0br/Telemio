@@ -60,7 +60,7 @@ HistoryContract HistoryMigration HistoryProtection MeetingsClient ParticipantSto
 ReviewStore SavedSearchStore SourceIdentity TranscriptParser
 """.split(),
     "Sources/Telemio/Assistant": """
-AssistantApproval AssistantClient AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
+AssistantApproval AssistantClient DeviceAssistant AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
 LocalModel
 """.split(),
     "Sources/Telemio/Coaching": """

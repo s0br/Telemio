@@ -54,9 +54,13 @@ struct AssistantApproval {
     /// measurement IDs. Reject malformed ranges, stray brackets and fake IDs
     /// before publishing a partial response or providing a seek action.
     func validate(_ answer: String) throws {
+        if topic != nil { _ = try suggestions(answer); return }
+        try Self.validateAnswer(answer, excerpt: excerpt, signals: signals)
+    }
+
+    static func validateAnswer(_ answer: String, excerpt: AssistantExcerpt, signals: AssistantSignals?) throws {
         guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               answer.utf8.count <= 131_072 else { throw AssistantError.response }
-        if topic != nil { _ = try suggestions(answer); return }
         var open: String.Index?
         for index in answer.indices {
             switch answer[index] {
@@ -104,7 +108,7 @@ struct AssistantWording: Identifiable, Sendable {
         If no wording qualifies return {"suggestions":[]}.
         """
 
-    fileprivate static func parse(_ text: String, excerpt: AssistantExcerpt, topic: String) throws -> [Self] {
+    static func parse(_ text: String, excerpt: AssistantExcerpt, topic: String) throws -> [Self] {
         guard text.utf8.count <= 32_768,
               let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               object.count == 1, let rows = object["suggestions"] as? [[String: String]],
@@ -119,9 +123,10 @@ struct AssistantWording: Identifiable, Sendable {
                   let quote = row["quote"], quote.count <= 240,
                   !quote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   line.text.range(of: quote, options: .literal) != nil,
-                  line.text.range(of: topic, options: [.literal, .caseInsensitive]) != nil,
+                  topic.isEmpty || line.text.range(of: topic, options: [.literal, .caseInsensitive]) != nil,
                   SalesAnchor(line).resolve(in: excerpt.lines) == line else { throw AssistantError.wording }
-            return Self(id: id, line: line, label: label, topic: topic, quote: quote)
+            return Self(id: id, line: line, label: label,
+                        topic: topic.isEmpty ? ReactionExtractor.topic(in: line.text) : topic, quote: quote)
         }
     }
 

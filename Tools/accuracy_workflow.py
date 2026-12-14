@@ -382,7 +382,9 @@ def init_blind_templates(
 
 REVIEW_STREAMS = ("wording", "links", "shoulderWindows")
 WORDING = {"frustrated", "bored", "interested", "annoyed", "happy",
-           "curious", "enthusiastic", "hesitant", "confused"}
+           "curious", "enthusiastic", "hesitant", "confused",
+           "concerned", "skeptical", "surprised", "disappointed", "overwhelmed",
+           "reassured", "relieved", "hopeful", "confident", "impatient", "satisfied"}
 
 
 def _review_rows(doc: Mapping[str, Any], stream: str, duration: float) -> Dict[Any, Dict[str, Any]]:
