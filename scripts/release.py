@@ -12,6 +12,20 @@ import subprocess
 import sys
 import zipfile
 
+MODEL_FILES = """
+THIRD_PARTY_LICENSES.txt
+TelemioFaceDetector.mlmodelc/analytics/coremldata.bin
+TelemioFaceDetector.mlmodelc/coremldata.bin
+TelemioFaceDetector.mlmodelc/metadata.json
+TelemioFaceDetector.mlmodelc/model.mil
+TelemioFaceDetector.mlmodelc/weights/weight.bin
+TelemioFaceLandmarks.mlmodelc/analytics/coremldata.bin
+TelemioFaceLandmarks.mlmodelc/coremldata.bin
+TelemioFaceLandmarks.mlmodelc/metadata.json
+TelemioFaceLandmarks.mlmodelc/model.mil
+TelemioFaceLandmarks.mlmodelc/weights/weight.bin
+""".split()
+
 FIXED = """
 README.md LICENSE CONTRIBUTING.md .gitignore Info.plist Package.swift Assets/Telemio.icns Assets/DeviceCheck.png
 .github/workflows/verify.yml .github/ISSUE_TEMPLATE/idea.yml .github/ISSUE_TEMPLATE/bug.yml
@@ -21,10 +35,10 @@ Tools/scenario_client.py Tools/test_scenario_client.py scripts/review-scenarios.
 Tools/replay_demo.py Tools/test_replay_demo.py
 engine/Cargo.toml engine/Cargo.lock engine/src/lib.rs engine/src/assignment.rs
 engine/src/tests.rs engine/src/voice.rs engine/src/shoulder.rs
-docs/guide.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
+docs/guide.md docs/reaction-signals.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
 docs/voice-validation.md docs/privacy.md docs/ui-journey.md docs/hardware-lab.md
 docs/images/replay.jpg docs/images/start.png docs/images/telemio.png docs/images/reactions.jpg
-""".split()
+""".split() + ["Assets/Models/" + name for name in MODEL_FILES]
 SCRIPTS = """
 benchmark-recording build.sh changed_coverage.py check-abi.c check-abi.sh check-metrics.sh
 check-package.sh check-timing.sh check-transcripts.sh check.sh coverage.sh coverage_report.py
@@ -41,15 +55,15 @@ Models
 """.split(),
     "Sources/Telemio/Analysis": """
 OrderedSoftwareDetector PinnedAnalysis ZoomContinuity ReplayMoment
-AcousticReport AcousticTurns BodyDynamics CaptionReader CorrelationEngine CorrelationExport
+AcousticReport AcousticTurns BodyDynamics CaptionReader CoreMLFaceEngine CorrelationEngine CorrelationExport
 CorrelationQuery DetectorExperiment FaceDetector FaceDynamics FocusedAnalysis LiveTranscriber
 LocalTranscriber MotionEngine MotionEvent MouthSynchronization ParticipantHistory Posture
-ReactionExtractor ReactionTimeline ResearchValidation ReviewEvent SceneContext SceneCuts SearchScope
+ReactionAttribution ReactionContext ReactionExtractor ReactionTimeline ResearchValidation ReviewEvent SceneContext SceneCuts SearchScope
 ShoulderHistory SoftwareFaceBoxes SpeakerLinker SpeechIntervals TranscriptValidation
 ValidationCoverage VoiceEngine VoiceValidation
 """.split(),
     "Sources/Telemio/App": """
-PinController ReplayIndex ReviewOptions
+PinController ReactionFeed ReplayIndex ReviewOptions
 ActionReview Delivery Desk DeskAccess DesktopJourney Display GoalReview IntervalPlayback
 LiveHardware LiveMetrics Main MetricsCommand Panels Pipeline RecordedFrameStore RecordedPosePass
 RecordingMetrics ReviewContext ReviewTake ScenarioAssertions ScenarioDriver Session Signals
@@ -60,8 +74,8 @@ HistoryContract HistoryMigration HistoryProtection MeetingsClient ParticipantSto
 ReviewStore SavedSearchStore SourceIdentity TranscriptParser
 """.split(),
     "Sources/Telemio/Assistant": """
-AssistantApproval AssistantClient AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
-LocalModel
+AssistantApproval AssistantClient DeviceAssistant AssistantPanel AssistantSignals ChatGPTAccount ChatGPTLogin
+JevClient JevReview JevPanel LocalModel
 """.split(),
     "Sources/Telemio/Coaching": """
 ConversationCoach
@@ -69,10 +83,10 @@ GoalEvidence MeetingCoach OutcomeComparison ReviewFeedback Sales SalesAction
 """.split(),
     "Sources/Telemio/Media": """
 AudioAudit AudioReader ConversionProcess FFmpegAudio FFmpegVideo FrameExport LiveAccelerator
-LiveSource PlaybackAudio RollingReplay VideoReader WebMImport
+LiveSource PixelBufferSampler PlaybackAudio RollingReplay VideoReader WebMImport
 """.split(),
     "Sources/Telemio/UI": """
-ReplayRail ParticipantOverlay ReviewSettings
+ReplayRail ParticipantOverlay ReviewSettings JevSettings
 CorrelationPanel FaceHUD FacialSignals HUDLayout IntervalControls LiveParticipantCrop
 ManualSpeakerLink MomentExplorer MomentumStrip ParticipantDetail ParticipantTimeline ReactionEditor
 ReactionLane ReviewTimeline RollingReplayView SavedSearchMenu SignalStrip SourceChooser
@@ -80,6 +94,7 @@ TelemioBanner TranscriptEditor VoiceLab
 """.split(),
     "Tests/TelemioTests": """
 ReplayPinTests ZoomContinuityTests ConversationCoachTests
+ReactionAttributionTests ReactionContextTests ReactionLanguageTests ReactionFeedTests FacePoseJoinTests
 AccuracyImprovementsTests AcousticTests ActionHistoryTests ArchiveTests AssistantTests
 AudioReaderTests AudioSyncReliabilityTests AudioTrackTests CaptionReaderTests CoachTests
 ConversionProcessTests CorrelationTests DetectorExperimentTests DetectorGroupTests FFmpegAudioTests
@@ -88,7 +103,7 @@ GoalEvidenceRegressionTests HUDLayoutTests HUDTests HardwareTimingTests Inspecto
 IntegrationCoverageTests KinematicTests LiveContractTests LiveHardwareOptimizationTests
 LiveLifecycleTests LiveMetricsTests LiveSourceTests LiveTranscriberTests LocalModelTests
 LocalTranscriberTests MediaTests MeetingsFixtureTests MomentExplorerTests MotionTests
-AssistantReviewTests FocusAndSceneReviewTests HistoryProtectionReviewTests TranscriptEdgeReviewTests
+AssistantReviewTests JevTests FocusAndSceneReviewTests HistoryProtectionReviewTests TranscriptEdgeReviewTests
 MotionTimingTests ParticipantDetailTests ParticipantHistoryTests PerformancePipelineTests
 PlanA1Tests PlanA2Tests PlanA3Tests PlanA4Tests PlanA5Tests PlanB1Tests PlanB2Tests PlanB3Tests
 PlanB4Tests PlanB5Tests PlanC1Tests PlanC2Tests PlanC3Tests PlanC4Tests PlanC5Tests PlanD1Tests
@@ -109,7 +124,7 @@ ARCHIVES = ("Telemio-Mac.zip", "Telemio-Source.zip")
 ARTIFACTS = tuple(item for name in ARCHIVES for item in (name, name + ".sha256"))
 APP = "Telemio.app"
 CONTENTS = {"Info.plist", "MacOS/Telemio", "Resources/LICENSE", "Resources/Telemio.icns", "Resources/DeviceCheck.png",
-            "_CodeSignature/CodeResources"}
+            "_CodeSignature/CodeResources"} | {"Resources/" + name for name in MODEL_FILES}
 LICENSE_SHA = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
 
 
@@ -203,7 +218,9 @@ def verify_app(app):
     contents = app / "Contents"
     info = metadata((contents / "Info.plist").read_bytes())
     require(info == metadata(Path("Info.plist").read_bytes()), "Bundle and source metadata differ")
-    for source, dest in (("LICENSE", "LICENSE"), ("Assets/Telemio.icns", "Telemio.icns"), ("Assets/DeviceCheck.png", "DeviceCheck.png")):
+    resource_pairs = [("LICENSE", "LICENSE"), ("Assets/Telemio.icns", "Telemio.icns"), ("Assets/DeviceCheck.png", "DeviceCheck.png")]
+    resource_pairs += [("Assets/Models/" + name, name) for name in MODEL_FILES]
+    for source, dest in resource_pairs:
         require((contents / "Resources" / dest).read_bytes() == Path(source).read_bytes(),
                 f"Stale {dest}")
     require(hashlib.sha256(Path("LICENSE").read_bytes()).hexdigest() == LICENSE_SHA, "Expected GPLv3")

@@ -4,6 +4,8 @@ import CryptoKit
 /// Expression labels describe wording or a reviewer's annotation, never a sensor result.
 enum ReactionLabel: String, CaseIterable, Codable, Sendable, Identifiable {
     case frustrated, bored, interested, annoyed, happy, curious, enthusiastic, hesitant, confused
+    case concerned, skeptical, surprised, disappointed, overwhelmed, reassured
+    case relieved, hopeful, confident, impatient, satisfied
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
 }

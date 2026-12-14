@@ -83,19 +83,17 @@ final class SceneContext {
 
     func inspect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
                  at time: Double, faces: [FaceSample], poses: [PostureSample]) -> [PostureSample] {
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess
-        else { return assess(at: time, faces: faces, poses: poses) }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return assess(at: time, faces: faces, poses: poses) }
-        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
-        let row = CVPixelBufferGetBytesPerRow(buffer)
-        return assess(at: time, faces: faces, poses: poses) { x,y in
-            let (u,v) = Self.encoded(x,y,orientation)
-            let ix = min(width-1,Int(u * Double(width))), iy = min(height-1,Int(v * Double(height)))
-            let bgr = base.advanced(by: iy * row + ix * 4).assumingMemoryBound(to: UInt8.self)
-            return (29 * Int(bgr[0]) + 150 * Int(bgr[1]) + 77 * Int(bgr[2])) >> 8
+        guard let result = PixelBufferSampler.withLocked(buffer, { sampler in
+            let width = sampler.width, height = sampler.height
+            return assess(at: time, faces: faces, poses: poses) { x, y in
+                let (u, v) = Self.encoded(x, y, orientation)
+                let ix = min(width - 1, Int(u * Double(width))), iy = min(height - 1, Int(v * Double(height)))
+                return sampler.luma(x: ix, y: iy)
+            }
+        }) else {
+            return assess(at: time, faces: faces, poses: poses)
         }
+        return result
     }
 
     func assess(at time: Double, faces: [FaceSample], poses: [PostureSample],

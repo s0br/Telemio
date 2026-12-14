@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 
 /// One 16 kHz mono stream per input. Timestamps match the video's presentation
@@ -427,11 +428,19 @@ final class LivePCMConverter {
             return Array(UnsafeBufferPointer(start: fData[0], count: count))
         }
         var mono = [Float](repeating: 0, count: count)
-        let inv = 1.0 / Float(channels)
-        for i in 0..<count {
-            var sum: Float = 0
-            for c in 0..<channels { sum += fData[c][i] }
-            mono[i] = sum * inv
+        var inv = 1.0 / Float(channels)
+        mono.withUnsafeMutableBufferPointer { dst in
+            guard let dstPtr = dst.baseAddress else { return }
+            if channels == 2 {
+                // Single Accelerate ARM64 NEON/AMX pass: mono[i] = (L[i] + R[i]) * 0.5
+                vDSP_vasm(fData[0], 1, fData[1], 1, &inv, dstPtr, 1, vDSP_Length(count))
+            } else {
+                vDSP_vadd(fData[0], 1, fData[1], 1, dstPtr, 1, vDSP_Length(count))
+                for c in 2..<channels {
+                    vDSP_vadd(dstPtr, 1, fData[c], 1, dstPtr, 1, vDSP_Length(count))
+                }
+                vDSP_vsmul(dstPtr, 1, &inv, dstPtr, 1, vDSP_Length(count))
+            }
         }
         return mono
     }
@@ -611,10 +620,7 @@ private final class PolyphaseResampler {
                         let bOff = Int(startIn + indexOffset)
                         var sum: Float = 0
                         phaseKernels[p].withUnsafeBufferPointer { kPtr in
-                            let kp = kPtr.baseAddress!
-                            for t in 0..<width {
-                                sum += buf[bOff + t] * kp[t]
-                            }
+                            vDSP_dotpr(buf.advanced(by: bOff), 1, kPtr.baseAddress!, 1, &sum, vDSP_Length(width))
                         }
                         out[idx] = sum
                     } else {

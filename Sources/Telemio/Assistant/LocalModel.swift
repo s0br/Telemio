@@ -29,7 +29,7 @@ struct LocalModel: Sendable {
                  topic: String? = nil) throws -> URLRequest {
         let content = try source.payload(question: question, signals: signals, topic: topic)
         let messages = [
-            ["role": "system", "content": topic == nil ? AssistantExcerpt.instructions : AssistantWording.instructions],
+            ["role": "system", "content": source.instructions(topic: topic)],
             ["role": "user", "content": content]
         ]
         let body: [String: Any] = ["model": model, "messages": messages, "stream": false, "max_tokens": 1024]

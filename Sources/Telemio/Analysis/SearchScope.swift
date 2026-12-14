@@ -143,7 +143,10 @@ extension CorrelationQuery {
         extractScope(&text)
         let aliases: [String:ReactionLabel] = ["frustration":.frustrated,"boredom":.bored,
             "interest":.interested,"annoyance":.annoyed,"happiness":.happy,"curiosity":.curious,
-            "enthusiasm":.enthusiastic,"hesitation":.hesitant,"confusion":.confused]
+            "enthusiasm":.enthusiastic,"hesitation":.hesitant,"confusion":.confused,
+            "concern":.concerned,"worried":.concerned,"skepticism":.skeptical,"sceptical":.skeptical,
+            "surprise":.surprised,"disappointment":.disappointed,"reassurance":.reassured,
+            "relief":.relieved,"impatience":.impatient,"satisfaction":.satisfied]
         let values = (ReactionLabel.allCases.map(\.rawValue) + Array(aliases.keys)).joined(separator:"|")
         let pattern = #"\b(?:reaction\s*:\s*(\w+)|("# + values + #")|reactions?|sentiment)\b"#
         guard let expression = try? NSRegularExpression(pattern:pattern) else { return [] }

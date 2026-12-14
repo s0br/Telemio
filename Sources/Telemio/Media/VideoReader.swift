@@ -11,8 +11,11 @@ enum VideoReader {
 
     // Nonisolated async work runs on the generic executor. The synchronous consumer
     // supplies backpressure, so even a long recording needs only one frame at a time.
-    static func read(_ url: URL, range: Range<Double>? = nil, decoder: (String) -> Void = { _ in }, consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
-        let settings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+    static func read(_ url: URL, range: Range<Double>? = nil,
+                     pixelFormat: OSType = kCVPixelFormatType_32BGRA,
+                     decoder: (String) -> Void = { _ in },
+                     consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
+        let settings = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
         var started = false
         do {
             try await readSamples(url, outputSettings: settings, range: range) { sample, orientation, time, duration in

@@ -10,6 +10,7 @@ struct ReviewSettings: View {
                 Text("Coaching").tag(0)
                 Text("Performance").tag(1)
                 Text("This Mac").tag(2)
+                Text("Jev").tag(3)
             }.pickerStyle(.segmented).labelsHidden()
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
@@ -21,7 +22,11 @@ struct ReviewSettings: View {
                             .foregroundStyle(.secondary)
                         Toggle("Include nearby visual changes as context", isOn: $s.options.visualContext)
                         Toggle("Include pauses in the meeting audio", isOn: $s.options.audioContext)
-                        Toggle("Include expressed reactions and reviewer labels", isOn: $s.options.showReactions)
+                        Toggle("Show reaction cues on participants and timeline", isOn: $s.options.showReactions)
+                        Toggle("Suggest speakers using lip movement and audio", isOn: $s.options.suggestSpeakers)
+                            .disabled(!s.options.showReactions || (s.mode == .live && !s.liveEnded))
+                        Text("Speaker? marks an uncertain match for one turn. Live matching needs app audio and on-device transcription at capture start. A visible change alone cannot establish a feeling.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Toggle("Meeting goals", isOn: $s.goalsEnabled)
                         Divider()
                         Text("Participant overlays").font(.headline)
@@ -30,6 +35,8 @@ struct ReviewSettings: View {
                         Text("Use Diagnostics for individual measurements and detector status.").foregroundStyle(.secondary)
                     } else if tab == 1 {
                         performance
+                    } else if tab == 3 {
+                        JevSettings()
                     } else {
                         hardware
                     }
@@ -37,9 +44,11 @@ struct ReviewSettings: View {
             }.frame(height:400)
             Divider()
             HStack {
-                Button("Restore defaults") { s.options = ReviewOptions(); s.check = nil }
+                if tab != 3 {
+                    Button("Restore defaults") { s.options = ReviewOptions(); s.check = nil }
+                }
                 Spacer()
-                Text("Preferences save on this Mac").foregroundStyle(.secondary)
+                Text(tab == 3 ? "Save changes using Save Jev settings" : "Preferences save on this Mac").foregroundStyle(.secondary)
             }
         }.toggleStyle(.switch).controlSize(.small)
             .onChange(of:tab) { _,value in if value == 2 && s.check == nil { s.checkMac() } }

@@ -41,6 +41,7 @@ final class Analyzer {
         let events: [MotionEvent]
         let suggestion: String?
         let costMS: Double
+        var tilts: [ReplayMoment] = []
         var captionError: String? = nil
         var clearCaption = false
         var boxesOnly = false
@@ -110,6 +111,7 @@ final class Analyzer {
         var packet = Packet(frame: frame, events: data.events + posturalEvents, suggestion: suggestion,
                       costMS: (CACurrentMediaTime() - start) * 1_000 + (prepared?.detectorMS ?? 0) + (prepared?.conversionMS ?? 0), captionError: captionError,
                       boxesOnly: boxesOnly, detectionMS: detectionMS)
+        packet.tilts = tiltWindow.consume(frame, lines: motion.eyeLines)
         packet.clearCaption = clearCaption
         packet.motionMS = motionMS
         packet.record(change)
@@ -185,7 +187,7 @@ final class Analyzer {
             output.frames.append(packet.frame)
             output.collectResets(packet)
             output.events.append(contentsOf: packet.events)
-            output.tilts += analyzer.tiltWindow.consume(packet.frame, lines: analyzer.motion.eyeLines)
+            output.tilts += packet.tilts
             output.through = time
             output.boxesOnly = packet.boxesOnly
             output.duration = duration
@@ -207,8 +209,9 @@ final class Analyzer {
             }
         }
         let pipeline = usePipeline ? RecordedDetectorPipeline(configuration: pipelineConfiguration, accept: emit) : nil
+        let pixelFormat: OSType = fallback ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         do {
-            try await VideoReader.read(url, decoder: { decoder = $0 }) { image, orientation, time, duration in
+            try await VideoReader.read(url, pixelFormat: pixelFormat, decoder: { decoder = $0 }) { image, orientation, time, duration in
                 if let limit, time > limit { throw Limit.reached }
                 let input = DetectorInput(image: image, orientation: orientation, time: time, duration: duration,
                                           readMS: (CACurrentMediaTime() - nextRead) * 1000, decoder: decoder)

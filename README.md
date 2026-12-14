@@ -18,6 +18,8 @@
 
 *This example uses scripted captions and synthetic voices. The interface is a native render. A labelled turn remains unlinked until a reviewer identifies the speaker in that frame.*
 
+**Reactions** in the right sidebar separates what people said from visible changes. Select a person to inspect the evidence. **Speaker?** marks an experimental match between lip motion and the recording or application audio. It lasts one turn and leaves speaker assignments unchanged. [How labels work](docs/reaction-signals.md)
+
 Try `frustrated then interested topic:setup within 20s` in **Sequences** after reviewing both turns. Follow the timestamps back to the exchange. **Meeting goals** separately tracks what each side said, which next step was accepted and what still needs clarification. Changing a reaction leaves the sales outcome alone.
 
 ## Find a moment worth replaying
@@ -63,7 +65,9 @@ The default build is ad hoc signed. It has no Apple notarization. See [packaging
 
 Core analysis runs on your Mac without an account. Get permission from everyone involved before capture. App audio can include other windows of the same app. The optional replay buffer stays in memory and clears when you stop. Saved notes, reviews and exports can contain sensitive information.
 
-**Ask AI** supports a local llama.cpp server or ChatGPT. You can inspect the selected captions and measurements before each request. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
+**Ask AI** supports Apple Intelligence on compatible Macs, a local llama.cpp server and ChatGPT. Start at 00:00 to review the opening of a recording or choose **Just my question** for general coaching. **Reactions → Review wording on Mac** suggests labels with exact quotes and a follow-up question. Each annotation takes a separate human decision. Inspect the selected captions and measurements before sending to a server. Choosing ChatGPT sends that selection and your question to OpenAI. Raw audio and video stay out of assistant requests.
+
+**Jev** is an optional sales classifier. Open **Sales coach → Jev** or **Ask AI → Jev** and preview a turn for free. To send a request, add a TypeSafe API key under **Settings → Jev** and enable manual reviews. One approved call checks the sales exchange, its topic and optionally a stated reaction. The default limits are 10 requests per UTC day and 100,000 input tokens per UTC month on this Mac. [Setup, prompts and cost controls](docs/guide.md#jev-sales-review)
 
 A change in pitch or facial movement is a reason to replay a moment. It cannot establish deception, emotion, intent or agreement. Tracks are temporary, and the meeting audio may contain several voices. Missing measurements appear as gaps.
 

@@ -186,6 +186,9 @@ final class LiveMailbox: @unchecked Sendable {
                 ?? (packet.clearCaption || changed ? nil : latest?.caption)
             var display = packet
             display.cut = changed || latest?.packet.cut == true
+            if !changed, let prior = latest?.packet.tilts, !prior.isEmpty {
+                display.tilts = Array((prior + packet.tilts).suffix(64))
+            }
             display.clearCaption = caption == nil && (changed || packet.clearCaption || latest?.packet.clearCaption == true)
             display.captionError = packet.captionError ?? latest?.packet.captionError
             var change = update
@@ -238,6 +241,11 @@ final class LiveMailbox: @unchecked Sendable {
         }
         if case .replace(let preview?) = entry.preview, !accepting(preview.frame.time) {
             entry.preview = .replace(nil)
+        }
+        let epoch = entry.packet.frame.sourceEpoch
+        entry.packet.tilts.removeAll { tilt in
+            !accepting(tilt.end) || !(currentGeometry?(tilt.start) ?? accepting(tilt.start)) ||
+                tilt.epoch != epoch
         }
         entry.events.removeAll { event in
             // The onset of a long cycle can be older than the display timeout.

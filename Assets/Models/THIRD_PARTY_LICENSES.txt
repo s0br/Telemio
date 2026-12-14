@@ -1,0 +1,50 @@
+Third-Party Machine Learning Models Bundled with Telemio
+========================================================
+
+Telemio bundles two compiled CoreML neural network models in this directory
+for local, on-device face localization and facial landmark analysis. Both
+models are derived from permissively licensed open-source weights compatible
+with Telemio's GPL-3.0-only license. No network access or telemetry is used.
+
+1. TelemioFaceDetector.mlmodelc
+   Upstream: OpenCV Zoo — YuNet Face Detection (face_detection_yunet_2023mar.onnx)
+   Source:   https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+   License:  MIT License
+   Copyright (c) OpenCV Zoo / Shiqi Yu & contributors
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+2. TelemioFaceLandmarks.mlmodelc
+   Upstream: Google MediaPipe — Face Landmarker V2 with Attention
+             (face_landmarks_detector.tflite from face_landmarker.task)
+   Source:   https://github.com/google-ai-edge/mediapipe
+   License:  Apache License, Version 2.0
+   Copyright (c) Google LLC
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.

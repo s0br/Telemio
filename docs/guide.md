@@ -25,10 +25,27 @@ Choose a recording, a window or a local Meetings library. Nothing is captured on
 
 1. Open a recording and its timed transcript together. Under **Transcript**, correct the speaker names in a batch. Play a candidate voice group before applying a label. Without captions, the player, voice measurements and visual timeline work independently. Local speech recognition depends on the language files available on the Mac.
 2. Select a face. The inspector follows that track in the current scene. **Inspect original pixels** uses a second local pass on the recorded frame when available. Compare its detail and quality with the original. It leaves the indexed timeline unchanged. If the comparison is ambiguous or the face has disappeared, select a clearer frame.
-3. Open **Reactions**. Stated and possible cues come from completed English wording. Labels include frustrated, bored, interested, annoyed, happy, curious, enthusiastic, hesitant and confused. Use the review controls to accept, dismiss or correct a cue. Press ⌥⇧⌘R to record your own interpretation, or ⌥⌘Z to undo a review edit. A reviewer tag records your judgment. Facial movements, a pitch change or a yawn by themselves never create a reaction.
+3. Click **Reactions** beside **Sales coach** in the right sidebar. Stated and possible cues come from completed English wording. The 20 labels include concerned, skeptical, surprised, disappointed, overwhelmed, reassured, relieved, hopeful, confident, impatient and satisfied alongside frustrated, bored, interested, annoyed, happy, curious, enthusiastic, hesitant and confused. “I’m concerned about migration” gives a stated cue. “That’s outside our budget” gives a possible concern. Replay the sentence to decide how to follow up. Use the review controls to accept, dismiss or correct a cue. Press ⌥⇧⌘R to record your own interpretation, or ⌥⌘Z to undo a review edit. A reviewer tag records your judgment. A visible change or a change in voice alone cannot create a feeling label.
 4. To attribute a caption, open **Voice → Speaker links**. Inspect the sampled frame, competing tracks, possible lag and audio coverage. You can link the turn manually or reject a suggestion. One link covers one turn. Crosstalk, an off-camera voice, dubbing or a cut can all mislead a synchrony check. A link does not identify someone across scenes.
 5. Replay a change. Future markers are navigation targets. A current label requires recent evidence and expires. The graph preserves gaps. Use ⇧⌘[ and ⇧⌘] to mark an interval, ⇧⌘R to repeat and ⇧⌘K to clear. The loop menu also offers half speed. Movement labels such as **Mark yawn** are review bookmarks. A shoulder cycle is a visible movement and has no respiratory interpretation.
 6. Save the review to retain your decisions. Reopen the same recording, audio track and transcript to check the linked turns. Correcting a speaker, changing words or switching media invalidates mismatched evidence. Unavailable context stays unassigned.
+
+### Reading reaction labels
+
+A face can show a label without being pinned. Select it to inspect the timestamp and evidence. **Reactions** separates wording and notes from **Visible reactions**. Recording entries replay up to 2.5 seconds on either side. Pinning filters the visible list to that track and scene. The full recording list can include later events. The picture only shows cues that have already happened.
+
+| Label | Meaning |
+| --- | --- |
+| Stated · interested | The speaker used direct language about interest. Check the quoted words. |
+| Possible · hesitant | The words could express hesitation, for example “I have reservations about pricing.” |
+| Speaker? | Mouth movement and the audio mix suggest a speaker for this one turn. The match is uncertain and does not change the speaker name. |
+| Note | A reviewer recorded an impression. |
+| Possible smile | Both lip corners rose and the mouth widened relative to that track’s baseline for at least 0.32 seconds. Speech can mimic this shape. |
+| Head turned, head tilt changed, possible nod, possible head shake or lean changed | A measured change in direction or posture. A head turn does not establish a change in attention. |
+
+Choose **Settings → Coaching** to control reaction labels and tentative speaker matching. **Labels and pin status** must be on for labels over faces. Live speaker matching also needs **App audio** and **Transcribe app audio on this Mac** at capture start. The app never enables those inputs automatically. Caption drafts and microphone audio are excluded. Wording badges expire after eight seconds of source time and visible cues after three. A paused recording keeps the same source time. If the corresponding face is missing or ambiguous, the badge disappears without unpinning the person.
+
+A timing match requires a single completed 2–12 second turn with enough clear audio and visible mouths. If multiple speakers overlap, landmarks are missing, or timing is ambiguous, use the unlinked wording in **Reactions** and review the speaker yourself. A pause and pitch change belong to the audio mix. Automatic matches do not change a goal or create a saved speaker link. This alpha uses local English rules and experimental visual thresholds. See the [reaction plan and validation criteria](reaction-signals.md).
 
 **Sequences** supports a query such as `frustrated then interested topic:setup within 20s`. It uses reviewed reactions, checks the speaker and topic, and rejects mismatched tracks or epochs. Search for `reaction:curious evidence:reviewer` to focus on reviewer comments. Including reviewed reaction metadata in a CSV or JSON file is a separate choice. Check each export before sharing.
 
@@ -48,6 +65,8 @@ Capture requests at most 30 fps with a maximum edge of 1920 pixels. The worker c
 Face IDs are temporary. A track follows image geometry. IDs can change with cuts, tile swaps, occlusion or lighting. Brow height, eye opening and mouth opening are scaled by eye separation. Percentages compare a track to an initial median with slow adaptation during quiet intervals and denominator floors. Calibration requires five valid readings across at least 1.15 seconds. Movement detection uses a noise threshold, 60 ms confirmation and 450 ms cooldown. Sustained opening requires a wide mouth aperture for 1.2 seconds after calibration. Speech can trigger it. It does not establish yawning or fatigue.
 
 Use the inspector to check left/right geometry, lip and eye changes, and available head orientation. Movement intervals can include a peak time. Blink, nod, shake and hand-near-face candidates need visual review. Pupil offsets describe image geometry only. [Evaluate labelled clips](validation.md) before quoting detection accuracy.
+
+When head pitch is missing, a second Vision request checks the same source image. Telemio keeps the original face tracks and requires an unambiguous match before attaching a pitch angle. A head tilt can also be measured from the change in angle between eye centers. These checks do not measure attention or agreement.
 
 An angle sloping down to the viewer’s right is positive. Posture sampling runs at up to 5 Hz. Select a track with clearly visible shoulders for experimental shoulder rhythm. At least 24 seconds of steady bilateral movement are required. The estimate is cycles of visible movement per minute. Camera movement can interfere. Respiratory rate is outside this alpha.
 
@@ -96,13 +115,47 @@ Use the follow-up export in **Review & outcome** for reviewed actions only. Insp
 
 ## Optional assistant
 
-In **Ask AI**, choose **Local model** for an existing llama.cpp server on this Mac. Enter its loopback port and model alias. The app calls only `127.0.0.1` for that provider and has no automatic cloud fallback. The server and model are separate installations. Check the server’s own logging settings.
+Open **Ask AI** at 00:00 to review a short recording or the first two minutes of a longer one. At other positions the default is the last two minutes. Change the range to **Whole recording** to include later turns. The panel shows which lines fit the request limit. During live capture, only completed turns through the frozen playhead are available. Use **Just my question** for general coaching without any caption, name or measurement.
 
-For ChatGPT, sign in through the system browser before capturing. The app keeps its own credentials in Keychain. Load available models and select a supported reasoning level. Review the selected completed captions and optionally include measured signals and goal markers. Inspect the preview and confirm each request. ChatGPT sends the approved context and question to OpenAI and may use account credits. Neither provider receives raw video, audio or saved notes. Check cited times in the recording. Sign out from this panel.
+- **On Mac** uses Apple Intelligence on supported Macs running macOS 26 or later with the system model available. Choose **Ask on this Mac** to run the selected request locally. For long selections, shorten the window or uncheck lines.
+- **Local server** uses an existing llama.cpp server on this Mac. Enter its loopback port and model alias. The app calls only `127.0.0.1` for that provider and has no automatic cloud fallback. The server and model are separate installations. Check the server’s own logging settings.
+
+- **ChatGPT** loads available models for the connected account automatically. Use **Load available models** to retry if needed. For a new account, sign in through the system browser before capture. Credentials stay in Keychain. Choose the model and a supported reasoning level. Requests may use account credits.
+
+For ChatGPT or a local server, select captions and optionally include measured signals and goal markers. Choose **Review & send…** to inspect the destination and request. Check the permission box, then send. Changing the request requires a new review. Raw audio, video and saved notes stay out of these requests. Check cited times in the recording.
 
 **Meetings** connects to a read-only local service at `http://127.0.0.1:8797` by default. The selected media is temporarily copied locally, with an 8 GiB limit. Unsynchronized wall-clock captions are omitted. A crash may leave a temporary copy.
 
-To request wording suggestions, choose the relevant transcript lines and a topic. Inspect the provider, model, reasoning choice and outgoing request. Changing the request invalidates approval. A returned suggestion must cite a selected turn and quote it exactly. Check that the interpretation fits, then accept it separately. A failed or cancelled request leaves local playback and existing annotations available.
+For wording suggestions, choose **Reactions → Review wording on Mac** or **Ask AI → Wording**. Select the relevant transcript lines. A topic is optional on the Mac and required for the other providers. Use a term that appears in the captions. Inspect the provider, model, reasoning choice and outgoing request. Changing the request invalidates approval. A returned suggestion must cite a selected turn and quote it exactly. Check that the interpretation fits, then accept it separately. A failed or cancelled request leaves local playback and existing annotations available.
+
+## Jev sales review
+
+**Use Jev for one turn at a time.** Use Ask AI’s other providers for free-form writing or long meeting summaries. Jev returns a choice from a short list. Telemio supplies the follow-up question locally.
+
+1. Open a captioned recording. From **Sales coach**, right-click a moment and choose **Review words near this moment with Jev**. The **Jev** button starts near the playhead. **Ask AI → Jev** opens the same review. Live review uses a snapshot of completed captions from the last 30 seconds.
+2. Check the selected words. **Preview prompt** works without an account or network request. Add the previous and next caption only when you need context, for example to see which proposal “Yes, that works” refers to. Check for identifying information in the words.
+3. Open **Settings → Jev**. Create a key in the [TypeSafe console](https://console.typesafe.ai), paste just the key, enable manual reviews and save. Saving makes no API call. Replace it by saving a new key, or choose **Remove key** to delete the local copy and disable Jev. Revoke the key separately at TypeSafe if needed.
+4. Choose **Review request…** to see the exact JSON and the estimated reservation. Check permission and select **Send once to Jev**. A cached result appears without another request. Return to the timestamp to verify the words.
+
+### How the prompt works
+
+Each request sends one target and up to two neighboring turns in a shared text state. The [Choice questions](https://docs.typesafe.ai/primitives/choice) distinguish the target’s words from context. The model can choose “unclear” for each question.
+
+| Question | Example | What to check |
+| --- | --- | --- |
+| Sales exchange | “How much does it cost?” vs. “That exceeds our budget.” | A request for information and an objection merit different follow-ups. |
+| Topic | “Legal needs to review the terms.” | Check whether approval, timing or another requirement is explicit. |
+| Stated reaction, optional | “I’m concerned about migration.” | The selected speaker must describe their own reaction. Jev and the local wording check must agree. |
+
+The app withholds weak choices. Display thresholds of 0.75 for sales and topic and 0.85 for reaction are initial review settings in code, without a measured accuracy guarantee. No automatic assignment to a face, saved annotation, goal completion or deal status follows from a result.
+
+### Usage limits
+
+- **No background requests.** Loading, indexing, scrubbing, playback, key changes and previews cost no Jev calls. A reviewed request batches all questions. The app makes no automatic retry or provider fallback.
+- **Local caps.** The defaults allow 10 attempts per UTC day and reserve up to 100,000 input tokens per UTC month. The ledger is shared by Telemio builds and keys under the same macOS user. Changing keys or removing one preserves usage. The caps cannot control other apps, devices or the provider’s invoice.
+- **Accounting.** The body is limited to 8,192 bytes. Each caption is limited to 2,048 UTF-8 bytes. Oversize input is rejected. Before sending, the app reserves the JSON byte count plus 512 tokens as a conservative estimate. A valid reply replaces the reservation with TypeSafe’s input token count. Actual usage can differ from the estimate. Unconfirmed requests keep their reservation through month end.
+- **Reuse.** Telemio holds up to 64 results in memory. Identical request bytes within the same transcript revision and settings can reuse a result. Changing captions, options or settings, or restarting the app, can require another call.
+- **Example.** At the published [TypeSafe price](https://typesafe.ai/pricing) of $0.042 per million input tokens, 100,000 reported tokens cost about $0.0042. Output tokens are currently free. Check your console for account-wide usage and current pricing.
 
 ## Storage
 

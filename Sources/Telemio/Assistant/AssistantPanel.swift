@@ -1,5 +1,32 @@
 import SwiftUI
 
+/// Positive ranges look back from the frozen playhead. Only a recorded
+/// source can include later turns, and the preview names the actual range.
+struct AssistantWindow {
+    static let whole = -1, opening = -2
+    let playhead: Double
+    let duration: Double?
+
+    init(time: Double, duration: Double?, live: Bool) {
+        playhead = time.isFinite && time >= 0 ? time : 0
+        self.duration = !live && duration?.isFinite == true && (duration ?? 0) > 0 ? duration : nil
+    }
+
+    var initial: Int {
+        guard let duration, playhead == 0 else { return 120 }
+        return duration > 120 ? Self.opening : Self.whole
+    }
+    func end(_ range: Int) -> Double {
+        guard let duration else { return playhead }
+        if range == Self.whole { return duration }
+        if range == Self.opening { return min(120, duration) }
+        return playhead
+    }
+    func excerpt(_ lines: [TranscriptLine], range: Int) -> AssistantExcerpt {
+        AssistantExcerpt(lines, through: end(range), seconds: max(0,range))
+    }
+}
+
 @MainActor
 struct AssistantPanel: View {
     @Environment(\.dismiss) private var dismiss
@@ -20,7 +47,9 @@ struct AssistantPanel: View {
     @State private var excerpt: AssistantExcerpt
     @State private var excluded = Set<Int>()
     @State private var range = 120
-    @State private var question = "What did we agree to, and which questions are still open?"
+    private static let meetingPrompt = "What did we agree to, and which questions are still open?"
+    private static let coachingPrompt = "How can I follow up on a pricing objection?"
+    @State private var question = Self.meetingPrompt
     @State private var wording = false
     @State private var topic = ""
     @State private var suggestions: [AssistantWording]?
@@ -28,7 +57,6 @@ struct AssistantPanel: View {
     @State private var previewed: AssistantApproval?
     @State private var sourceChanged = false
     @State private var approved: AssistantApproval?
-    @State private var previewing = false
     @State private var answer = ""
     @State private var sent: AssistantExcerpt?
     @State private var message = ""
@@ -36,7 +64,15 @@ struct AssistantPanel: View {
     @State private var operationID = UUID()
     @State private var activity = ""
     @State private var snapshot: [TranscriptLine]
-    @State private var cutoff: Double
+    @State private var window: AssistantWindow
+    @State private var justQuestion = false
+    @State private var device = false
+    @State private var jev = false
+    @State private var jevSource: UUID
+    private let jevFocus: Double
+    private var cutoff: Double { window.end(range) }
+    private var standalone: Bool { !wording && justQuestion }
+    private var engine: String { jev ? "Jev" : device ? "Mac" : local ? "Server" : "ChatGPT" }
     let allowLogin: Bool
     let canSeek: Bool
     let onSeek: (Double) -> Void
@@ -47,19 +83,30 @@ struct AssistantPanel: View {
     private let revision: UUID?
     private let onAccept: ((AssistantWording, UUID) -> Bool)?
 
-    init(lines: [TranscriptLine], time: Double, allowLogin: Bool = true,
+    init(lines: [TranscriptLine], time: Double, recordingDuration: Double? = nil,
+         startWithWording: Bool = false, jevAt: Double? = nil, allowLogin: Bool = true,
          canSeek: Bool = true, onSeek: @escaping (Double) -> Void,
          events: [MotionEvent] = [], voice: [VoicePoint] = [], milestones: [Milestone] = [],
          live: Bool = false, revision: UUID? = nil, onAccept: ((AssistantWording, UUID) -> Bool)? = nil) {
         self.revision = revision
+        _jevSource = State(initialValue: revision ?? UUID())
+        _jev = State(initialValue: jevAt != nil)
+        jevFocus = jevAt ?? time
         self.onAccept = onAccept
         self.events = events
         self.voice = voice
         self.milestones = milestones
         self.live = live
+        _wording = State(initialValue: startWithWording)
+        _device = State(initialValue: startWithWording)
         _snapshot = State(initialValue: lines)
-        _cutoff = State(initialValue: time)
-        _excerpt = State(initialValue: AssistantExcerpt(lines, through: time, seconds: 120))
+        let length = recordingDuration.flatMap { duration in
+            duration > 0 && duration.isFinite ? duration : lines.lazy.map(\.end).filter(\.isFinite).max()
+        }
+        let scope = AssistantWindow(time: time, duration: canSeek ? length : nil, live: live)
+        _window = State(initialValue: scope)
+        _range = State(initialValue: scope.initial)
+        _excerpt = State(initialValue: scope.excerpt(lines, range: scope.initial))
         self.allowLogin = allowLogin
         self.canSeek = canSeek
         self.onSeek = onSeek
@@ -68,6 +115,7 @@ struct AssistantPanel: View {
     private var profile: ChatGPTAccess.Profile? { accounts.first { $0.id == account } }
     private var model: AssistantModel? { models.first { $0.id == modelID } }
     private var busy: Bool { operation != nil }
+    private var loadingModels: Bool { busy && activity == "Loading models" }
 
     /// The preview, consent checkbox and dispatch all resolve the same selection.
     struct Selection {
@@ -78,9 +126,11 @@ struct AssistantPanel: View {
         let question: String
         let destination: AssistantApproval.Destination?
         var topic: String? = nil
+        var standalone = false
 
         var selected: AssistantExcerpt {
-            AssistantExcerpt(excerpt.lines.indices.filter { !excluded.contains($0) }.map { excerpt.lines[$0] },
+            if standalone { return .standalone }
+            return AssistantExcerpt(excerpt.lines.indices.filter { !excluded.contains($0) }.map { excerpt.lines[$0] },
                              through: cutoff, seconds: 0)
         }
 
@@ -98,6 +148,7 @@ struct AssistantPanel: View {
         }
 
         var label: String {
+            if standalone { return "Question only" }
             var parts: [String] = []
             let count = excerpt.lines.count - excluded.count
             if count > 0 { parts.append("\(count) " + (count == 1 ? "line" : "lines")) }
@@ -118,11 +169,12 @@ struct AssistantPanel: View {
 
     private var lineCount: Int { excerpt.lines.count - excluded.count }
     private var destination: AssistantApproval.Destination? {
-        Selection.resolve(local: local, port: port, alias: alias, profile: profile, model: model, effort: effort)
+        if device { return nil }
+        return Selection.resolve(local: local, port: port, alias: alias, profile: profile, model: model, effort: effort)
     }
     private var selection: Selection {
-        Selection(excerpt: excerpt, excluded: excluded, cutoff: cutoff, signals: !wording && includeSignals ? signals : nil,
-                  question: question, destination: destination, topic: wording ? topic : nil)
+        Selection(excerpt: excerpt, excluded: excluded, cutoff: cutoff, signals: !wording && !standalone && includeSignals ? signals : nil,
+                  question: question, destination: destination, topic: wording ? topic : nil, standalone: standalone)
     }
     private var destinationReady: Bool { destination != nil }
     private var canSend: Bool {
@@ -132,18 +184,66 @@ struct AssistantPanel: View {
     private var selectionLabel: String { selection.label }
 
     var body: some View {
+        // Keep preview and consent in the same view lifetime as the selection.
+        // A separate sheet can capture the old draft before SwiftUI re-renders.
+        VStack(spacing: 0) {
+            if jev && !sourceChanged {
+                JevPanel(lines: snapshot, through: window.duration ?? window.playhead, focus: jevFocus,
+                         source: jevSource, live: live, canSeek: canSeek, onSeek: onSeek) {
+                    jev = false
+                }
+            } else if let current = previewed {
+                reviewRequest(current)
+            } else {
+                editor
+            }
+        }
+        .padding(20).frame(width: 864, height: 610).background(HUDStyle.panel).tint(HUDStyle.aqua)
+        .task(id: engine) {
+            guard !jev, !local, !device, !sourceChanged else { return }
+            do {
+                try await loadProfiles()
+                if profile?.connected == true { run("Loading models") { try await loadModels() } }
+            } catch { if !Task.isCancelled { show(error) } }
+        }
+        .onChange(of: revision) { _, _ in
+            // Live uses a frozen excerpt. Newly finalized turns do not change
+            // its contents, and acceptance rechecks the cited line and age.
+            if !live {
+                stop()
+                sourceChanged = true
+                jev = false
+                message = "The transcript changed. Reopen Ask AI to select current turns."
+            }
+        }
+        .onDisappear(perform: stop)
+        .alert("You’re using your ChatGPT plan", isPresented: $welcome) {
+            Button("Got it") { noticeSeen = true }
+        } message: {
+            Text("Eligible requests use your plan or available credits. Manage app access and limits in ChatGPT settings.")
+        }
+    }
+
+    private var editor: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Ask about this meeting", systemImage: "text.bubble").font(.title2.weight(.semibold))
-                Picker("Destination", selection: $local) {
-                    Text("ChatGPT").tag(false)
-                    Text("Local model").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 208).disabled(busy)
-                    .onChange(of: local) { _, _ in
-                        invalidateSelection()
-                        showSignals = false
-                        models = []
-                    }
+                Picker("Destination", selection: Binding(get: { engine }, set: { next in
+                    guard next != engine else { return }
+                    if loadingModels { stop() }
+                    invalidateSelection()
+                    showSignals = false
+                    models = []
+                    if next == "Jev" { jev = true; return }
+                    device = next == "Mac"
+                    if !device { local = next == "Server" }
+                })) {
+                    Text("ChatGPT").tag("ChatGPT")
+                    Text("On Mac").tag("Mac")
+                    Text("Local server").tag("Server")
+                    Text("Jev").tag("Jev")
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 314).disabled((busy && !loadingModels) || sourceChanged)
+                    .accessibilityIdentifier("assistant.provider")
                 Spacer()
                 if busy {
                     ProgressView().controlSize(.small)
@@ -153,7 +253,10 @@ struct AssistantPanel: View {
                 Button("Close") { stop(); dismiss() }.accessibilityIdentifier("assistant.close").keyboardShortcut(.cancelAction)
             }
             Group {
-                if local { localControls } else { accountControls }
+                if device {
+                    Text(DeviceAssistant.available ? "Apple Intelligence runs on this Mac. No account or server needed." :
+                            DeviceAssistant.Failure.unavailable.rawValue).font(.callout).foregroundStyle(.secondary)
+                } else if local { localControls } else { accountControls }
             }.disabled(busy)
             if !message.isEmpty {
                 Text(message).font(.callout).foregroundStyle(HUDStyle.gold).fixedSize(horizontal: false, vertical: true)
@@ -167,31 +270,9 @@ struct AssistantPanel: View {
             Divider()
             promptEditor
             requestControls
-            Text((wording ? "Preview first. Only the topic and checked captions with labels and times are shared. Accept each annotation separately." :
-                  "Preview first. Only your question, checked captions with labels and times, and any included signals are shared.")
-                 + " Media stays on this Mac." + (local ? "" : " ChatGPT may use plan credits."))
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(20).frame(width: 864, height: 610).background(HUDStyle.panel).tint(HUDStyle.aqua)
-        .task(id: local) {
-            guard !local else { return }
-            do { try await loadProfiles() } catch { if !Task.isCancelled { show(error) } }
-        }
-        .onChange(of: revision) { _, _ in
-            // Live uses a frozen excerpt. Newly finalized turns do not change
-            // its contents, and acceptance rechecks the cited line and age.
-            if !live {
-                stop()
-                sourceChanged = true
-                previewing = false
-                message = "The transcript changed. Reopen Ask AI to select current turns."
-            }
-        }
-        .onDisappear(perform: stop)
-        .alert("You’re using your ChatGPT plan", isPresented: $welcome) {
-            Button("Got it") { noticeSeen = true }
-        } message: {
-            Text("Eligible requests use your plan or available credits. Manage app access and limits in ChatGPT settings.")
+            Text(device ? "Only the selected text is processed on this Mac. No audio or video is included." :
+                 "Review the exact request before sending. Audio and video stay on this Mac." + (local ? "" : " ChatGPT may use plan credits."))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
 
@@ -207,45 +288,116 @@ struct AssistantPanel: View {
                     showSignals = false
                 }
             if wording {
-                TextField("Topic as it appears in the caption, up to 80 characters", text: $topic)
+                TextField(device ? "Optional topic · leave blank for all checked captions" :
+                            "Topic as it appears in the caption, up to 80 characters", text: $topic)
                     .accessibilityIdentifier("assistant.topic")
                     .onChange(of: topic) { _, _ in clearAnswer() }
             } else {
-                TextField("Ask about the selected evidence", text: $question, axis: .vertical)
+                TextField(standalone ? "Ask a sales coaching question" : "Ask about the selected evidence", text: $question, axis: .vertical)
+                    .accessibilityIdentifier("assistant.question")
                     .lineLimit(1...3).onChange(of: question) { _, _ in clearAnswer() }
             }
-        }.textFieldStyle(.roundedBorder).disabled(busy || sourceChanged)
+        }.textFieldStyle(.roundedBorder).disabled((busy && !loadingModels) || sourceChanged)
+    }
+
+    private var guidance: String? {
+        if sourceChanged { return "The transcript changed. Reopen Ask AI." }
+        if busy { return activity + "…" }
+        if device {
+            if !DeviceAssistant.available { return "Choose another destination or enable Apple Intelligence." }
+        } else if local {
+            if !destinationReady { return "Check the server port and model alias." }
+        } else if profile?.connected != true {
+            return allowLogin ? "Choose Continue with ChatGPT, or use On Mac." : "Sign in before capture, or use On Mac."
+        } else if model == nil { return "Load available models to continue." }
+        if !standalone && lineCount == 0 && selection.signals == nil {
+            return wording ? "Select a caption to review." : "Select captions, include signals or choose Just my question."
+        }
+        if wording {
+            let value = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (!device && value.isEmpty) || value.count > 80 { return "Enter the topic as it appears in the selected captions." }
+        } else {
+            let value = question.trimmingCharacters(in:.whitespacesAndNewlines)
+            if value.isEmpty { return "Type a question." }
+            if value.utf8.count > 4096 { return "Shorten the question to 4,096 bytes." }
+        }
+        if !device && draft == nil { return "Check the topic, model settings and selection size." }
+        return nil
     }
 
     private var requestControls: some View {
-        HStack {
-            Toggle(local ? "I have permission to send this selection to my local server."
-                         : "I have permission to share this selection with OpenAI.",
-                   isOn: Binding(get: { approved?.matches(draft) == true }, set: { approved = $0 ? draft : nil }))
-                .toggleStyle(.checkbox).disabled(busy || previewed?.matches(draft) != true)
-                .accessibilityIdentifier("assistant.consent")
-                .help("Preview the exact request first. Changing any field requires a fresh review.")
-            Button("Preview request") { previewing = true }.accessibilityIdentifier("assistant.preview")
-                .disabled(busy || draft == nil)
-                .sheet(isPresented: $previewing) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let current = draft {
-                            Text("POST " + (current.request.url?.absoluteString ?? "")).font(.headline)
-                            if let profile, current.account != nil { Text(verbatim: profile.label) }
-                            Text(verbatim: current.headers).font(.system(.caption, design: .monospaced))
-                            Text("Exact JSON body. Authentication and automatic transport headers are excluded.")
-                            ScrollView {
-                                Text(verbatim: current.preview).accessibilityIdentifier("assistant.payload").font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                        Button("Done") { previewed = draft; previewing = false }.accessibilityIdentifier("assistant.done").keyboardShortcut(.defaultAction)
-                    }.padding().frame(width: 680, height: 440)
-                }
+        HStack(spacing: 12) {
+            if let guidance {
+                Label(guidance, systemImage: busy ? "clock" : "info.circle")
+                    .foregroundStyle(HUDStyle.gold).accessibilityIdentifier("assistant.next")
+            } else {
+                Text(selectionLabel + (standalone ? "" : "  ·  through " + Self.clock(cutoff)))
+                    .foregroundStyle(HUDStyle.aqua).accessibilityIdentifier("assistant.selection")
+            }
             Spacer()
-            Button("Send \(selectionLabel) to " + (local ? "127.0.0.1" : "OpenAI"), action: ask)
-                .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!canSend).accessibilityIdentifier("assistant.send")
-        }
+            Button(device ? "Ask on this Mac" : "Review & send…") {
+                guard !busy, !sourceChanged else { return }
+                if device { askOnDevice() }
+                else if let current = draft {
+                    approved = nil
+                    previewed = current
+                }
+            }.keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(guidance != nil)
+                .accessibilityIdentifier(device ? "assistant.device" : "assistant.preview")
+        }.font(.callout)
+    }
+
+    private func reviewRequest(_ current: AssistantApproval) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if current.matches(draft) {
+                Text(local ? "Review local server request" : "Review ChatGPT request").font(.title2.bold())
+                if let profile, current.account != nil { Text(verbatim: profile.label) }
+                Text(selectionLabel + "  ·  " + (wording ? topic : question)).lineLimit(3).textSelection(.enabled)
+                Text(verbatim: "POST " + (current.request.url?.absoluteString ?? "") + "\n" + current.headers)
+                    .font(.system(.caption, design: .monospaced))
+                Text("Exact JSON body, excluding authentication and transport headers.").font(.caption)
+                ScrollView {
+                    Text(verbatim: current.preview).accessibilityIdentifier("assistant.payload")
+                        .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
+                }
+                Toggle(local ? "I have permission to send this request to my local server." :
+                        "I have permission to send this request to OpenAI.",
+                       isOn: Binding(get: { approved?.matches(current) == true }, set: { approved = $0 ? current : nil }))
+                    .toggleStyle(.checkbox).accessibilityIdentifier("assistant.consent")
+            } else {
+                Text("Your selection changed. Go back and review the new request.")
+                Spacer()
+            }
+            HStack {
+                Button("Back") { approved = nil; previewed = nil }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(local ? "Send to 127.0.0.1" : "Send to OpenAI") {
+                    guard canSend else { return }
+                    ask()
+                }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!canSend)
+                    .accessibilityIdentifier("assistant.send").keyboardShortcut(.return, modifiers:.command)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func askOnDevice() {
+        guard device, !busy, !sourceChanged else { return }
+        do {
+            let input = selection
+            let call = try DeviceAssistant(input.selected, signals:input.signals, question:question, topic:input.topic)
+            clearAnswer()
+            sent = call.excerpt
+            sentSignals = call.signals
+            run("Reading on Mac") {
+                let result = try await call.run()
+                try Task.checkCancellation()
+                guard device, !sourceChanged else { return }
+                answer = result.0
+                suggestions = result.1
+            }
+        } catch { show(error) }
     }
 
     private var localControls: some View {
@@ -274,6 +426,9 @@ struct AssistantPanel: View {
                         account = newID
                         clearAnswer()
                         models = []
+                        if accounts.contains(where: { $0.id == newID && $0.connected }) {
+                            run("Loading models") { try await loadModels() }
+                        }
                     })) {
                         ForEach(accounts) { value in Text(value.label).tag(value.id) }
                         Text("Add account…").tag("")
@@ -303,6 +458,7 @@ struct AssistantPanel: View {
                             models = []
                             clearAnswer()
                             try await loadProfiles()
+                            if profile?.connected == true { try await loadModels() }
                             if !revoked {
                                 message = "Signed out locally. Remote revocation wasn’t confirmed. Disconnect this app in ChatGPT settings."
                             }
@@ -337,22 +493,41 @@ struct AssistantPanel: View {
     private var sourceList: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Through \(Self.clock(cutoff))").font(.headline)
+                Text(standalone ? "No meeting data" : "Through \(Self.clock(cutoff))").font(.headline)
                 Spacer()
                 Picker("Window", selection: $range) {
+                    if window.duration != nil {
+                        Text("Whole recording").tag(AssistantWindow.whole)
+                        if (window.duration ?? 0) > 120 { Text("First 2 min").tag(AssistantWindow.opening) }
+                        Divider()
+                    }
                     Text("Last 30 sec").tag(30)
                     Text("Last 2 min").tag(120)
                     Text("Last 10 min").tag(600)
                     Text("All so far").tag(0)
-                }.labelsHidden().frame(width: 132)
+                }.labelsHidden().frame(width: 169).disabled(standalone)
+                .accessibilityIdentifier("assistant.range")
                 .onChange(of: range) { _, value in
-                    excerpt = AssistantExcerpt(snapshot, through: cutoff, seconds: value)
+                    excerpt = window.excerpt(snapshot, range: value)
                     excluded = []
                     invalidateSelection()
                     if showSignals { prepareSignals() }
                 }
             }
-            if wording {
+            if !wording {
+                Toggle("Just my question", isOn: $justQuestion)
+                    .toggleStyle(.checkbox).accessibilityIdentifier("assistant.standalone")
+                    .onChange(of: justQuestion) { _, enabled in
+                        if enabled && question == Self.meetingPrompt { question = Self.coachingPrompt }
+                        if !enabled && question == Self.coachingPrompt { question = Self.meetingPrompt }
+                        showSignals = false
+                        invalidateSelection()
+                    }
+            }
+            if standalone {
+                Text("No captions, names or measurements will be included. Ask for general sales coaching.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if wording {
                 Text("Checked captions · \(lineCount)").font(.callout.weight(.medium))
             } else {
                 Picker("Source", selection: $showSignals) {
@@ -363,12 +538,19 @@ struct AssistantPanel: View {
                         if value && signals == nil { prepareSignals() }
                     }
             }
-            if !wording && showSignals {
+            if standalone {
+                Spacer()
+            } else if !wording && showSignals {
                 signalPreview
             } else if excerpt.lines.isEmpty {
-                Text(wording ? "Wording requires completed captions. Try a longer range." :
-                     "No completed lines here. Choose a longer time range or preview signals without captions.")
-                    .foregroundStyle(.secondary)
+                if window.duration != nil && range != AssistantWindow.whole && !snapshot.isEmpty {
+                    Text("No completed captions in this range.").foregroundStyle(.secondary)
+                    Button("Use whole recording") { range = AssistantWindow.whole }
+                } else {
+                    Text(wording ? "Wording needs completed captions. Import a transcript or transcribe first." :
+                         "No completed captions here. Include available signals or choose Just my question.")
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
             } else {
                 if excerpt.clipped {
@@ -404,7 +586,7 @@ struct AssistantPanel: View {
         if let signals {
             Toggle("Include these measurements in the request", isOn: $includeSignals)
                 .toggleStyle(.checkbox).onChange(of: includeSignals) { _, _ in clearAnswer() }
-            Text("Up to 32 entries from the last \(range == 0 ? 300 : min(300, range)) seconds."
+            Text("Up to 32 entries from the last \(range <= 0 ? min(300, Int(min(300, cutoff.rounded(.up)))) : min(300, range)) seconds."
                  + (excluded.isEmpty && !excerpt.clipped ? "" : " Caption gaps and goals omitted for partial selection."))
                 .font(.caption).foregroundStyle(.secondary)
             ScrollView {
@@ -427,18 +609,18 @@ struct AssistantPanel: View {
                     if wording {
                         wordingResults
                     } else if answer.isEmpty {
-                        Text("Choose captions, review timed signals or use both. The answer can link back to the exact entries you send.")
+                        Text(standalone ? "Ask for coaching ideas without sharing this meeting." : "Choose captions, review timed signals or use both. Open a citation to replay the evidence.")
                             .foregroundStyle(.secondary)
-                        ForEach(["What changed between the first and last proposals?",
+                        ForEach(standalone ? [Self.coachingPrompt, "How can I check understanding without leading the buyer?"] : ["What changed between the first and last proposals?",
                                  "List action items with owners and deadlines.",
                                  "Which questions still need a direct answer?",
                                  "When did movement and voice changes occur close together? Cite the times."], id: \.self) { prompt in
-                            Button(prompt) { question = prompt }.disabled(busy)
+                            Button(prompt) { question = prompt }.disabled(busy && !loadingModels)
                                 .buttonStyle(.link).multilineTextAlignment(.leading)
                         }
                     } else {
                         Text(verbatim: answer).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        if let sent, !busy {
+                        if let sent, !busy, !sent.questionOnly {
                             let references = sent.citations(answer)
                             let rows = sentSignals?.citations(answer) ?? []
                             Text(references.isEmpty && rows.isEmpty ? "No valid references. Verify the answer manually." : "Check cited evidence")
@@ -458,14 +640,15 @@ struct AssistantPanel: View {
     @ViewBuilder private var wordingResults: some View {
         if let suggestions {
             if suggestions.isEmpty {
-                Text("No matching expression was returned for this topic.").foregroundStyle(.secondary)
+                Text("No matching expression was found in these captions.").foregroundStyle(.secondary)
             }
             ForEach(suggestions) { item in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: item.label.title + " · " + item.topic).font(.headline)
+                    Text(verbatim: "Suggested · " + item.label.title + (item.topic.isEmpty ? "" : " · " + item.topic)).font(.headline)
                     citation("[\(item.id)]  \(Self.clock(item.line.start))  \(item.line.speaker)", at: item.line.start)
                     Text(verbatim: item.line.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     Text(verbatim: "Cited words · “\(item.quote)”").foregroundStyle(HUDStyle.aqua)
+                    Text(ConversationCoach.prompt(item.label)).font(.callout).foregroundStyle(.secondary)
                     if accepted.contains(item.id) {
                         Label("Added to review", systemImage: "checkmark.circle").foregroundStyle(HUDStyle.aqua)
                     } else {
@@ -483,7 +666,8 @@ struct AssistantPanel: View {
                 }
             }
         } else {
-            Text("Enter a topic using the words in the captions. The model can suggest up to eight self-described expressions. Check each cited turn before accepting.")
+            Text(device ? "Review up to eight statements about how speakers describe their own reactions. Leave the topic blank for any subject. Check each quote before accepting." :
+                 "Enter a topic using the words in the captions. The model can suggest up to eight self-described expressions. Check each cited turn before accepting.")
             Text("Wording is about what was said. No signal data is shared in this mode. Nothing is saved automatically.")
                 .foregroundStyle(.secondary)
         }
@@ -530,8 +714,10 @@ struct AssistantPanel: View {
     private func loadModels() async throws {
         clearAnswer()
         models = []
-        let catalog = try await AssistantClient.live.models(id: account)
+        let requested = account
+        let catalog = try await AssistantClient.live.models(id: requested)
         try Task.checkCancellation()
+        guard !jev, !device, !local, requested == account, !catalog.isEmpty else { return }
         models = catalog
         if !catalog.contains(where: { $0.id == modelID }) { modelID = catalog[0].id }
         validateEffort()
@@ -547,7 +733,7 @@ struct AssistantPanel: View {
     private func prepareSignals() {
         let lines = selection.selected.lines
         let complete = excluded.isEmpty && !excerpt.clipped
-        let time = cutoff, span = range
+        let time = cutoff, span = max(0,range)
         let events = events, voice = voice, milestones = milestones, live = live
         run("Preparing signals") {
             let worker = Task.detached(priority: .userInitiated) {
@@ -579,7 +765,10 @@ struct AssistantPanel: View {
         }
     }
 
-    private func show(_ error: Error) { message = Self.failureMessage(error, local: local) }
+    private func show(_ error: Error) {
+        if let failure = error as? DeviceAssistant.Failure { message = failure.rawValue }
+        else { message = Self.failureMessage(error, local: local && !device) }
+    }
 
     static func failureMessage(_ error: Error, local: Bool) -> String {
         if let localFailure = error as? LocalModel.Failure { return localFailure.localizedDescription }

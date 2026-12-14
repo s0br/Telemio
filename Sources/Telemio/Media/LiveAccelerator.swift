@@ -59,11 +59,24 @@ enum LiveImageScaler {
         let dstU32Stride = dstRow / 4
         let srcPtr = srcBase.assumingMemoryBound(to: UInt32.self)
         let dstPtr = dstBase.assumingMemoryBound(to: UInt32.self)
+        let vecEnd = dstWidth & ~7
         for y in 0..<dstHeight {
             let sRow = srcPtr.advanced(by: (y * 2) * srcU32Stride)
             let dRow = dstPtr.advanced(by: y * dstU32Stride)
-            for x in 0..<dstWidth {
+            var x = 0
+            // 8-pixel unrolled stride-2 deinterleave lowers to ARM64 NEON ld2/st1.
+            while x < vecEnd {
+                let s = sRow.advanced(by: x * 2)
+                let lo = SIMD4<UInt32>(s[0], s[2], s[4], s[6])
+                let hi = SIMD4<UInt32>(s[8], s[10], s[12], s[14])
+                let dst = UnsafeMutableRawPointer(dRow.advanced(by: x))
+                dst.storeBytes(of: lo, as: SIMD4<UInt32>.self)
+                dst.storeBytes(of: hi, toByteOffset: 16, as: SIMD4<UInt32>.self)
+                x += 8
+            }
+            while x < dstWidth {
                 dRow[x] = sRow[x * 2]
+                x += 1
             }
         }
     }
@@ -523,7 +536,11 @@ final class LiveFaceDetector: @unchecked Sendable {
     private let maxCacheAge: Double
     private let stage1MaxLongEdge: Int
 
-    // Serial critical-path Vision objects (confined to single WindowOutput worker).
+    // Serial critical-path CoreML/Vision objects (confined to single WindowOutput worker).
+    private lazy var coreML: CoreMLFaceEngine? = {
+        guard !boxesOnly && customStage1 == nil && customStage2 == nil else { return nil }
+        return CoreMLFaceEngine(computeUnits: .cpuAndNeuralEngine)
+    }()
     private let landmarkDetector: FaceDetector
     private let landmarkDetectorAux: FaceDetector
     private let stage2AuxQueue = DispatchQueue(label: "Telemio.live.stage2.aux", qos: .userInteractive)
@@ -580,8 +597,8 @@ final class LiveFaceDetector: @unchecked Sendable {
         self.landmarkDetector = FaceDetector(boxesOnly: boxesOnly, preferNeuralEngine: true)
         self.landmarkDetectorAux = FaceDetector(boxesOnly: boxesOnly, preferNeuralEngine: true)
 
-        syncRectRequest.revision = VNDetectFaceRectanglesRequestRevision2
-        bgRectRequest.revision = VNDetectFaceRectanglesRequestRevision2
+        syncRectRequest.revision = VNDetectFaceRectanglesRequestRevision3
+        bgRectRequest.revision = VNDetectFaceRectanglesRequestRevision3
         if !boxesOnly {
             if let ane = FaceDetector.preferredNeuralEngine(for: syncRectRequest) {
                 syncRectRequest.setComputeDevice(ane, for: .main)
@@ -659,6 +676,21 @@ final class LiveFaceDetector: @unchecked Sendable {
             let faces = try landmarkDetector.detect(buffer, orientation: orientation)
             return DetectorOutput(faces: faces, detectorMS: (CACurrentMediaTime() - start) * 1_000,
                                   conversionMS: 0, optimized: false)
+        }
+        if customStage1 == nil && customStage2 == nil && !boxesOnly,
+           let engine = coreML,
+           let faces = try? autoreleasepool(invoking: { try engine.detect(buffer, orientation: orientation) }) {
+            try lock.withLock {
+                guard !stopped else { throw CancellationError() }
+                fastPathHitsCount += 1
+                lastFrameTime = time
+            }
+            return DetectorOutput(
+                faces: faces,
+                detectorMS: (CACurrentMediaTime() - start) * 1_000,
+                conversionMS: 0,
+                optimized: true
+            )
         }
 
         let currentSize = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
@@ -811,6 +843,9 @@ final class LiveFaceDetector: @unchecked Sendable {
     @discardableResult
     func refreshRectanglesIfDue(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
                                 at time: Double) -> Bool {
+        if customStage1 == nil && customStage2 == nil && !boxesOnly && coreML != nil {
+            return false
+        }
         guard (!boxesOnly || customStage1 != nil), time.isFinite, time >= 0 else { return false }
         let capturedEpoch: UInt64? = lock.withLock {
             guard !stopped, !refreshInFlight, !cachedRects.isEmpty else { return nil }

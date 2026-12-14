@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Lightweight view shared by playback and the live window. Labels can
-/// only refer to current tracks or explicitly confirmed turn associations.
+/// Shared by playback and the live overlay. Never show quotes on a floating window.
 struct ParticipantOverlay: View {
     @ObservedObject var s: Session
     let frame: AnalysisFrame?
@@ -10,7 +9,7 @@ struct ParticipantOverlay: View {
     var body: some View {
         let pin = s.focus.pin
         let selected = pin?.face(in:frame)?.id
-        let review = selected == nil || !s.options.showReactions ? nil : s.reviewedHUDCue
+        let cues = s.reactionFeed.visible(s, frame: frame)
         let style = s.options
         let linked = s.linkedHUDSpeakers(frame)
         return Canvas { ctx, size in
@@ -52,18 +51,17 @@ struct ParticipantOverlay: View {
                 }
                 guard style.labels else { continue }
                 let name = linked[face.id] ?? "Person \(face.id)"
-                var label = (pinned ? "Pinned  ·  " : "") + name
-                if let review, pinned, review.applies(to:frame,selected:selected) {
-                    let from = review.evidence == .reviewer ? "Note" : review.evidence == .tentative ? "Possible wording" : "Stated"
-                    label = from + " · " + review.label.title.lowercased()
-                }
-                for title in [label, name, "#\(face.id)"] {
+                let primary = (pinned ? "Pinned  ·  " : "") + name
+                let titles = cues[face.id].map { [primary + "  ·  " + $0.label, $0.label] } ?? []
+                for title in titles + [primary, name, "#\(face.id)"] {
                     let resolved = ctx.resolve(Text(title).font(.system(size:12,weight:.semibold))
                         .foregroundColor(pinned ? .black : .white))
                     let extent = resolved.measure(in:CGSize(width:400,height:24))
                     guard let badge = HUDPlacement.badge(near:box,size:CGSize(width:ceil(extent.width)+16,height:22),
                         bounds:bounds.insetBy(dx:3,dy:3),obstacles:occupied) else { continue }
-                    ctx.fill(Path(roundedRect:badge,cornerRadius:5),with:.color(pinned ? HUDStyle.aqua : Color.black.opacity(0.78)))
+                    let reaction = titles.contains(title)
+                    let fill = pinned ? HUDStyle.aqua : reaction ? Color(red:0.11,green:0.24,blue:0.29) : Color.black.opacity(0.78)
+                    ctx.fill(Path(roundedRect:badge,cornerRadius:5),with:.color(fill))
                     ctx.draw(resolved,at:CGPoint(x:badge.midX,y:badge.midY))
                     occupied.append(badge)
                     break

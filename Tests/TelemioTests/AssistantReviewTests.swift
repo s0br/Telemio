@@ -5,6 +5,75 @@ import XCTest
 /// Exercise the review sheet without launching a desktop session. No network,
 /// real accounts, or system credentials are part of these fixtures.
 final class AssistantReviewTests: XCTestCase {
+    func testRecordingAtZeroOffersUsableEvidenceButLiveNeverLooksAhead() {
+        let early = TranscriptLine(start: 1, end: 4, speaker: "Lee", text: "We need a pilot.")
+        let later = TranscriptLine(start: 119, end: 123, speaker: "Sam", text: "Let's do it.")
+        let short = AssistantWindow(time: 0, duration: 29, live: false)
+        XCTAssertEqual(short.initial, AssistantWindow.whole)
+        XCTAssertEqual(short.excerpt([early], range: short.initial).lines, [early])
+        let long = AssistantWindow(time: 0, duration: 370, live: false)
+        XCTAssertEqual(long.initial, AssistantWindow.opening)
+        XCTAssertEqual(long.excerpt([early,later], range: long.initial).lines, [early])
+        XCTAssertEqual(long.excerpt([early,later], range: AssistantWindow.whole).lines, [early,later])
+        let past = AssistantWindow(time: 122, duration: 370, live: false)
+        XCTAssertEqual(past.initial, 120)
+        XCTAssertTrue(past.excerpt([early,later], range: past.initial).lines.isEmpty)
+        XCTAssertEqual(past.excerpt([early,later], range: 0).lines, [early])
+        let live = AssistantWindow(time: 0, duration: 370, live: true)
+        for choice in [live.initial, AssistantWindow.whole, AssistantWindow.opening, 0] {
+            XCTAssertTrue(live.excerpt([early,later], range: choice).lines.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testSignedInAtZeroCanPreviewThenSendButQuestionOnlyNeverIncludesMeeting() throws {
+        let line = TranscriptLine(start: 1, end: 4, speaker: "PrivateName", text: "PrivateMeetingWords")
+        let range = AssistantWindow(time: 0, duration: 29, live: false)
+        let model = AssistantModel(slug: "fixture", display_name: "Test", visibility: "list",
+                                   supported_reasoning_levels: nil)
+        func selection(standalone: Bool, exclude: Bool = false) -> AssistantPanel.Selection {
+            .init(excerpt: range.excerpt([line], range: range.initial), excluded: exclude ? [0] : [],
+                  cutoff: range.end(range.initial), signals: nil, question: "How should I follow up?",
+                  destination: .chatGPT(account: "connected", model: model, effort: ""), standalone: standalone)
+        }
+        let ask = selection(standalone: false)
+        let preview = try XCTUnwrap(ask.draft)
+        XCTAssertTrue(preview.preview.contains(line.text))
+        XCTAssertFalse(ask.canSend(previewed: nil, approved: preview, busy: false))
+        XCTAssertFalse(ask.canSend(previewed: preview, approved: nil, busy: false))
+        XCTAssertTrue(ask.canSend(previewed: preview, approved: preview, busy: false))
+        XCTAssertNil(selection(standalone: false, exclude: true).draft)
+        let general = selection(standalone: true)
+        let fresh = try XCTUnwrap(general.draft)
+        XCTAssertFalse(general.canSend(previewed: preview, approved: preview, busy: false))
+        XCTAssertFalse(fresh.preview.contains(line.text))
+        XCTAssertFalse(fresh.preview.contains(line.speaker))
+        XCTAssertTrue(fresh.preview.contains("How should I follow up?"))
+        XCTAssertTrue(general.canSend(previewed: fresh, approved: fresh, busy: false))
+        XCTAssertThrowsError(try fresh.validate("An invented answer [L1]."))
+        XCTAssertThrowsError(try AssistantExcerpt.standalone.payload(question: "Hello", signals: nil, topic: "price"))
+    }
+
+    func testDeviceEnforcesCitationScopeAndTopiclessReview() throws {
+        let line = TranscriptLine(start: 1, end: 3, speaker: "Lee", text: "I am skeptical of the ROI.")
+        let denial = TranscriptLine(start: 3, end: 5, speaker: "Lee", text: "I am not worried.")
+        let excerpt = AssistantExcerpt([line,denial], through: 5, seconds: 0)
+        let question = try DeviceAssistant(excerpt, signals: nil, question: "What changed?", topic: nil)
+        XCTAssertEqual(try question.checkedAnswer("Check", sources: ["[L1]", "L1"]), "Check\n\n[L1]")
+        for id in ["L0", "L3", "S1", "L1][L2", "[[L2]]", "wrong"] {
+            XCTAssertThrowsError(try question.checkedAnswer("Answer", sources: [id]))
+        }
+        let local = try DeviceAssistant(excerpt, signals: nil, question: "", topic: "")
+        let reply = #"{"suggestions":[{"id":"L1","label":"skeptical","quote":"I am skeptical"},{"id":"L2","label":"concerned","quote":"I am not worried"}]}"#
+        let suggestions = try local.checkedWording(reply)
+        XCTAssertEqual(suggestions.map(\.line), [line])
+        XCTAssertEqual(suggestions.map(\.topic), ["ROI"])
+        XCTAssertThrowsError(try local.checkedWording(reply.replacingOccurrences(of: "I am skeptical", with: "I feel skeptical")))
+        XCTAssertThrowsError(try question.checkedWording(reply))
+        XCTAssertThrowsError(try DeviceAssistant(.standalone, signals: nil, question: "Ask", topic: ""))
+        XCTAssertThrowsError(try DeviceAssistant(excerpt, signals: nil, question: "Ask", topic: "pricing").checkedWording(reply))
+    }
+
     @MainActor
     func testLocalPanelFitsSameSheetBeforeAndAfterFirstCompletedCaption() throws {
         let suite = "TelemioTests.AssistantReview.\(UUID().uuidString)"

@@ -19,31 +19,65 @@ struct ZoomRegion: Codable, Sendable {
 /// Only geometry goes into the private frame store. Forget pixels on loss.
 final class ZoomContinuity {
     private struct Patch {
-        let pixels: [SIMD3<Int32>]
+        // Contiguous SIMD16<Int16> blocks split into outer (80 px = 240 ch = 15 vecs)
+        // and central 8x8 (64 px = 192 ch = 12 vecs) so SAD runs branch-free in NEON.
+        let outer: [SIMD16<Int16>]
+        let center: [SIMD16<Int16>]
         let contrast: Double
 
         init(_ pixels: [SIMD3<Int32>]) {
-            self.pixels = pixels
+            var outerCh = [Int16](); outerCh.reserveCapacity(240)
+            var centerCh = [Int16](); centerCh.reserveCapacity(192)
             var total = 0, squares = 0
-            for p in pixels {
+            for (i, p) in pixels.enumerated() {
                 let y = Int((p.x + p.y * 2 + p.z) / 4)
                 total += y
-                squares += y*y
+                squares += y * y
+                let bx = Int16(truncatingIfNeeded: p.x)
+                let gy = Int16(truncatingIfNeeded: p.y)
+                let rz = Int16(truncatingIfNeeded: p.z)
+                if (2..<10).contains(i % 12), (2..<10).contains(i / 12) {
+                    centerCh.append(bx); centerCh.append(gy); centerCh.append(rz)
+                } else {
+                    outerCh.append(bx); outerCh.append(gy); outerCh.append(rz)
+                }
             }
+            self.outer = Self.pack(outerCh)
+            self.center = Self.pack(centerCh)
             let mean = Double(total) / Double(pixels.count)
-            contrast = sqrt(max(0, Double(squares) / Double(pixels.count) - mean*mean))
+            contrast = sqrt(max(0, Double(squares) / Double(pixels.count) - mean * mean))
+        }
+
+        private static func pack(_ values: [Int16]) -> [SIMD16<Int16>] {
+            let count = values.count / 16
+            var result: [SIMD16<Int16>] = []
+            result.reserveCapacity(count)
+            values.withUnsafeBufferPointer { buf in
+                let raw = UnsafeRawPointer(buf.baseAddress!)
+                for k in 0..<count {
+                    result.append(raw.loadUnaligned(fromByteOffset: k * 32, as: SIMD16<Int16>.self))
+                }
+            }
+            return result
+        }
+
+        @inline(__always)
+        private static func sad(_ lhs: [SIMD16<Int16>], _ rhs: [SIMD16<Int16>]) -> Int {
+            var acc = SIMD16<Int16>.zero
+            for i in lhs.indices {
+                let d = lhs[i] &- rhs[i]
+                acc &+= pointwiseMax(d, 0 &- d)
+            }
+            var sum = 0
+            for lane in 0..<16 { sum += Int(acc[lane]) }
+            return sum
         }
 
         // Central texture must agree independently of a static background.
         func error(_ other: Patch) -> Double {
-            var all = 0, center = 0
-            for i in pixels.indices {
-                let v = pixels[i] &- other.pixels[i]
-                let diff = Int(abs(v.x) + abs(v.y) + abs(v.z))
-                all += diff
-                if (2..<10).contains(i % 12), (2..<10).contains(i / 12) { center += diff }
-            }
-            return max(Double(all) / 432, Double(center) / 192)
+            let centerDiff = Self.sad(center, other.center)
+            let allDiff = centerDiff + Self.sad(outer, other.outer)
+            return max(Double(allDiff) / 432, Double(centerDiff) / 192)
         }
     }
 
@@ -75,96 +109,98 @@ final class ZoomContinuity {
         self.orientation = orientation
         epoch = frame.sourceEpoch
         last = time
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+        let size = FaceDetector.orientedSize(of:buffer, orientation:orientation)
+        let unit = CGRect(x:0,y:0,width:1,height:1)
+        let output: [ZoomRegion]?? = PixelBufferSampler.withLocked(buffer) { sampler in
+            let w = sampler.width, h = sampler.height
+            func sample(_ box: CGRect) -> Patch? {
+                guard unit.contains(box), min(box.width*size.width, box.height*size.height) >= 24 else { return nil }
+                var pixels = [SIMD3<Int32>]()
+                pixels.reserveCapacity(144)
+                for j in 0..<12 {
+                    let y = box.minY + (Double(j)+0.5)*box.height/12
+                    for i in 0..<12 {
+                        let x = box.minX + (Double(i)+0.5)*box.width/12
+                        let (u,v) = SceneCuts.rawPosition(x,y,orientation)
+                        let col = min(w-3,max(1,Int(u*Double(w))))
+                        let line = min(h-3,max(1,Int(v*Double(h))))
+                        // Low-pass the grid so compression and subpixel shifts on
+                        // high-contrast edges do not look like a cut.
+                        let a = sampler.bgr(x: col - 1, y: line - 1)
+                        let b = sampler.bgr(x: col + 1, y: line - 1)
+                        let c = sampler.bgr(x: col - 1, y: line + 1)
+                        let d = sampler.bgr(x: col + 1, y: line + 1)
+                        let rgb = SIMD3<Int32>(Int32(a.x), Int32(a.y), Int32(a.z))
+                            &+ SIMD3<Int32>(Int32(b.x), Int32(b.y), Int32(b.z))
+                            &+ SIMD3<Int32>(Int32(c.x), Int32(c.y), Int32(c.z))
+                            &+ SIMD3<Int32>(Int32(d.x), Int32(d.y), Int32(d.z))
+                        pixels.append(rgb / 4)
+                    }
+                }
+                return Patch(pixels)
+            }
+
+            var next = [Int: Lock]()
+            var regions = [ZoomRegion]()
+            let ids = Set(frame.faces.map(\.id))
+            defer { highID = max(highID, ids.max() ?? 0) }
+            for face in frame.faces where face.id > 0 {
+                guard !frame.faces.contains(where:{ $0.id != face.id && $0.box.intersects(face.box) }),
+                      let crop = sample(face.box), crop.contrast >= 12 else { continue }
+                next[face.id] = Lock(box:face.box, anchor:crop, previous:crop, measuredAt:time)
+            }
+
+            for (id, var track) in locks.sorted(by:{ $0.value.measuredAt > $1.value.measuredAt }) where !ids.contains(id) {
+                guard next.count < 32, time - track.measuredAt <= 10 else { continue }
+                if let reason = change.retired[id], reason != .missing && reason != .lowSignal { continue }
+                // Always follow the old pixels. No search near a new detection,
+                // no reset of the reference patch, and no borrowing a new box.
+                var best: (CGRect, Patch, Double)?
+                let b = track.box
+                for (dx,dy) in [(0,0),(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1),
+                                (-2,0),(2,0),(0,2),(0,-2),(-2,-2),(2,-2),(-2,2),(2,2)] {
+                    let test = b.offsetBy(dx:Double(dx)*b.width/48,dy:Double(dy)*b.height/48)
+                    guard let patch = sample(test), patch.contrast >= 10 else { continue }
+                    let step = track.previous.error(patch)
+                    let drift = track.anchor.error(patch)
+                    guard step < 18, drift < 32 else { continue }
+                    let cost = step + drift*0.55 + (dx == 0 && dy == 0 ? 0 : 0.65)
+                    if best == nil || cost < best!.2 { best = (test,patch,cost) }
+                    if cost < 3 { break }
+                }
+                guard let (box, patch, _) = best else { continue }
+                let overlaps = frame.faces.filter { $0.box.intersects(box.union(b)) }
+                guard overlaps.count <= 1 else { continue }
+                if let other = overlaps.first {
+                    // Some detectors assign a fresh number after a dropout even
+                    // with continuous motion. Allow framing ONLY across an already
+                    // established, uninterrupted visual path. Known entrants,
+                    // instantaneous swaps and competing boxes always stop it.
+                    guard track.steps >= 4, time - track.measuredAt >= 0.2,
+                          other.id > highID || (other.id == track.coincident && time - track.coincidenceTime <= 0.200001),
+                          FocusedAnalysis.overlap(box,other.box) >= 0.65,
+                          track.previous.error(patch) < 12 else { continue }
+                    track.coincident = other.id
+                    track.coincidenceTime = time
+                } else if let previous = track.coincident, ids.contains(previous) || time - track.coincidenceTime > 0.200001 {
+                    // Forget the co-located number once it moves away or expires.
+                    // Missing detector frames never interrupt proven pixel motion.
+                    track.coincident = nil
+                }
+                track.steps += 1
+                track.box = box
+                track.previous = patch
+                next[id] = track
+                regions.append(.init(track:id,box:box,measuredAt:track.measuredAt,separateDetection:overlaps.first?.id))
+            }
+            locks = next
+            return regions.isEmpty ? nil : regions
+        }
+        guard let output else {
             locks.removeAll()
             return nil
         }
-        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else { locks.removeAll(); return nil }
-        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
-        let row = CVPixelBufferGetBytesPerRow(buffer)
-        let size = FaceDetector.orientedSize(of:buffer, orientation:orientation)
-        let unit = CGRect(x:0,y:0,width:1,height:1)
-        func sample(_ box: CGRect) -> Patch? {
-            guard unit.contains(box), min(box.width*size.width, box.height*size.height) >= 24 else { return nil }
-            var pixels = [SIMD3<Int32>]()
-            pixels.reserveCapacity(144)
-            for j in 0..<12 {
-                let y = box.minY + (Double(j)+0.5)*box.height/12
-                for i in 0..<12 {
-                    let x = box.minX + (Double(i)+0.5)*box.width/12
-                    let (u,v) = SceneCuts.rawPosition(x,y,orientation)
-                    let col = min(w-3,max(1,Int(u*Double(w))))
-                    let line = min(h-3,max(1,Int(v*Double(h))))
-                    let ptr = base.advanced(by:(line-1)*row+(col-1)*4).assumingMemoryBound(to:UInt8.self)
-                    // Low-pass the grid so compression and subpixel shifts on
-                    // high-contrast edges do not look like a cut.
-                    var rgb = SIMD3<Int32>.zero
-                    for offset in [0,8,2*row,2*row+8] {
-                        rgb &+= .init(Int32(ptr[offset]),Int32(ptr[offset+1]),Int32(ptr[offset+2]))
-                    }
-                    pixels.append(rgb / 4)
-                }
-            }
-            return Patch(pixels)
-        }
-
-        var next = [Int: Lock]()
-        var regions = [ZoomRegion]()
-        let ids = Set(frame.faces.map(\.id))
-        defer { highID = max(highID, ids.max() ?? 0) }
-        for face in frame.faces where face.id > 0 {
-            guard !frame.faces.contains(where:{ $0.id != face.id && $0.box.intersects(face.box) }),
-                  let crop = sample(face.box), crop.contrast >= 12 else { continue }
-            next[face.id] = Lock(box:face.box, anchor:crop, previous:crop, measuredAt:time)
-        }
-
-        for (id, var track) in locks.sorted(by:{ $0.value.measuredAt > $1.value.measuredAt }) where !ids.contains(id) {
-            guard next.count < 32, time - track.measuredAt <= 10 else { continue }
-            if let reason = change.retired[id], reason != .missing && reason != .lowSignal { continue }
-            // Always follow the old pixels. No search near a new detection,
-            // no reset of the reference patch, and no borrowing a new box.
-            var best: (CGRect, Patch, Double)?
-            let b = track.box
-            for (dx,dy) in [(0,0),(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1),
-                            (-2,0),(2,0),(0,2),(0,-2),(-2,-2),(2,-2),(-2,2),(2,2)] {
-                let test = b.offsetBy(dx:Double(dx)*b.width/48,dy:Double(dy)*b.height/48)
-                guard let patch = sample(test), patch.contrast >= 10 else { continue }
-                let step = track.previous.error(patch)
-                let drift = track.anchor.error(patch)
-                guard step < 18, drift < 32 else { continue }
-                let cost = step + drift*0.55 + (dx == 0 && dy == 0 ? 0 : 0.65)
-                if best == nil || cost < best!.2 { best = (test,patch,cost) }
-                if cost < 3 { break }
-            }
-            guard let (box, patch, _) = best else { continue }
-            let overlaps = frame.faces.filter { $0.box.intersects(box.union(b)) }
-            guard overlaps.count <= 1 else { continue }
-            if let other = overlaps.first {
-                // Some detectors assign a fresh number after a dropout even
-                // with continuous motion. Allow framing ONLY across an already
-                // established, uninterrupted visual path. Known entrants,
-                // instantaneous swaps and competing boxes always stop it.
-                guard track.steps >= 4, time - track.measuredAt >= 0.2,
-                      other.id > highID || (other.id == track.coincident && time - track.coincidenceTime <= 0.200001),
-                      FocusedAnalysis.overlap(box,other.box) >= 0.65,
-                      track.previous.error(patch) < 12 else { continue }
-                track.coincident = other.id
-                track.coincidenceTime = time
-            } else if let previous = track.coincident, ids.contains(previous) || time - track.coincidenceTime > 0.200001 {
-                // Forget the co-located number once it moves away or expires.
-                // Missing detector frames never interrupt proven pixel motion.
-                track.coincident = nil
-            }
-            track.steps += 1
-            track.box = box
-            track.previous = patch
-            next[id] = track
-            regions.append(.init(track:id,box:box,measuredAt:track.measuredAt,separateDetection:overlaps.first?.id))
-        }
-        locks = next
-        return regions.isEmpty ? nil : regions
+        return output
     }
 }
 

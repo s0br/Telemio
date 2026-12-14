@@ -42,6 +42,8 @@ cp Info.plist "$app/Contents/Info.plist"
 bundle_id="$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")"
 cp LICENSE "$app/Contents/Resources/"
 cp Assets/Telemio.icns Assets/DeviceCheck.png "$app/Contents/Resources/"
+cp -R Assets/Models/TelemioFaceDetector.mlmodelc Assets/Models/TelemioFaceLandmarks.mlmodelc \
+    Assets/Models/THIRD_PARTY_LICENSES.txt "$app/Contents/Resources/"
 if [ -z "$identity" ]; then
     codesign --force --sign - --identifier "$bundle_id" "$app"
 else
