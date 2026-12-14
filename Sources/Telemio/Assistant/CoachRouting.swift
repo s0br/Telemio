@@ -41,7 +41,9 @@ enum CoachRouting {
         }
 
         let privateRequest = containsAny(["private", "confidential", "offline", "on device", "keep local",
-                                          "on mac", "locally", "no cloud", "on this mac"], in: padded(trimmedQuestion))
+                                          "on mac", "locally", "no cloud", "on this mac", "on my mac",
+                                          "don t send", "do not send", "don t share", "do not share",
+                                          "without sending", "without sharing", "local only", "avoid cloud"], in: padded(trimmedQuestion))
         if jevAllowed, !privateRequest,
            !includesSignals,
            !wording,
@@ -203,19 +205,53 @@ extension CoachRouting {
     /// Local advice only. A recommendation never reserves usage or authorizes dispatch.
     static func recommend(question: String, lines: [TranscriptLine], wording: Bool,
                           standalone: Bool, includesSignals: Bool, deviceAvailable: Bool,
-                          live: Bool, through time: Double, usage: JevUsage?) -> Advice {
+                          live: Bool, through time: Double, usage: JevUsage?,
+                          focused: Bool = false, chatGPTBytes: @autoclosure () -> Int? = nil) -> Advice {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard wording || trimmed.utf8.count <= 4_096 else {
+            return Advice(route: .none, explanation: "Shorten your question to 4,096 bytes before choosing a model.")
+        }
+        // A coach prompt can offer a secondary fixed-choice check. It must
+        // never send the free-form question to the classification endpoint.
+        let classification = focused && trimmed == followUp
         func select(_ jevAllowed: Bool) -> Advice {
-            advise(question: question, lines: lines, wording: wording, standalone: standalone,
+            advise(question: classification && jevAllowed ? classify : question,
+                   lines: lines, wording: wording, standalone: standalone,
                    includesSignals: includesSignals, deviceAvailable: deviceAvailable,
                    jevAllowed: jevAllowed)
         }
         let candidate = select(true)
-        guard candidate.route == .jev else { return candidate }
-        guard let usage, lines.count == 1, let target = lines.first,
-              !live || anchor(target, in: lines, through: time, live: true) != nil,
-              let request = try? JevReview(lines: lines, index: 0, context: false, reaction: false),
-              (try? usage.check(request)) != nil else { return select(false) }
+        if candidate.route == .reasoning {
+            guard time.isFinite, lines.allSatisfy({ isValidAnchorLine($0) && $0.end <= time }) else {
+                return Advice(route: .none, explanation: "Check the time range and select completed turns.")
+            }
+            // The current draft has already passed AssistantApproval's byte
+            // limit. A missing draft after choosing a destination means stop.
+            if let bytes = chatGPTBytes() {
+                guard bytes > 0 else {
+                    return Advice(route: .none, explanation: "Check your model settings or shorten the selection before review.")
+                }
+                return Advice(route: .reasoning, explanation:
+                    "Compare \(lines.count) turns with ChatGPT · \(bytes) request bytes. Check plan usage before approving.")
+            }
+            return candidate
+        }
+        guard candidate.route == .jev, let usage, lines.count == 1, let target = lines.first,
+              anchor(target, in: lines, through: time, live: live) != nil,
+              let request = try? JevReview(lines: lines, index: 0, context: false, reaction: false)
+        else { return candidate.route == .jev ? select(false) : candidate }
+        do {
+            try usage.check(request)
+        } catch JevError.budget {
+            let fallback = select(false)
+            return Advice(route: fallback.route,
+                          explanation: "Jev would exceed your local cap. " + fallback.explanation)
+        } catch {
+            return select(false)
+        }
+        let remaining = usage.daily - usage.attempts
+        let credits = usage.monthly - usage.total
         return Advice(route: .jev, explanation:
-            "Jev can classify this ambiguous turn. One caption · estimated reserve \(JevReview.cost(request.reserve)). Review before sending.")
+            "Optional classification of one ambiguous turn · \(JevReview.cost(request.reserve)) estimated. \(remaining) attempts left today and \(credits) tokens available this month. Review before sending.")
     }
 }

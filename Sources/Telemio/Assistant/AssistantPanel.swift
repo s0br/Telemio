@@ -153,6 +153,12 @@ struct AssistantPanel: View {
                              through: cutoff, seconds: 0)
         }
 
+        // Compute only for an explicitly chosen, configured cloud destination.
+        var chatGPTBytes: Int? {
+            guard case .chatGPT = destination else { return nil }
+            return draft?.request.httpBody?.count ?? 0
+        }
+
         // Use the real serialized prompt, including citation IDs and signal
         // text. Constructing this value never starts inference.
         var tooLongForDevice: Bool {
@@ -716,7 +722,9 @@ struct AssistantPanel: View {
                                             wording: wording, standalone: standalone,
                                             includesSignals: selected.signals != nil,
                                             deviceAvailable: DeviceAssistant.available,
-                                            live: live, through: window.playhead, usage: jevUsage)
+                                            live: live, through: live ? window.playhead : cutoff, usage: jevUsage,
+                                            focused: range == AssistantWindow.focused,
+                                            chatGPTBytes: selected.chatGPTBytes)
         if advice.route == .onMac && selected.tooLongForDevice {
             Label("Shorten your selection for On Mac or review it with a configured local server.",
                   systemImage: "lightbulb")
@@ -733,7 +741,7 @@ struct AssistantPanel: View {
                 case .onMac:
                     if !device { Button("Use On Mac") { changeDestination("Mac") } }
                 case .jev:
-                    Button("Review this turn in Jev") { changeDestination("Jev", routeSelection: true) }
+                    Button("Review classification in Jev") { changeDestination("Jev", routeSelection: true) }
                         .accessibilityIdentifier("assistant.recommendJev")
                 case .reasoning:
                     if engine != "ChatGPT" {
