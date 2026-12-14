@@ -21,7 +21,7 @@ final class FaceDetector {
     }()
     private lazy var rectanglesRequest: VNDetectFaceRectanglesRequest = {
         let req = VNDetectFaceRectanglesRequest()
-        req.revision = VNDetectFaceRectanglesRequestRevision2
+        req.revision = VNDetectFaceRectanglesRequestRevision3
         if !boxesOnly, let device = Self.preferredComputeDevice(rectanglesPreference, for: req) {
             req.setComputeDevice(device, for: .main)
         }
@@ -36,6 +36,10 @@ final class FaceDetector {
             req.setComputeDevice(device, for: .main)
         }
         return req
+    }()
+    private lazy var coreML: CoreMLFaceEngine? = {
+        guard !boxesOnly else { return nil }
+        return CoreMLFaceEngine(computeUnits: CoreMLFaceEngine.computeUnits(for: landmarksPreference))
     }()
     private lazy var software = SoftwareFaceBoxes()
     let boxesOnly: Bool
@@ -107,17 +111,23 @@ final class FaceDetector {
 
     func detect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) throws -> [Detection] {
         if boxesOnly { return try software.detect(buffer, orientation: orientation) }
+        if let engine = coreML, let faces = try? engine.detect(buffer, orientation: orientation) {
+            return faces
+        }
         let size = Self.orientedSize(of: buffer, orientation: orientation)
         return try detect(VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation), size: size)
     }
 
     func detect(_ image: CGImage) throws -> [Detection] {
         if boxesOnly { return try software.detect(image, orientation: .up) }
+        if let engine = coreML, let faces = try? engine.detect(image) {
+            return faces
+        }
         return try detect(VNImageRequestHandler(cgImage: image), size: CGSize(width: image.width, height: image.height))
     }
 
-    /// Stage 1: runs the exact same revision-2 face rectangle detector used internally by
-    /// VNDetectFaceLandmarksRequestRevision3, returning clean observations (landmarks == nil).
+    /// Stage 1: runs revision-3 face rectangle detection, returning clean observations
+    /// (landmarks == nil) with native pitch, yaw, and roll so Stage 2 avoids a redundant pose pass.
     func detectRectangles(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) throws -> [VNFaceObservation] {
         guard !boxesOnly else { return [] }
         let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation)
@@ -181,7 +191,11 @@ final class FaceDetector {
     }
 
     private func detect(_ handler: VNImageRequestHandler, size: CGSize) throws -> [Detection] {
-        request.inputFaceObservations = nil
+        try handler.perform([rectanglesRequest])
+        let faces = rectanglesRequest.results ?? []
+        guard !faces.isEmpty else { return [] }
+        request.inputFaceObservations = faces
+        defer { request.inputFaceObservations = nil }
         try handler.perform([request])
         return withHeadPitch(extractDetections(request.results ?? [], size: size), on: handler)
     }

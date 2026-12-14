@@ -1281,9 +1281,9 @@ final class Session: ObservableObject {
                 // bundled, consent-cleared control before ingesting any frames.
                 if FaceDetector.supportsSurfaces, mode == .reference || mode == .parallel,
                    Bundle.main.url(forResource:"DeviceCheck",withExtension:"png") != nil {
-                    let report = MacCheck.run(preference:plan.stage1ComputePreference)
-                    let choice = MacCheck.route(plan.stage1ComputePreference, report:report) {
-                        MacCheck.run(preference:.automatic)
+                    let report = MacCheck.run(preference: plan.stage1ComputePreference, includeShoulders: false)
+                    let choice = MacCheck.route(plan.stage1ComputePreference, report: report) {
+                        MacCheck.run(preference: .automatic, includeShoulders: false)
                     }
                     settings.softwareOnly = choice.1
                     settings.stage1ComputePreference = choice.0

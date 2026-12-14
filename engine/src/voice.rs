@@ -1,6 +1,7 @@
 //! One point per complete tenth of a second of mono PCM. The measurements are
 //! properties of the mix, with no speaker attribution or speech classification.
 use std::slice;
+use std::sync::OnceLock;
 
 const RATE: f64 = 16_000.;
 const WINDOW: usize = 1600;
@@ -34,34 +35,202 @@ pub struct VoicePoint {
     flags: u32,
 }
 
+/// Precomputed 512-point Hann window, bit-reversal map, and radix-2 twiddle
+/// factors so `spectrum()` performs zero trig calls per voiced window.
+struct FftTables {
+    hann: [f64; 512],
+    bitrev: [u16; 512],
+    twiddle_cos: [f64; 512],
+    twiddle_sin: [f64; 512],
+}
+
+fn fft_tables() -> &'static FftTables {
+    static TABLES: OnceLock<FftTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        const N: usize = 512;
+        const TAU: f64 = std::f64::consts::TAU;
+        let mut hann = [0.; N];
+        let mut bitrev = [0u16; N];
+        for i in 0..N {
+            hann[i] = 0.5 - 0.5 * (TAU * i as f64 / N as f64).cos();
+            bitrev[i] = (i.reverse_bits() >> (usize::BITS - 9)) as u16;
+        }
+        // Stage width w has half = w/2 twiddles stored at offset half..w.
+        let mut twiddle_cos = [0.; N];
+        let mut twiddle_sin = [0.; N];
+        let mut width = 2;
+        while width <= N {
+            let half = width / 2;
+            let step = -TAU / width as f64;
+            for k in 0..half {
+                let (s, c) = (step * k as f64).sin_cos();
+                twiddle_cos[half + k] = c;
+                twiddle_sin[half + k] = s;
+            }
+            width *= 2;
+        }
+        FftTables {
+            hann,
+            bitrev,
+            twiddle_cos,
+            twiddle_sin,
+        }
+    })
+}
+
+/// 4-lag register-blocked ARM64 NEON f64 autocorrelation kernel (`ext.16b` +
+/// 8-accumulator `fmla.2d`). Computes four consecutive lags (`lag..lag+4`) for
+/// even `lag` in a single pass over `signal`, cutting L1 cache load traffic 4x
+/// while remaining mathematically equivalent to four separate 800-sample dots.
+#[inline(always)]
+fn dot_products_4lags_800(signal: &[f64; WINDOW], lag: usize) -> [f64; 4] {
+    debug_assert!(lag % 2 == 0 && lag + 3 <= MAX_LAG + 1);
+    let s = WINDOW / 4 - lag / 2;
+    let t = s + lag;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_f64, vaddvq_f64, vdupq_n_f64, vextq_f64, vfmaq_f64, vld1q_f64,
+        };
+        // Safety: for even lag in 0..=244, s in 278..=400 so s-1 >= 277 >= 0,
+        // and t in 400..=522 so t + 801 <= 1323 < WINDOW (1600).
+        unsafe {
+            let pa = signal.as_ptr().add(s - 1);
+            let pb = signal.as_ptr().add(t);
+            let mut acc0a = vdupq_n_f64(0.0);
+            let mut acc0b = vdupq_n_f64(0.0);
+            let mut acc1a = vdupq_n_f64(0.0);
+            let mut acc1b = vdupq_n_f64(0.0);
+            let mut acc2a = vdupq_n_f64(0.0);
+            let mut acc2b = vdupq_n_f64(0.0);
+            let mut acc3a = vdupq_n_f64(0.0);
+            let mut acc3b = vdupq_n_f64(0.0);
+
+            let mut a_prev = vld1q_f64(pa);
+            let mut b_prev = vld1q_f64(pb);
+            let mut i = 0usize;
+            while i < 800 {
+                let a_mid = vld1q_f64(pa.add(i + 2));
+                let b_mid = vld1q_f64(pb.add(i + 2));
+                let a0 = vextq_f64::<1>(a_prev, a_mid);
+                let b1 = vextq_f64::<1>(b_prev, b_mid);
+                acc0a = vfmaq_f64(acc0a, a0, b_prev);
+                acc1a = vfmaq_f64(acc1a, a0, b1);
+                acc2a = vfmaq_f64(acc2a, a_prev, b1);
+                acc3a = vfmaq_f64(acc3a, a_prev, b_mid);
+
+                let a_next = vld1q_f64(pa.add(i + 4));
+                let b_next = vld1q_f64(pb.add(i + 4));
+                let a0_2 = vextq_f64::<1>(a_mid, a_next);
+                let b1_2 = vextq_f64::<1>(b_mid, b_next);
+                acc0b = vfmaq_f64(acc0b, a0_2, b_mid);
+                acc1b = vfmaq_f64(acc1b, a0_2, b1_2);
+                acc2b = vfmaq_f64(acc2b, a_mid, b1_2);
+                acc3b = vfmaq_f64(acc3b, a_mid, b_next);
+
+                a_prev = a_next;
+                b_prev = b_next;
+                i += 4;
+            }
+            [
+                vaddvq_f64(vaddq_f64(acc0a, acc0b)),
+                vaddvq_f64(vaddq_f64(acc1a, acc1b)),
+                vaddvq_f64(vaddq_f64(acc2a, acc2b)),
+                vaddvq_f64(vaddq_f64(acc3a, acc3b)),
+            ]
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            dot_product_800(&signal[s..s + 800], &signal[t..t + 800]),
+            dot_product_800(&signal[s..s + 800], &signal[t + 1..t + 801]),
+            dot_product_800(&signal[s - 1..s + 799], &signal[t + 1..t + 801]),
+            dot_product_800(&signal[s - 1..s + 799], &signal[t + 2..t + 802]),
+        ]
+    }
+}
+
+/// 8-element unrolled ARM64 NEON f64 dot product (`fmla.2d` across 4 vector
+/// accumulators). Breaks LLVM's serial scalar fadd dependency chain while
+/// preserving exact double-precision accuracy.
+#[inline(always)]
+fn dot_product_800(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert!(a.len() >= 800 && b.len() >= 800);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vaddq_f64, vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
+        // Safety: a and b have at least 800 elements; aarch64 always supports NEON.
+        unsafe {
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut acc2 = vdupq_n_f64(0.0);
+            let mut acc3 = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            while i < 800 {
+                acc0 = vfmaq_f64(acc0, vld1q_f64(pa.add(i)), vld1q_f64(pb.add(i)));
+                acc1 = vfmaq_f64(acc1, vld1q_f64(pa.add(i + 2)), vld1q_f64(pb.add(i + 2)));
+                acc2 = vfmaq_f64(acc2, vld1q_f64(pa.add(i + 4)), vld1q_f64(pb.add(i + 4)));
+                acc3 = vfmaq_f64(acc3, vld1q_f64(pa.add(i + 6)), vld1q_f64(pb.add(i + 6)));
+                i += 8;
+            }
+            let sum = vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3));
+            vaddvq_f64(sum)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut s3 = 0.0;
+        let mut i = 0usize;
+        while i < 800 {
+            s0 += a[i] * b[i];
+            s1 += a[i + 1] * b[i + 1];
+            s2 += a[i + 2] * b[i + 2];
+            s3 += a[i + 3] * b[i + 3];
+            i += 4;
+        }
+        (s0 + s1) + (s2 + s3)
+    }
+}
+
 /// Four Hann windows cover 100 ms. Retain only a coarse, level-independent
 /// log spectrum for local clustering. No PCM leaves the stream.
 fn spectrum(signal: &[f64; WINDOW]) -> [f32; 12] {
     const N: usize = 512;
     const EDGES: [usize; 13] = [3, 8, 13, 19, 26, 35, 47, 61, 78, 99, 126, 161, 205];
-    const TAU: f64 = std::f64::consts::TAU;
+    let tables = fft_tables();
     let mut energies = [0.; 12];
     for offset in [0, 363, 725, 1088] {
         let mut re = [0.; N];
         let mut im = [0.; N];
+        let seg = &signal[offset..offset + N];
         for i in 0..N {
-            let taper = 0.5 - 0.5 * (TAU * i as f64 / N as f64).cos();
-            re[i.reverse_bits() >> (usize::BITS - 9)] = signal[offset + i] * taper;
+            re[tables.bitrev[i] as usize] = seg[i] * tables.hann[i];
         }
         let mut width = 2;
         while width <= N {
-            let (si, co) = (-TAU / width as f64).sin_cos();
+            let half = width / 2;
+            let tc = &tables.twiddle_cos[half..width];
+            let ts = &tables.twiddle_sin[half..width];
             for base in (0..N).step_by(width) {
-                let (mut c, mut s) = (1., 0.);
-                for j in base..base + width / 2 {
-                    let k = j + width / 2;
-                    let r = c * re[k] - s * im[k];
-                    let i = c * im[k] + s * re[k];
+                for m in 0..half {
+                    let j = base + m;
+                    let k = j + half;
+                    let c = tc[m];
+                    let s = ts[m];
+                    let rk = re[k];
+                    let ik = im[k];
+                    let r = c * rk - s * ik;
+                    let ii = c * ik + s * rk;
                     re[k] = re[j] - r;
-                    im[k] = im[j] - i;
+                    im[k] = im[j] - ii;
                     re[j] += r;
-                    im[j] += i;
-                    (c, s) = (c * co - s * si, s * co + c * si);
+                    im[j] += ii;
                 }
             }
             width *= 2;
@@ -147,10 +316,13 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
         point.flags |= 2;
     }
     let mut signal = [0.; WINDOW];
+    let mut prefix_sq = [0.; WINDOW + 1];
     let mut energy = 0.;
-    for (out, &sample) in signal.iter_mut().zip(samples) {
-        *out = sample as f64 - mean;
-        energy += *out * *out;
+    for (i, &sample) in samples.iter().enumerate() {
+        let v = sample as f64 - mean;
+        signal[i] = v;
+        energy += v * v;
+        prefix_sq[i + 1] = energy;
     }
     if energy == 0. {
         if samples.iter().all(|&v| v == 0.) {
@@ -166,21 +338,36 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
     // Normalized autocorrelation on the central 50 ms. Compare the two
     // segments' energies as well as phase, reducing peaks from transients.
     // Check short lags too so a high tone cannot alias to a lower octave.
+    // Prefix sums evaluate both segment energies in O(1); 4-lag register-blocked
+    // ARM64 NEON fmla.2d + ext.16b computes 4 lags per scan with 4x fewer L1 loads.
     let mut correlation = [0.; MAX_LAG + 2];
     const SPAN: usize = WINDOW / 2;
-    for (lag, r) in correlation.iter_mut().enumerate() {
+    let mut lag = 0usize;
+    while lag + 4 <= correlation.len() {
+        let products = dot_products_4lags_800(&signal, lag);
+        for d in 0..4 {
+            let l = lag + d;
+            let start = WINDOW / 4 - l / 2;
+            let power = (prefix_sq[start + SPAN] - prefix_sq[start])
+                + (prefix_sq[start + l + SPAN] - prefix_sq[start + l]);
+            if power > 0. {
+                correlation[l] = 2. * products[d] / power;
+            }
+        }
+        lag += 4;
+    }
+    while lag < correlation.len() {
         let start = WINDOW / 4 - lag / 2;
-        let mut product = 0.;
-        let mut power = 0.;
-        for i in start..start + SPAN {
-            let x = signal[i];
-            let y = signal[i + lag];
-            product += x * y;
-            power += x * x + y * y;
-        }
+        let power = (prefix_sq[start + SPAN] - prefix_sq[start])
+            + (prefix_sq[start + lag + SPAN] - prefix_sq[start + lag]);
         if power > 0. {
-            *r = 2. * product / power;
+            let product = dot_product_800(
+                &signal[start..start + SPAN],
+                &signal[start + lag..start + lag + SPAN],
+            );
+            correlation[lag] = 2. * product / power;
         }
+        lag += 1;
     }
     // Take the earliest strong local peak to avoid octave errors. Select only
     // peaks after the initial positive lobe and interpolate between samples.
