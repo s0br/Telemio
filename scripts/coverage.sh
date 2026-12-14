@@ -47,12 +47,19 @@ reason=incompleteCoverage
 export_path="$(run_tests --show-codecov-path)"
 [ -s "$export_path" ] || exit 1
 profile="$(dirname "$export_path")/default.profdata"
-set -- "$(dirname "$export_path")"/../*.xctest/Contents/MacOS/*
-if [ "$#" -ne 1 ] || [ ! -x "$1" ] || [ ! -s "$profile" ]; then
+test_binary=""
+binary_count=0
+for candidate in "$(dirname "$export_path")"/../*.xctest/Contents/MacOS/*; do
+    if [ -f "$candidate" ] && [ ! -L "$candidate" ] && [ -x "$candidate" ]; then
+        test_binary="$candidate"
+        binary_count=$((binary_count + 1))
+    fi
+done
+if [ "$binary_count" -ne 1 ] || [ ! -s "$profile" ]; then
     echo "Expected one freshly built test binary and a merged coverage profile." >&2
     exit 1
 fi
-/usr/bin/xcrun llvm-cov export -format=lcov -instr-profile="$profile" "$1" > "$work/lines.info"
+/usr/bin/xcrun llvm-cov export -format=lcov -instr-profile="$profile" "$test_binary" > "$work/lines.info"
 /usr/bin/xcrun python3 -B scripts/coverage_report.py "$export_path" "$work/lines.info" "$work/swift.json"
 reason=sourcesChangedDuringCoverage
 [ "$(fingerprint)" = "$before" ] || exit 1
