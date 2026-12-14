@@ -11,18 +11,27 @@ enum VideoReader {
 
     // Nonisolated async work runs on the generic executor. The synchronous consumer
     // supplies backpressure, so even a long recording needs only one frame at a time.
-    static func read(_ url: URL, range: Range<Double>? = nil, preferNativeVideo: Bool = false,
-                     decoder: (String) -> Void = { _ in }, consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
-        let format = preferNativeVideo ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+    static func read(_ url: URL, range: Range<Double>? = nil,
+                     pixelFormat: OSType = kCVPixelFormatType_32BGRA,
+                     preferNativeVideo: Bool = false,
+                     decoder: (String) -> Void = { _ in },
+                     consume: (CVPixelBuffer, CGImagePropertyOrientation, Double, Double) throws -> Void) async throws {
+        // The benchmark opts into tagged NV12. Production requests its format
+        // directly and also accepts untagged buffers from older decoders.
+        let format = preferNativeVideo ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : pixelFormat
+        let native = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+            format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         let settings = [kCVPixelBufferPixelFormatTypeKey as String: format]
         var started = false
         do {
             try await readSamples(url, outputSettings: settings, range: range) { sample, orientation, time, duration in
                 guard let image = sample.imageBuffer else { return }
                 if !started {
-                    // Verify layout, CPU readability and conversion metadata before
-                    // handing anything to the ordered consumer. Reject unknown matrices.
-                    if preferNativeVideo, PixelBufferSampler(image) == nil { throw ReadError.unsupported }
+                    // Check before delivering any frames so a failed native read
+                    // can safely retry BGRA without replaying the consumer.
+                    if native, PixelBufferSampler(image, requireMatrix: preferNativeVideo) == nil {
+                        throw ReadError.unsupported
+                    }
                     decoder(CVPixelBufferIsPlanar(image) ? "avfoundation-nv12" : "avfoundation")
                 }
                 started = true
@@ -33,7 +42,7 @@ enum VideoReader {
             // Never replay a partially consumed stream or retry a consumer failure.
             try Task.checkCancellation()
             guard !started, url.isFileURL, !(error is CancellationError) else { throw error }
-            if preferNativeVideo {
+            if native {
                 try await read(url, range: range, decoder: decoder, consume: consume)
                 return
             }

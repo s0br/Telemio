@@ -48,6 +48,8 @@ final class Session: ObservableObject {
     }
     @Published var check: MacCheck?
     @Published var checkingDevice = false
+    @Published var settingsTab = 0
+    @Published var updateState = UpdateChecker.State.idle
     func checkMac() {
         guard !checkingDevice else { return }
         let preference = options.device
@@ -56,6 +58,31 @@ final class Session: ObservableObject {
             let report = await Task.detached(priority: .userInitiated) { MacCheck.run(preference: preference) }.value
             check = report
             checkingDevice = false
+        }
+    }
+    func checkForUpdates() {
+        guard !updateState.isBusy else { return }
+        updateState = .checking
+        Task {
+            do {
+                updateState = try await UpdateChecker.checkForUpdates()
+            } catch {
+                updateState = .failed(error.localizedDescription)
+            }
+        }
+    }
+    func installAvailableUpdate() {
+        guard case .available(_, let latest) = updateState else { return }
+        updateState = .downloading(latest: latest, progress: 0)
+        Task {
+            do {
+                let finalState = try await UpdateChecker.downloadAndInstall(release: latest) { [weak self] progressState in
+                    Task { @MainActor in self?.updateState = progressState }
+                }
+                updateState = finalState
+            } catch {
+                updateState = .failed(error.localizedDescription)
+            }
         }
     }
     @Published var reviewPanel = true
@@ -1319,9 +1346,9 @@ final class Session: ObservableObject {
                 // bundled, consent-cleared control before ingesting any frames.
                 if FaceDetector.supportsSurfaces, mode == .reference || mode == .parallel,
                    Bundle.main.url(forResource:"DeviceCheck",withExtension:"png") != nil {
-                    let report = MacCheck.run(preference:plan.stage1ComputePreference)
-                    let choice = MacCheck.route(plan.stage1ComputePreference, report:report) {
-                        MacCheck.run(preference:.automatic)
+                    let report = MacCheck.run(preference: plan.stage1ComputePreference, includeShoulders: false)
+                    let choice = MacCheck.route(plan.stage1ComputePreference, report: report) {
+                        MacCheck.run(preference: .automatic, includeShoulders: false)
                     }
                     settings.softwareOnly = choice.1
                     settings.stage1ComputePreference = choice.0

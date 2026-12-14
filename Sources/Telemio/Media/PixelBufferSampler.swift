@@ -13,11 +13,15 @@ final class PixelBufferSampler {
     private let buffer: CVPixelBuffer
     private let storage: Storage
 
-    init?(_ buffer: CVPixelBuffer) {
+    static func withLocked<R>(_ buffer: CVPixelBuffer, _ body: (PixelBufferSampler) -> R) -> R? {
+        PixelBufferSampler(buffer).map(body)
+    }
+
+    init?(_ buffer: CVPixelBuffer, requireMatrix: Bool = false) {
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
-        guard width > 0, height > 0, width <= Int.max / 4,
+        guard width > 0, height > 0, width <= Int.max / 4, height < Int.max,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
-        guard let storage = Self.storage(buffer, width: width, height: height) else {
+        guard let storage = Self.storage(buffer, width: width, height: height, requireMatrix: requireMatrix) else {
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             return nil
         }
@@ -29,7 +33,7 @@ final class PixelBufferSampler {
 
     deinit { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
 
-    private static func storage(_ buffer: CVPixelBuffer, width: Int, height: Int) -> Storage? {
+    private static func storage(_ buffer: CVPixelBuffer, width: Int, height: Int, requireMatrix: Bool) -> Storage? {
         let format = CVPixelBufferGetPixelFormatType(buffer)
         if format == kCVPixelFormatType_32BGRA {
             let row = CVPixelBufferGetBytesPerRow(buffer)
@@ -46,7 +50,7 @@ final class PixelBufferSampler {
               CVPixelBufferGetHeightOfPlane(buffer, 1) >= (height + 1) / 2,
               let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
               let uv = CVPixelBufferGetBaseAddressOfPlane(buffer, 1),
-              let transform = Transform(buffer) else { return nil }
+              let transform = Transform(buffer, requireMatrix: requireMatrix) else { return nil }
         let yRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         let uvRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
         guard yRow >= width, uvRow >= (width + 1) / 2 * 2,
@@ -68,19 +72,48 @@ final class PixelBufferSampler {
         }
     }
 
+    @inline(__always)
     func luma(x: Int, y: Int) -> Int {
-        // Preserve the existing scene-context thresholds on both formats.
-        let p = bgr(x: x, y: y)
-        return (29 * Int(p.x) + 150 * Int(p.y) + 77 * Int(p.z)) >> 8
+        precondition(x >= 0 && x < width && y >= 0 && y < height)
+        switch storage {
+        case .bgra(let base, let row):
+            let i = y * row + 4 * x
+            return (29 * Int(base[i]) + 150 * Int(base[i+1]) + 77 * Int(base[i+2])) >> 8
+        case .nv12(let luma, let yRow, _, _, let transform):
+            // Stay on the Y plane for scene context. No chroma reads or RGB conversion.
+            let value = Int32(luma[y * yRow + x])
+            return Int(UInt8(clamping: ((value - transform.offset) * transform.cy + 8192) >> 14))
+        }
+    }
+
+    /// Count chroma and row padding, plus any inter-plane alignment reported by Core Video.
+    static func byteFootprint(of buffer: CVPixelBuffer) -> Int {
+        let planes = CVPixelBufferGetPlaneCount(buffer)
+        var bytes = 0
+        for plane in 0..<max(1, planes) {
+            let stride = planes == 0 ? CVPixelBufferGetBytesPerRow(buffer) : CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+            let rows = planes == 0 ? CVPixelBufferGetHeight(buffer) : CVPixelBufferGetHeightOfPlane(buffer, plane)
+            guard stride > 0, rows > 0, rows <= (Int.max - bytes) / stride else { return 0 }
+            bytes += stride * rows
+        }
+        return max(bytes, CVPixelBufferGetDataSize(buffer))
     }
 
     /// Fixed-point conversion at 14 fractional bits. Resolve range and matrix
     /// once per buffer. Unknown color tags must not silently select another matrix.
     private struct Transform {
         let offset, cy, rv, gu, gv, bu: Int32
-        init?(_ buffer: CVPixelBuffer) {
+        init?(_ buffer: CVPixelBuffer, requireMatrix: Bool) {
             let full = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-            guard let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String else { return nil }
+            let matrix: String
+            if let attachment = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) {
+                guard let tag = attachment as? String else { return nil }
+                matrix = tag
+            } else {
+                // Preserve the existing BT.601 default for untagged production frames.
+                guard !requireMatrix else { return nil }
+                matrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String
+            }
             offset = full ? 0 : 16
             cy = full ? 16384 : 19077
             if matrix == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {

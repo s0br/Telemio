@@ -88,6 +88,49 @@ final class PerformancePipelineTests: XCTestCase {
                        "Subtle luminance variation within a tile must not false-trigger")
     }
 
+    func testNV12SamplerFingerprintAndPlanarBudget() throws {
+        func makeNV12(width: Int, height: Int, yVal: UInt8, cb: UInt8 = 128, cr: UInt8 = 128) throws -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            let status = CVPixelBufferCreate(nil, width, height,
+                                             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb)
+            XCTAssertEqual(status, kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pb)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+            let yBase = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 0))
+            let yRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+            let yH = CVPixelBufferGetHeightOfPlane(buffer, 0)
+            memset(yBase, Int32(yVal), yRow * yH)
+            let uvBase = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(buffer, 1)).assumingMemoryBound(to: UInt8.self)
+            let uvRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+            let uvW = CVPixelBufferGetWidthOfPlane(buffer, 1)
+            let uvH = CVPixelBufferGetHeightOfPlane(buffer, 1)
+            for r in 0..<uvH {
+                let row = uvBase.advanced(by: r * uvRow)
+                for c in 0..<uvW {
+                    row[c * 2] = cb
+                    row[c * 2 + 1] = cr
+                }
+            }
+            return buffer
+        }
+
+        let dark = try makeNV12(width: 1280, height: 720, yVal: 32)
+        let similar = try makeNV12(width: 1280, height: 720, yVal: 36)
+        let bright = try makeNV12(width: 1280, height: 720, yVal: 210)
+
+        let fpDark = try XCTUnwrap(FrameFingerprint(dark, orientation: .up))
+        let fpSimilar = try XCTUnwrap(FrameFingerprint(similar, orientation: .up))
+        let fpBright = try XCTUnwrap(FrameFingerprint(bright, orientation: .up))
+        XCTAssertFalse(fpSimilar.isDiscontinuous(from: fpDark))
+        XCTAssertTrue(fpBright.isDiscontinuous(from: fpDark))
+
+        let luma = PixelBufferSampler.withLocked(bright) { $0.luma(x: 640, y: 360) }
+        XCTAssertGreaterThan(luma ?? 0, 200)
+        // 720p NV12 footprint (~1.38 MiB) allows far larger macro-batches than BGRA (~3.68 MiB).
+        XCTAssertGreaterThanOrEqual(RecordedDetectorPipeline.frameBudget(for: dark, requested: 48), 32)
+    }
+
     func testFollowerReacquisitionTriggersOnlyOnTrueDriftOrConfidenceDrop() {
         // Naturally off-center or low-confidence small sidebar face (like screen-share strip)
         // must NOT trigger redundant triple-pass reacquisition when steady from keyframe.

@@ -126,8 +126,9 @@ final class WorkingImage {
     }
 }
 
-/// Sparse 12x8 BGRA or NV12 frame fingerprint used to detect scene cuts, tile swaps,
-/// and rapid global motion before reusing keyframe face rectangles across a short window.
+/// Sparse 12x8 frame fingerprint (~5 us) supporting both 32BGRA and native NV12
+/// used to detect scene cuts, tile swaps, and rapid global motion before reusing
+/// keyframe face rectangles across a short window.
 struct FrameFingerprint: Sendable {
     private static let cols = 12
     private static let rows = 8
@@ -137,21 +138,24 @@ struct FrameFingerprint: Sendable {
     let samples: [SIMD3<UInt8>]
 
     init?(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) {
-        guard let sampler = PixelBufferSampler(buffer) else { return nil }
-        let width = sampler.width, height = sampler.height
-        var values: [SIMD3<UInt8>] = []
-        values.reserveCapacity(Self.cols * Self.rows)
-        for row in 0..<Self.rows {
-            let y = min(height - 1, (row * 2 + 1) * height / (Self.rows * 2))
-            for col in 0..<Self.cols {
-                let x = min(width - 1, (col * 2 + 1) * width / (Self.cols * 2))
-                values.append(sampler.bgr(x: x, y: y))
+        guard let sampled: (Int, Int, [SIMD3<UInt8>]) = PixelBufferSampler.withLocked(buffer, { sampler in
+            let width = sampler.width
+            let height = sampler.height
+            var values: [SIMD3<UInt8>] = []
+            values.reserveCapacity(Self.cols * Self.rows)
+            for row in 0..<Self.rows {
+                let y = min(height - 1, (row * 2 + 1) * height / (Self.rows * 2))
+                for col in 0..<Self.cols {
+                    let x = min(width - 1, (col * 2 + 1) * width / (Self.cols * 2))
+                    values.append(sampler.bgr(x: x, y: y))
+                }
             }
-        }
-        self.width = width
-        self.height = height
+            return (width, height, values)
+        }) else { return nil }
+        self.width = sampled.0
+        self.height = sampled.1
         self.orientation = orientation
-        self.samples = values
+        self.samples = sampled.2
     }
 
     func isDiscontinuous(from other: FrameFingerprint) -> Bool {
@@ -208,33 +212,38 @@ protocol RecordedFaceDetecting: AnyObject {
 
 extension FaceDetector: RecordedFaceDetecting {}
 
-/// Bounded asynchronous sliding-window two-stage Vision pipeline for recorded analysis.
+/// Bounded asynchronous phased two-stage Vision pipeline for recorded analysis.
 ///
-/// Overlaps AVAssetReader decode, Stage-1 face localization (VNDetectFaceRectanglesRequestRevision2
-/// pinned to ANE), Stage-2 full-resolution 76-point landmark inference (VNDetectFaceLandmarksRequestRevision3
-/// pinned to ANE), and strictly presentation-ordered downstream consumption.
+/// Overlaps AVAssetReader decode with phased macro-batches: Stage-1 face localization
+/// (VNDetectFaceRectanglesRequestRevision3 pinned to ANE, supplying pitch/yaw/roll)
+/// runs back-to-back across keyframes in each batch before switching cleanly to Stage-2
+/// full-resolution 76-point landmark inference (VNDetectFaceLandmarksRequestRevision3
+/// on 2x ANE workers), eliminating per-frame ANE model-swap stalls while preserving
+/// strict presentation-ordered downstream consumption.
 /// Every frame receives fresh full-resolution 76-point landmark inference; no frames are skipped
 /// and no landmarks are carried over across frames.
 final class RecordedDetectorPipeline: @unchecked Sendable {
     struct Configuration: Sendable {
-        var maxChunkFrames: Int = 4
-        var maxChunkSpanSeconds: Double = 0.085
-        var exactWarmupSeconds: Double = 1.25
-        var rectWorkers: Int = 1
+        var maxChunkFrames: Int = 8
+        var maxChunkSpanSeconds: Double = 0.285
+        var exactWarmupSeconds: Double = 0.25
+        var rectWorkers: Int = 2
         var landmarkWorkers: Int = 2
-        var maxInFlightFrames: Int = 8
-        var stage1ComputePreference: FaceDetector.ComputePreference = .neuralEngine
-        var landmarkComputePreference: FaceDetector.ComputePreference = .neuralEngine
+        var maxInFlightFrames: Int = 48
+        var stage1ComputePreference: FaceDetector.ComputePreference = .automatic
+        var landmarkComputePreference: FaceDetector.ComputePreference = .automatic
         var softwareWorkers: Int = 4
         var softwareOnly: Bool = false
         var adaptiveReacquisition: Bool = true
         var markOptimized: Bool = true
+        // One-shot measurements may require an explicit native color matrix.
+        // Hardware-accelerated scans already request NV12 by default.
         var nativeVideo = false
 
         static let standard = Configuration()
         static let exact = Configuration(maxChunkFrames: 1, maxChunkSpanSeconds: 0,
-                                         exactWarmupSeconds: 0, rectWorkers: 1, landmarkWorkers: 2,
-                                         maxInFlightFrames: 8, stage1ComputePreference: .neuralEngine,
+                                         exactWarmupSeconds: 0, rectWorkers: 2, landmarkWorkers: 2,
+                                         maxInFlightFrames: 48, stage1ComputePreference: .neuralEngine,
                                          adaptiveReacquisition: false, markOptimized: true)
     }
 
@@ -255,6 +264,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         let seq: Int
         let input: DetectorInput
         let fingerprint: FrameFingerprint?
+        var priorCostMS: Double = 0
     }
 
     private struct LandmarkJob: @unchecked Sendable {
@@ -271,6 +281,8 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
 
     private let config: Configuration
     private let accept: Accept
+    private let phasedReacquire: Bool
+    private let directCoreMLMode: Bool
     private let stateLock = NSCondition()
     private let rectQueue = DispatchQueue(label: "Telemio.RecordedDetectorPipeline.stage1",
                                           qos: .userInitiated, attributes: .concurrent)
@@ -279,17 +291,23 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
     private let consumerQueue = DispatchQueue(label: "Telemio.RecordedDetectorPipeline.consumer",
                                               qos: .userInitiated)
 
+    private enum Phase { case stage1, stage2 }
+
     // Protected by stateLock
     private var rectWorkersIdle: [any RecordedFaceDetecting]
     private var lmWorkersIdle: [any RecordedFaceDetecting]
+    private var directCoreMLIdle: [CoreMLFaceEngine]
+    private var pendingDirect: [SequencedFrame] = []
     private var pendingChunks: [[SequencedFrame]] = []
     private var pendingLandmarks: [LandmarkJob] = []
     private var completed: [Int: Result<(DetectorInput, DetectorOutput), Error>] = [:]
+    private var phase: Phase = .stage1
     private var inFlight = 0
     private var submittedCount = 0
     private var nextDeliverSeq = 0
     private var activeStage1 = 0
     private var activeStage2 = 0
+    private var activeDirect = 0
     private var producerFinished = false
     private var consumerActive = false
     private var stopped = false
@@ -307,40 +325,99 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         let lmCount = max(1, configuration.landmarkWorkers)
         self.config = configuration
         self.accept = accept
-        self.rectWorkersIdle = (0..<rectCount).map { _ in
+        let rectWorkers = (0..<rectCount).map { _ in
             makeDetector(configuration.stage1ComputePreference)
         }
-        self.lmWorkersIdle = (0..<lmCount).map { _ in makeDetector(configuration.landmarkComputePreference) }
+        let lmWorkers = (0..<lmCount).map { _ in makeDetector(configuration.landmarkComputePreference) }
+        let isRealFaceDetector = rectWorkers.allSatisfy { $0 is FaceDetector } &&
+            lmWorkers.allSatisfy { $0 is FaceDetector }
+        self.rectWorkersIdle = rectWorkers
+        self.lmWorkersIdle = lmWorkers
+        self.phasedReacquire = isRealFaceDetector
+
+        // When backed by real FaceDetectors and CoreML + Metal models are available,
+        // dispatch every frame directly to a parallel CoreML worker pool (hybrid ANE + GPU
+        // when automatic, or the requested compute device) — zero chunking, zero ANE swaps.
+        var coreMLPool: [CoreMLFaceEngine] = []
+        if isRealFaceDetector && !configuration.softwareOnly && CoreMLFaceEngine.isAvailable {
+            let pref = configuration.landmarkComputePreference
+            if pref == .automatic && configuration.stage1ComputePreference == .automatic {
+                if lmCount <= 1 {
+                    if let w = CoreMLFaceEngine(computeUnits: .cpuAndNeuralEngine) { coreMLPool.append(w) }
+                } else {
+                    // Load ANE and GPU sequentially so CoreML/MPS compiler workspaces never contend.
+                    let perBackend = min(3, lmCount)
+                    let aneWorkers = (0..<perBackend).compactMap { _ in CoreMLFaceEngine(computeUnits: .cpuAndNeuralEngine) }
+                    let gpuWorkers = (0..<perBackend).compactMap { _ in CoreMLFaceEngine(computeUnits: .cpuAndGPU) }
+                    for i in 0..<max(aneWorkers.count, gpuWorkers.count) {
+                        if i < aneWorkers.count { coreMLPool.append(aneWorkers[i]) }
+                        if i < gpuWorkers.count { coreMLPool.append(gpuWorkers[i]) }
+                    }
+                }
+            } else {
+                let units = CoreMLFaceEngine.computeUnits(for: pref)
+                let count = max(1, min(4, lmCount))
+                for _ in 0..<count {
+                    if let w = CoreMLFaceEngine(computeUnits: units) { coreMLPool.append(w) }
+                }
+            }
+        }
+        self.directCoreMLIdle = coreMLPool
+        self.directCoreMLMode = !coreMLPool.isEmpty
     }
 
     // Bound queued source memory using the actual row stride, including padding.
-    // Six 720p buffers fit two complete 25 Hz chunks. Two is the minimum needed
-    // to overlap stages when a single large frame already exceeds the budget.
+    // Six 720p BGRA buffers fit within 32 MiB; two is the minimum needed to overlap
+    // stages when a single large frame already exceeds the budget.
     static func frameBudget(bytesPerRow: Int, height: Int, requested: Int) -> Int {
         guard bytesPerRow > 0, height > 0 else { return 1 }
         let capacity = (32 * 1024 * 1024) / bytesPerRow / height
         return max(1, min(requested, 6, max(2, capacity)))
     }
 
+    /// Compute the in-flight frame budget accounting for planar NV12's 2.67x smaller footprint,
+    /// allowing larger macro-batches inside a bounded 64 MiB source-frame ceiling to amortize
+    /// ANE model transitions without exceeding memory limits.
     static func frameBudget(for buffer: CVPixelBuffer, requested: Int) -> Int {
-        guard CVPixelBufferIsPlanar(buffer) else {
-            return frameBudget(bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                               height: CVPixelBufferGetHeight(buffer), requested: requested)
+        if CVPixelBufferIsPlanar(buffer) {
+            let footprint = PixelBufferSampler.byteFootprint(of: buffer)
+            guard footprint > 0 else { return 1 }
+            let capacity = (64 * 1024 * 1024) / footprint
+            return max(1, min(requested, 48, max(2, capacity)))
         }
-        // CVPixelBufferGetBytesPerRow can describe only the luma plane.
-        // Count all planes and their padding. Keep the same queue bounds.
-        var bytes = 0
-        for plane in 0..<CVPixelBufferGetPlaneCount(buffer) {
-            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
-            let rows = CVPixelBufferGetHeightOfPlane(buffer, plane)
-            guard stride > 0, rows > 0, rows <= (Int.max - bytes) / stride else { return 1 }
-            bytes += rows * stride
-        }
-        return frameBudget(bytesPerRow: max(bytes, CVPixelBufferGetDataSize(buffer)), height: 1, requested: requested)
+        return frameBudget(bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                           height: CVPixelBufferGetHeight(buffer),
+                           requested: requested)
     }
 
     func push(_ item: DetectorInput) throws {
         try Task.checkCancellation()
+        if directCoreMLMode {
+            let budget = Self.frameBudget(for: item.image, requested: min(config.maxInFlightFrames, 24))
+            stateLock.lock()
+            while !stopped && inFlight >= budget {
+                if Task.isCancelled {
+                    stopLocked(error: CancellationError())
+                    stateLock.unlock()
+                    waitForDrain()
+                    throw CancellationError()
+                }
+                stateLock.wait(until: Date(timeIntervalSinceNow: 0.05))
+            }
+            if stopped || producerFinished {
+                let err = failure ?? CancellationError()
+                stateLock.unlock()
+                waitForDrain()
+                throw err
+            }
+            let seq = submittedCount
+            submittedCount += 1
+            inFlight += 1
+            pendingDirect.append(SequencedFrame(seq: seq, input: item, fingerprint: nil))
+            scheduleWorkersLocked()
+            stateLock.unlock()
+            return
+        }
         let budget = Self.frameBudget(for: item.image, requested: config.maxInFlightFrames)
         let chunkLimit = max(1, min(config.maxChunkFrames, max(1, (budget + 1) / 2)))
         // A resolution change can shrink the budget below the number of pending
@@ -348,6 +425,16 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         if openChunk.count >= budget { flushOpenChunk() }
 
         stateLock.lock()
+        // Only flush a partially filled openChunk before waiting if nothing else
+        // is queued or running to release an inFlight slot (e.g., a resolution jump
+        // shrank budget to <= openChunk.count). Otherwise keep building full chunks.
+        if !stopped && inFlight >= budget && !openChunk.isEmpty &&
+            activeStage1 == 0 && activeStage2 == 0 &&
+            pendingChunks.isEmpty && pendingLandmarks.isEmpty && completed.isEmpty {
+            stateLock.unlock()
+            flushOpenChunk()
+            stateLock.lock()
+        }
         while !stopped && inFlight >= budget {
             if Task.isCancelled {
                 stopLocked(error: CancellationError())
@@ -426,7 +513,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         stateLock.lock()
         producerFinished = true
         stateLock.broadcast()
-        while consumerActive || activeStage1 > 0 || activeStage2 > 0 ||
+        while consumerActive || activeStage1 > 0 || activeStage2 > 0 || activeDirect > 0 ||
                 (!stopped && nextDeliverSeq < submittedCount) {
             if Task.isCancelled && !stopped {
                 stopLocked(error: CancellationError())
@@ -468,6 +555,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
         if !stopped {
             stopped = true
             if failure == nil { failure = error }
+            pendingDirect.removeAll(keepingCapacity: false)
             pendingChunks.removeAll(keepingCapacity: false)
             pendingLandmarks.removeAll(keepingCapacity: false)
             completed.removeAll(keepingCapacity: false)
@@ -479,7 +567,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
 
     private func waitForDrain() {
         stateLock.lock()
-        while consumerActive || activeStage1 > 0 || activeStage2 > 0 {
+        while consumerActive || activeStage1 > 0 || activeStage2 > 0 || activeDirect > 0 {
             stateLock.wait(until: Date(timeIntervalSinceNow: 0.05))
         }
         stateLock.unlock()
@@ -492,31 +580,89 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
             consumerActive = true
             consumerQueue.async { self.runConsumer() }
         }
-        while !stopped && !pendingChunks.isEmpty && !rectWorkersIdle.isEmpty {
-            // Prioritize earliest sequence chunk so head-of-line frames finish first.
-            var bestIdx = 0
-            var bestSeq = pendingChunks[0][0].seq
-            for i in 1..<pendingChunks.count {
-                let s = pendingChunks[i][0].seq
-                if s < bestSeq { bestSeq = s; bestIdx = i }
+        guard !stopped else { return }
+
+        if directCoreMLMode {
+            while !pendingDirect.isEmpty && !directCoreMLIdle.isEmpty {
+                let frame = pendingDirect.removeFirst()
+                let worker = directCoreMLIdle.removeLast()
+                activeDirect += 1
+                lmQueue.async { self.runDirectCoreML(frame, worker: worker) }
             }
-            let chunk = pendingChunks.remove(at: bestIdx)
-            let worker = rectWorkersIdle.removeLast()
-            activeStage1 += 1
-            rectQueue.async { self.runStage1(chunk, worker: worker) }
+            return
         }
-        while !stopped && !pendingLandmarks.isEmpty && !lmWorkersIdle.isEmpty {
-            var bestIdx = 0
-            var bestSeq = pendingLandmarks[0].frame.seq
-            for i in 1..<pendingLandmarks.count {
-                let s = pendingLandmarks[i].frame.seq
-                if s < bestSeq { bestSeq = s; bestIdx = i }
+
+        // Phase transitions: never run Stage-1 rectangle detection and Stage-2 landmark
+        // inference simultaneously — alternating Vision face models incurs a ~45 ms ANE
+        // context-swap penalty on every switch. Prioritize emitting frame 0 immediately
+        // for low firstBatchMS / firstLandmarkBatchMS, then drain whole batches per phase.
+        if phase == .stage1 {
+            let prioritizeFrameZero = nextDeliverSeq == 0 &&
+                pendingLandmarks.contains(where: { $0.frame.seq == 0 })
+            if activeStage1 == 0 && !pendingLandmarks.isEmpty && (prioritizeFrameZero || pendingChunks.isEmpty) {
+                phase = .stage2
             }
-            let job = pendingLandmarks.remove(at: bestIdx)
-            let worker = lmWorkersIdle.removeLast()
-            activeStage2 += 1
-            lmQueue.async { self.runStage2(job, worker: worker) }
+        } else {
+            if activeStage2 == 0 && pendingLandmarks.isEmpty && !pendingChunks.isEmpty {
+                phase = .stage1
+            }
         }
+
+        if phase == .stage1 && activeStage2 == 0 {
+            let holdForFrameZero = nextDeliverSeq == 0 &&
+                pendingLandmarks.contains(where: { $0.frame.seq == 0 })
+            while !holdForFrameZero && !pendingChunks.isEmpty && !rectWorkersIdle.isEmpty {
+                // Prioritize earliest sequence chunk so head-of-line frames finish first.
+                var bestIdx = 0
+                var bestSeq = pendingChunks[0][0].seq
+                for i in 1..<pendingChunks.count {
+                    let s = pendingChunks[i][0].seq
+                    if s < bestSeq { bestSeq = s; bestIdx = i }
+                }
+                let chunk = pendingChunks.remove(at: bestIdx)
+                let worker = rectWorkersIdle.removeLast()
+                activeStage1 += 1
+                rectQueue.async { self.runStage1(chunk, worker: worker) }
+            }
+        }
+
+        if phase == .stage2 && activeStage1 == 0 {
+            while !pendingLandmarks.isEmpty && !lmWorkersIdle.isEmpty {
+                var bestIdx = 0
+                var bestSeq = pendingLandmarks[0].frame.seq
+                for i in 1..<pendingLandmarks.count {
+                    let s = pendingLandmarks[i].frame.seq
+                    if s < bestSeq { bestSeq = s; bestIdx = i }
+                }
+                let job = pendingLandmarks.remove(at: bestIdx)
+                let worker = lmWorkersIdle.removeLast()
+                activeStage2 += 1
+                lmQueue.async { self.runStage2(job, worker: worker) }
+            }
+        }
+    }
+
+    private func runDirectCoreML(_ frame: SequencedFrame, worker: CoreMLFaceEngine) {
+        let input = frame.input
+        let start = CACurrentMediaTime()
+        let result: Result<[Detection], Error> = autoreleasepool {
+            Result { try worker.detect(input.image, orientation: input.orientation) }
+        }
+        let costMS = (CACurrentMediaTime() - start) * 1000
+        stateLock.lock()
+        directCoreMLIdle.append(worker)
+        activeDirect -= 1
+        if !stopped {
+            switch result {
+            case .success(let faces):
+                completeLocked(frame, faces: faces, costMS: costMS)
+            case .failure(let error):
+                completed[frame.seq] = .failure(error)
+            }
+            scheduleWorkersLocked()
+        }
+        stateLock.broadcast()
+        stateLock.unlock()
     }
 
     private func runStage1(_ chunk: [SequencedFrame], worker: any RecordedFaceDetecting) {
@@ -547,7 +693,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
                 if rects.isEmpty {
                     // Keyframe has zero faces: complete it immediately and check each follower
                     // with full Stage-1 detection so newly appearing faces are never missed.
-                    let output = DetectorOutput(faces: [], detectorMS: rectMS, optimized: config.markOptimized)
+                    let output = DetectorOutput(faces: [], detectorMS: keyframe.priorCostMS + rectMS, optimized: config.markOptimized)
                     completed[keyframe.seq] = .success((keyframe.input, output))
                     for follower in chunk.dropFirst() {
                         pendingChunks.append([follower])
@@ -557,7 +703,7 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
                     for (index, frame) in chunk.enumerated() {
                         let job = LandmarkJob(frame: frame,
                                               operation: .landmarks(rects, baseline, keyframe: index == 0),
-                                              priorCostMS: index == 0 ? rectMS : 0)
+                                              priorCostMS: frame.priorCostMS + (index == 0 ? rectMS : 0))
                         pendingLandmarks.append(job)
                     }
                 }
@@ -607,7 +753,15 @@ final class RecordedDetectorPipeline: @unchecked Sendable {
                                         faceCentroids: pass.faceCentroids,
                                         baselineConfidences: baseline.confidences,
                                         baselineCentroids: baseline.centroids) {
-            pendingLandmarks.append(LandmarkJob(frame: frame, operation: .reacquire, priorCostMS: costMS))
+            if phasedReacquire {
+                // Route reacquisition through Stage 1 in the next phase so RectsRev3
+                // never interrupts active ANE Stage-2 landmark workers.
+                var retry = frame
+                retry.priorCostMS = costMS
+                pendingChunks.append([retry])
+            } else {
+                pendingLandmarks.append(LandmarkJob(frame: frame, operation: .reacquire, priorCostMS: costMS))
+            }
         } else {
             completeLocked(frame, faces: pass.detections, costMS: costMS)
         }

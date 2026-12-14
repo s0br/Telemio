@@ -83,13 +83,17 @@ final class SceneContext {
 
     func inspect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
                  at time: Double, faces: [FaceSample], poses: [PostureSample]) -> [PostureSample] {
-        guard let sampler = PixelBufferSampler(buffer) else { return assess(at: time, faces: faces, poses: poses) }
-        let width = sampler.width, height = sampler.height
-        return assess(at: time, faces: faces, poses: poses) { x,y in
-            let (u,v) = Self.encoded(x,y,orientation)
-            let ix = min(width-1,Int(u * Double(width))), iy = min(height-1,Int(v * Double(height)))
-            return sampler.luma(x: max(0, ix), y: max(0, iy))
+        guard let result = PixelBufferSampler.withLocked(buffer, { sampler in
+            let width = sampler.width, height = sampler.height
+            return assess(at: time, faces: faces, poses: poses) { x, y in
+                let (u, v) = Self.encoded(x, y, orientation)
+                let ix = min(width - 1, Int(u * Double(width))), iy = min(height - 1, Int(v * Double(height)))
+                return sampler.luma(x: max(0, ix), y: max(0, iy))
+            }
+        }) else {
+            return assess(at: time, faces: faces, poses: poses)
         }
+        return result
     }
 
     func assess(at time: Double, faces: [FaceSample], poses: [PostureSample],

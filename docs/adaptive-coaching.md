@@ -64,7 +64,7 @@ The initial serial scan missed some pitch readings when it reused the request ha
 
 Both parallel paths passed their respective checks on these two clips. The standard path uses a 0.80 agreement minimum. Fresh localization requires 0.999 and equal counts. All six scans preserved the presentation timestamps. The fresh localization and serial scans also agreed on recorded face boxes, quality, and dynamics after removing run-specific IDs and sorting within each frame. The comparisons used a native desktop harness. The terminal-only optional Vision test skips when image surfaces are unavailable.
 
-These timings are single runs, with the serial scan first on each clip. The separate pose pass adds work to serial detection. Do not use the table to infer a general speedup. The experimental native buffer path scored 0.625 on the earlier group comparison and remains restricted to an explicit metrics flag. A separate live video experiment was slower and was excluded.
+These timings are single runs, with the serial scan first on each clip. The separate pose pass adds work to serial detection. Do not use the table to infer a general speedup. The earlier experimental native buffer path scored 0.625 on the group comparison. These measurements predate the integrated Core ML and Metal pipeline. Normal hardware-backed scans now support NV12, and the optional metrics flag requests tagged NV12 for a stricter comparison. A separate live video experiment was slower and was excluded.
 
 ### Limits of the evidence
 

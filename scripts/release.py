@@ -12,6 +12,20 @@ import subprocess
 import sys
 import zipfile
 
+MODEL_FILES = """
+THIRD_PARTY_LICENSES.txt
+TelemioFaceDetector.mlmodelc/analytics/coremldata.bin
+TelemioFaceDetector.mlmodelc/coremldata.bin
+TelemioFaceDetector.mlmodelc/metadata.json
+TelemioFaceDetector.mlmodelc/model.mil
+TelemioFaceDetector.mlmodelc/weights/weight.bin
+TelemioFaceLandmarks.mlmodelc/analytics/coremldata.bin
+TelemioFaceLandmarks.mlmodelc/coremldata.bin
+TelemioFaceLandmarks.mlmodelc/metadata.json
+TelemioFaceLandmarks.mlmodelc/model.mil
+TelemioFaceLandmarks.mlmodelc/weights/weight.bin
+""".split()
+
 FIXED = """
 README.md LICENSE CONTRIBUTING.md .gitignore Info.plist Package.swift Assets/Telemio.icns Assets/DeviceCheck.png
 .github/workflows/verify.yml .github/ISSUE_TEMPLATE/idea.yml .github/ISSUE_TEMPLATE/bug.yml
@@ -24,11 +38,11 @@ engine/src/tests.rs engine/src/voice.rs engine/src/shoulder.rs
 docs/guide.md docs/adaptive-coaching.md docs/reaction-signals.md docs/distribution.md docs/coverage.md docs/validation.md docs/metrics.md
 docs/voice-validation.md docs/privacy.md docs/ui-journey.md docs/hardware-lab.md
 docs/images/coach.png docs/images/replay.jpg docs/images/start.png docs/images/telemio.png docs/images/reactions.jpg
-""".split()
+""".split() + ["Assets/Models/" + name for name in MODEL_FILES]
 SCRIPTS = """
 benchmark-recording build.sh changed_coverage.py check-abi.c check-abi.sh check-metrics.sh
 check-package.sh check-timing.sh check-transcripts.sh check.sh coverage.sh coverage_report.py
-deadline.py fixture-window.sh hardware-matrix.json icon.swift package.sh recording-scale.json
+deadline.py dmg.sh fixture-window.sh hardware-matrix.json icon.swift package.sh publish-release.sh recording-scale.json
 release.py run-hardware run-scenarios rust-coverage.sh rust_coverage.py scenarios.json
 test_changed_coverage.py test_hardware.py test_release.py test_rust_coverage.py test_scenarios.py
 toolchain.sh ui-journey.sh
@@ -41,7 +55,7 @@ Models
 """.split(),
     "Sources/Telemio/Analysis": """
 OrderedSoftwareDetector PinnedAnalysis ParticipantInsights RecurringSpeaker ShoulderFraming ZoomContinuity ReplayMoment
-AcousticReport AcousticTurns BodyDynamics CaptionReader CorrelationEngine CorrelationExport
+AcousticReport AcousticTurns BodyDynamics CaptionReader CoreMLFaceEngine CorrelationEngine CorrelationExport
 CorrelationQuery DetectorExperiment FaceDetector FaceDynamics FocusedAnalysis LiveTranscriber
 LocalTranscriber MotionEngine MotionEvent MouthSynchronization ParticipantHistory Posture
 ReactionAttribution ReactionContext ReactionExtractor ReactionTimeline ResearchValidation ReviewEvent SceneContext SceneCuts SearchScope
@@ -53,7 +67,7 @@ CoachStream PinController ReactionFeed ReplayIndex ReviewOptions
 ActionReview Delivery Desk DeskAccess DesktopJourney Display GoalReview IntervalPlayback
 LiveHardware LiveMetrics Main MetricsCommand Panels Pipeline RecordedFrameStore RecordedPosePass
 RecordingMetrics ReviewContext ReviewTake ScenarioAssertions ScenarioDriver Session Signals
-TranscriptCorrections WorkflowJourney
+TranscriptCorrections UpdateChecker WorkflowJourney
 """.split(),
     "Sources/Telemio/Archive": """
 HistoryContract HistoryMigration HistoryProtection MeetingsClient ParticipantStore PrivateWorkspace
@@ -68,8 +82,8 @@ CoachPolicy DialogueCoach ConversationCoach MeetingLearning SalesIntelligence
 GoalEvidence MeetingCoach OutcomeComparison ReviewFeedback Sales SalesAction
 """.split(),
     "Sources/Telemio/Media": """
-AudioAudit AudioReader PixelBufferSampler ConversionProcess FFmpegAudio FFmpegVideo FrameExport LiveAccelerator
-LiveSource PlaybackAudio RollingReplay VideoReader WebMImport
+AudioAudit AudioReader ConversionProcess FFmpegAudio FFmpegVideo FrameExport LiveAccelerator
+LiveSource PixelBufferSampler PlaybackAudio RollingReplay VideoReader WebMImport
 """.split(),
     "Sources/Telemio/UI": """
 CoachContextView CoachPromptCard MeetingLearningView ParticipantInsightsView TurnReview
@@ -113,7 +127,7 @@ ARCHIVES = ("Telemio-Mac.zip", "Telemio-Source.zip")
 ARTIFACTS = tuple(item for name in ARCHIVES for item in (name, name + ".sha256"))
 APP = "Telemio.app"
 CONTENTS = {"Info.plist", "MacOS/Telemio", "Resources/LICENSE", "Resources/Telemio.icns", "Resources/DeviceCheck.png",
-            "_CodeSignature/CodeResources"}
+            "_CodeSignature/CodeResources"} | {"Resources/" + name for name in MODEL_FILES}
 LICENSE_SHA = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
 
 
@@ -207,7 +221,9 @@ def verify_app(app):
     contents = app / "Contents"
     info = metadata((contents / "Info.plist").read_bytes())
     require(info == metadata(Path("Info.plist").read_bytes()), "Bundle and source metadata differ")
-    for source, dest in (("LICENSE", "LICENSE"), ("Assets/Telemio.icns", "Telemio.icns"), ("Assets/DeviceCheck.png", "DeviceCheck.png")):
+    resource_pairs = [("LICENSE", "LICENSE"), ("Assets/Telemio.icns", "Telemio.icns"), ("Assets/DeviceCheck.png", "DeviceCheck.png")]
+    resource_pairs += [("Assets/Models/" + name, name) for name in MODEL_FILES]
+    for source, dest in resource_pairs:
         require((contents / "Resources" / dest).read_bytes() == Path(source).read_bytes(),
                 f"Stale {dest}")
     require(hashlib.sha256(Path("LICENSE").read_bytes()).hexdigest() == LICENSE_SHA, "Expected GPLv3")

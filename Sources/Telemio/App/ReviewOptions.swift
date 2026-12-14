@@ -67,14 +67,25 @@ struct ReviewOptions: Codable, Equatable, Sendable {
 
     func configuration(cores: Int = ProcessInfo.processInfo.activeProcessorCount) -> RecordedDetectorPipeline.Configuration {
         var cfg = RecordedDetectorPipeline.Configuration.standard
-        let available = max(1, cores-1)
+        let available = max(1, cores - 1)
         switch speed {
-        case .light: cfg.rectWorkers = 1; cfg.landmarkWorkers = 1; cfg.softwareWorkers = 1
-        case .balanced: cfg.rectWorkers = 1; cfg.landmarkWorkers = min(3,available); cfg.softwareWorkers = min(4,available)
-        case .fast: cfg.rectWorkers = min(2,available); cfg.landmarkWorkers = min(4,available); cfg.softwareWorkers = min(6,available)
+        case .light:
+            cfg.rectWorkers = 1; cfg.landmarkWorkers = 1; cfg.softwareWorkers = 1
+        case .balanced:
+            cfg.rectWorkers = min(2, available); cfg.landmarkWorkers = min(2, available); cfg.softwareWorkers = min(4, available)
+        case .fast:
+            let workers = CoreMLFaceEngine.isAvailable ? min(3, available) : min(2, available)
+            cfg.rectWorkers = workers; cfg.landmarkWorkers = workers; cfg.softwareWorkers = min(6, available)
+            cfg.maxInFlightFrames = 48
         }
-        cfg.stage1ComputePreference = device
-        cfg.landmarkComputePreference = device
+        // When CoreML + Metal models are available, preserve .automatic so
+        // RecordedDetectorPipeline runs its hybrid ANE + GPU pool. On Vision fallback,
+        // pin .automatic to .neuralEngine at 2 workers to prevent ANE/GPU thrashing.
+        let effectiveDevice: FaceDetector.ComputePreference =
+            (device == .automatic && FaceDetector.supportsSurfaces && !CoreMLFaceEngine.isAvailable)
+            ? .neuralEngine : device
+        cfg.stage1ComputePreference = effectiveDevice
+        cfg.landmarkComputePreference = effectiveDevice
         return cfg
     }
 }
@@ -117,10 +128,11 @@ struct MacCheck: Encodable, Sendable {
     }
 
     static func run(preference: FaceDetector.ComputePreference,
-                    fixture: URL? = Bundle.main.url(forResource: "DeviceCheck", withExtension: "png")) -> Self {
+                    fixture: URL? = Bundle.main.url(forResource: "DeviceCheck", withExtension: "png"),
+                    includeShoulders: Bool = true) -> Self {
         var report = Self()
         let image = fixture.flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
-            .flatMap { CGImageSourceCreateImageAtIndex($0,0,nil) }
+            .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
         func check(_ request: VNRequest, label: String, count: () -> Int) -> Stage {
             var stage = Stage()
             let available = (try? request.supportedComputeStageDevices[.main]) ?? []
@@ -148,23 +160,53 @@ struct MacCheck: Encodable, Sendable {
             }
             return stage
         }
-        let r = VNDetectFaceRectanglesRequest()
-        r.revision = VNDetectFaceRectanglesRequestRevision2
-        report.rectangles = check(r,label:"Face") { r.results?.count ?? 0 }
-        let f = VNDetectFaceLandmarksRequest()
-        f.revision = VNDetectFaceLandmarksRequestRevision3
-        f.constellation = .constellation76Points
-        report.landmarks = check(f,label:"Landmarks") {
-            f.results?.filter { ($0.landmarks?.allPoints?.pointCount ?? 0) >= 76 }.count ?? 0
+
+        // Probe CoreMLFaceEngine directly when bundled models are available so startup
+        // verifies and warms the actual engine without loading legacy Vision Espresso weights.
+        if CoreMLFaceEngine.isAvailable,
+           let engine = CoreMLFaceEngine(computeUnits: CoreMLFaceEngine.computeUnits(for: preference)) {
+            let devices = ["Neural Engine", "GPU", "CPU"]
+            var rectStage = Stage(supported: devices, requested: preference.name)
+            var lmStage = Stage(supported: devices, requested: preference.name)
+            if let image {
+                do {
+                    let faces = try engine.detect(image)
+                    let full = faces.filter { $0.points.count >= 76 }.count
+                    rectStage.count = faces.count
+                    rectStage.result = faces.count > 0 ? "Face verified" : "No usable face"
+                    lmStage.count = full
+                    lmStage.result = full > 0 ? "Landmarks verified" : "No usable landmarks"
+                } catch {
+                    let code = (error as NSError).code
+                    rectStage.error = code
+                    rectStage.result = "Unavailable · error \(code)"
+                    lmStage.error = code
+                    lmStage.result = "Unavailable · error \(code)"
+                }
+            }
+            report.rectangles = rectStage
+            report.landmarks = lmStage
+        } else {
+            let r = VNDetectFaceRectanglesRequest()
+            r.revision = VNDetectFaceRectanglesRequestRevision3
+            report.rectangles = check(r, label: "Face") { r.results?.count ?? 0 }
+            let f = VNDetectFaceLandmarksRequest()
+            f.revision = VNDetectFaceLandmarksRequestRevision3
+            f.constellation = .constellation76Points
+            report.landmarks = check(f, label: "Landmarks") {
+                f.results?.filter { ($0.landmarks?.allPoints?.pointCount ?? 0) >= 76 }.count ?? 0
+            }
         }
-        let p = VNDetectHumanBodyPoseRequest()
-        report.shoulders = check(p,label:"Shoulders") {
-            p.results?.filter { body in
-                guard let points = try? body.recognizedPoints(.all) else { return false }
-                return (points[.leftShoulder]?.confidence ?? 0) >= 0.5 && (points[.rightShoulder]?.confidence ?? 0) >= 0.5
-            }.count ?? 0
+        if includeShoulders {
+            let p = VNDetectHumanBodyPoseRequest()
+            report.shoulders = check(p, label: "Shoulders") {
+                p.results?.filter { body in
+                    guard let points = try? body.recognizedPoints(.all) else { return false }
+                    return (points[.leftShoulder]?.confidence ?? 0) >= 0.5 && (points[.rightShoulder]?.confidence ?? 0) >= 0.5
+                }.count ?? 0
+            }
         }
-        if report.shoulders.count == 0, let image, report.surfaces,
+        if includeShoulders, report.shoulders.count == 0, let image, report.surfaces,
            ShoulderFraming.control(image, preference: preference) {
             report.shoulders.count = 1
             report.shoulders.result = "Shoulders verified with native crop and border"

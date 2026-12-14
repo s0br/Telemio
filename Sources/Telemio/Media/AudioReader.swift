@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Accelerate
 
@@ -621,10 +622,7 @@ private final class PolyphaseResampler {
                         let bOff = Int(startIn + indexOffset)
                         var sum: Float = 0
                         phaseKernels[p].withUnsafeBufferPointer { kPtr in
-                            let kp = kPtr.baseAddress!
-                            for t in 0..<width {
-                                sum += buf[bOff + t] * kp[t]
-                            }
+                            vDSP_dotpr(buf.advanced(by: bOff), 1, kPtr.baseAddress!, 1, &sum, vDSP_Length(width))
                         }
                         out[idx] = sum
                     } else {

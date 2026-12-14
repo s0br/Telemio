@@ -37,7 +37,9 @@ final class NativeBuffersTests: XCTestCase {
                             (kCVImageBufferYCbCrMatrix_ITU_R_2020, 0.2627, 0.0593)]
             for (matrix, kr, kb) in matrices {
                 CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, matrix, .shouldPropagate)
-                let value = try XCTUnwrap(PixelBufferSampler(image)).bgr(x: 17, y: 9)
+                let sampler = try XCTUnwrap(PixelBufferSampler(image, requireMatrix: true))
+                let value = sampler.bgr(x: 17, y: 9)
+                XCTAssertEqual(sampler.luma(x: 17, y: 9), Int(y.rounded()))
                 let b = y + 2 * (1 - kb) * 44 * scale
                 let r = y - 2 * (1 - kr) * 56 * scale
                 let g = (y - kr * r - kb * b) / (1 - kr - kb)
@@ -48,9 +50,16 @@ final class NativeBuffersTests: XCTestCase {
         }
     }
 
-    func testNativeFingerprintsRejectMissingMetadataAndDetectCuts() throws {
+    func testNativeFingerprintsHandleUntaggedAndUnknownMatricesAndDetectCuts() throws {
         let image = try makeBuffer()
+        try fill(image, y: 128, cb: 172, cr: 72)
         CVBufferRemoveAttachment(image, kCVImageBufferYCbCrMatrixKey)
+        XCTAssertNil(PixelBufferSampler(image, requireMatrix: true))
+        let untagged = try XCTUnwrap(FrameFingerprint(image, orientation: .up))
+        CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4, .shouldPropagate)
+        let tagged = try XCTUnwrap(FrameFingerprint(image, orientation: .up))
+        XCTAssertEqual(untagged.samples, tagged.samples)
+        CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, "unsupported" as CFString, .shouldPropagate)
         XCTAssertNil(PixelBufferSampler(image))
         XCTAssertNil(FrameFingerprint(image, orientation: .up))
         CVBufferSetAttachment(image, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
@@ -70,18 +79,21 @@ final class NativeBuffersTests: XCTestCase {
             $0 + CVPixelBufferGetBytesPerRowOfPlane(image, $1) * CVPixelBufferGetHeightOfPlane(image, $1)
         }
         let budget = RecordedDetectorPipeline.frameBudget(for: image, requested: 48)
-        XCTAssertEqual(budget, 32 * 1024 * 1024 / max(size, CVPixelBufferGetDataSize(image)))
-        XCTAssertLessThan(budget, 6)
+        let footprint = max(size, CVPixelBufferGetDataSize(image))
+        XCTAssertEqual(PixelBufferSampler.byteFootprint(of: image), footprint)
+        XCTAssertEqual(budget, 64 * 1024 * 1024 / footprint)
+        XCTAssertLessThan(budget, 64 * 1024 * 1024 / (CVPixelBufferGetBytesPerRowOfPlane(image, 0) * 1536))
         XCTAssertEqual(RecordedDetectorPipeline.frameBudget(for: image, requested: 1), 1)
     }
 
-    func testNativeBuffersAreRestrictedToOneShotMeasurements() throws {
+    func testNativeBenchmarkIsRestrictedToOneShotMeasurements() throws {
         let data = try JSONEncoder().encode(ReviewOptions())
         var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         raw["preferNativeVideo"] = true
         let saved = try JSONDecoder().decode(ReviewOptions.self, from: JSONSerialization.data(withJSONObject: raw))
         XCTAssertFalse(saved.configuration().nativeVideo)
-        XCTAssertEqual(saved.configuration().stage1ComputePreference, .automatic)
+        XCTAssertEqual(saved.device, .automatic)
+        XCTAssertEqual(saved.configuration().stage1ComputePreference, ReviewOptions().configuration().stage1ComputePreference)
         XCTAssertTrue(try MetricsCommand.Options(["clip.mov", "--native-video"]).nativeVideo)
         XCTAssertFalse(try MetricsCommand.Options(["clip.mov"]).nativeVideo)
         XCTAssertThrowsError(try MetricsCommand.Options(["clip.mov", "--native-video", "--native-video"]))
