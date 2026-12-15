@@ -30,8 +30,28 @@ struct SalesAnchor: Codable, Hashable, Sendable {
     init(_ line: TranscriptLine) {
         start = line.start
         end = line.end
-        let payload = "\(line.speaker.utf8.count):" + line.speaker + line.text
-        digest = Data(SHA256.hash(data: Data(payload.utf8)))
+        var hasher = SHA256()
+        var n = line.speaker.utf8.count
+        var lenBuf: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                     UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                     UInt8, UInt8, UInt8, UInt8, UInt8) = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
+        withUnsafeMutableBytes(of: &lenBuf) { raw in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var idx = 20
+            p[idx] = 0x3A // ':'
+            repeat {
+                idx &-= 1
+                p[idx] = UInt8(48 &+ (n % 10))
+                n /= 10
+            } while n > 0
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: p + idx, count: 21 &- idx))
+        }
+        var spk = line.speaker
+        spk.withUTF8 { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        var txt = line.text
+        txt.withUTF8 { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        let d = hasher.finalize()
+        digest = d.withUnsafeBytes { Data($0) }
     }
 
     enum Match: Equatable {

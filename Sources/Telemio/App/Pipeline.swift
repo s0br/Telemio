@@ -77,7 +77,8 @@ final class Analyzer {
         }
         let detectionMS = prepared?.detectorMS ?? ((CACurrentMediaTime() - start) * 1_000)
         let motionStart = CACurrentMediaTime()
-        let change = cuts.inspect(buffer, orientation: orientation, faces: detections, at: time)
+        let sharedSampler = (!detections.isEmpty || zoom != nil) ? PixelBufferSampler(buffer) : nil
+        let change = cuts.inspect(sharedSampler, orientation: orientation, faces: detections, at: time)
         if change.global != nil {
             posture?.reset()
             asyncPosture?.reset()
@@ -86,7 +87,11 @@ final class Analyzer {
         let data = motion.process(detections, at: time, change: change)
         cuts.remember(data.frame)
         var frame = data.frame
-        frame.zoomRegions = zoom?.update(buffer, orientation:orientation, frame:data.frame, change:change)
+        if let zoom {
+            let orientedSize = FaceDetector.orientedSize(of: buffer, orientation: orientation)
+            frame.zoomRegions = zoom.update(sharedSampler, orientedSize: orientedSize,
+                                            orientation: orientation, frame: data.frame, change: change)
+        }
         let motionMS = (CACurrentMediaTime() - motionStart) * 1000
         if let asyncPosture {
             frame.poses = asyncPosture.latest(at: time, faces: frame.faces)

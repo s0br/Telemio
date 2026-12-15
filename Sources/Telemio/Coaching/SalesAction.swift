@@ -60,15 +60,106 @@ struct SalesAction {
         pattern: #"^(?:does|would|will) ("# + day + #") (?:work|be (?:good|okay|ok))(?: for (?:you|us|a meeting|a call|a demo))?[?.!]?$"#,
         options: .caseInsensitive)
 
+    private static let expressionFirstWords: Set<String> = [
+        "yes", "sure", "sounds", "great", "okay", "ok", "actually", "agreed", "perfect",
+        "then", "that", "fine", "i'll", "we'll", "i", "we", "let's", "can", "could",
+        "shall", "what", "would", "will", "should", "how"
+    ]
+
+    /// Normalize smart apostrophe and collapse whitespace in one fast pass (preserving case for deadlines).
+    static func cleanWhitespace(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+        if input.utf8.allSatisfy({ $0 < 0x80 }) {
+            // Fast pure-ASCII check: if already clean (no leading/trailing/double/non-space whitespace), return directly.
+            let bytes = input.utf8
+            var clean = true
+            var prevSpace = true
+            for b in bytes {
+                if b == 0x20 {
+                    if prevSpace { clean = false; break }
+                    prevSpace = true
+                } else if b >= 0x09 && b <= 0x0D {
+                    clean = false; break
+                } else {
+                    prevSpace = false
+                }
+            }
+            if clean && !prevSpace { return input }
+            var out: [UInt8] = []
+            out.reserveCapacity(bytes.count)
+            var inSpace = true
+            for b in bytes {
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                    if !inSpace { out.append(0x20); inSpace = true }
+                } else {
+                    out.append(b); inSpace = false
+                }
+            }
+            if out.last == 0x20 { out.removeLast() }
+            return String(decoding: out, as: UTF8.self)
+        }
+        return input.replacingOccurrences(of: "’", with: "'")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    @inline(__always)
+    private static func firstWordLowerASCII(_ clean: String) -> String? {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(12)
+        for b in clean.utf8 {
+            if b == 0x20 || b == 0x2C || b == 0x2E || b == 0x21 { break } // space , . !
+            if b >= 0x80 { return nil }
+            bytes.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+            if bytes.count > 12 { return nil }
+        }
+        return bytes.isEmpty ? nil : String(decoding: bytes, as: UTF8.self)
+    }
+
+    @inline(__always)
+    private static func containsLowerASCII(_ s: String, needle: StaticString) -> Bool {
+        let nCount = needle.utf8CodeUnitCount
+        let hCount = s.utf8.count
+        guard hCount >= nCount else { return false }
+        let nPtr = needle.utf8Start
+        return s.utf8.withContiguousStorageIfAvailable { hBuf -> Bool in
+            let first = nPtr[0]
+            let limit = hCount - nCount
+            var i = 0
+            while i <= limit {
+                var b = hBuf[i]
+                if b >= 65 && b <= 90 { b &+= 32 }
+                if b == first {
+                    var j = 1
+                    while j < nCount {
+                        var c = hBuf[i &+ j]
+                        if c >= 65 && c <= 90 { c &+= 32 }
+                        if c != nPtr[j] { break }
+                        j &+= 1
+                    }
+                    if j == nCount { return true }
+                }
+                i &+= 1
+            }
+            return false
+        } ?? s.lowercased().contains(needle.description)
+    }
+
+    private static func groupsClean(_ expression: NSRegularExpression, in clean: String) -> [String]? {
+        guard clean.utf8.count <= 2048 else { return nil }
+        let ns = clean as NSString
+        guard let match = expression.firstMatch(in: clean, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        var out: [String] = []
+        out.reserveCapacity(match.numberOfRanges)
+        for i in 0..<match.numberOfRanges {
+            let r = match.range(at: i)
+            out.append(r.location != NSNotFound ? ns.substring(with: r) : "")
+        }
+        return out
+    }
+
     private static func groups(_ expression: NSRegularExpression, in input: String) -> [String]? {
         guard input.utf8.count <= 2048 else { return nil }
-        let clean = input.replacingOccurrences(of: "’", with: "'")
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard let match = expression.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)) else { return nil }
-        return (0..<match.numberOfRanges).map { i in
-            guard let r = Range(match.range(at: i), in: clean) else { return "" }
-            return String(clean[r])
-        }
+        return groupsClean(expression, in: cleanWhitespace(input))
     }
 
     /// A single caption can contain multiple complete promises. Split only
@@ -80,11 +171,22 @@ struct SalesAction {
 
     static func concurrentPromises(_ input: String) -> [SalesAction] {
         guard input.utf8.count <= 2048, !input.contains("?") else { return [] }
-        let text = input.replacingOccurrences(of: "’", with: "'")
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let joins = conjunction.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return concurrentPromisesClean(cleanWhitespace(input))
+    }
+
+    static func concurrentPromisesClean(_ text: String) -> [SalesAction] {
+        guard text.utf8.count <= 2048, !text.contains("?") else { return [] }
+        // Exact prefilter: `conjunction` requires either [.!;] or ASCII "and".
+        var hasJoinHint = false
+        for b in text.utf8 {
+            if b == 0x2E || b == 0x21 || b == 0x3B { hasJoinHint = true; break }
+        }
+        if !hasJoinHint && !containsLowerASCII(text, needle: "and") { return [] }
+        let ns = text as NSString
+        let joins = conjunction.matches(in: text, range: NSRange(location: 0, length: ns.length))
         guard !joins.isEmpty, joins.count <= 8 else { return [] }
         var start = text.startIndex, parts = [String]()
+        parts.reserveCapacity(joins.count + 1)
         for match in joins {
             guard let range = Range(match.range, in: text) else { return [] }
             parts.append(String(text[start..<range.lowerBound]))
@@ -92,11 +194,13 @@ struct SalesAction {
         }
         parts.append(String(text[start...]))
         var list = [SalesAction]()
+        list.reserveCapacity(parts.count)
         for part in parts {
-            if let action = parse(part), !action.proposal {
+            let cleanPart = cleanWhitespace(part)
+            if let action = parseClean(cleanPart), !action.proposal {
                 list.append(action)
             } else if let previous = list.last,
-                      let action = parse((previous.actor == .team ? "We will " : "I will ") + part),
+                      let action = parseClean((previous.actor == .team ? "We will " : "I will ") + cleanPart),
                       !action.proposal {
                 list.append(action)
             } else { return [] }
@@ -109,27 +213,54 @@ struct SalesAction {
     }
 
     static func correctedDate(_ input: String, replacing prior: String) -> String? {
-        if let change = groups(correction, in: input) { return change[1] }
+        guard input.utf8.count <= 2048 else { return nil }
+        let clean = cleanWhitespace(input)
+        guard containsLowerASCII(clean, needle: "make that") else { return nil }
+        if let change = groupsClean(correction, in: clean) { return change[1] }
         // Borrow only a day from this very action. A bare number cannot
         // introduce a date, inherit an AM/PM designator or invent a zone.
-        guard let change = groups(clockCorrection, in: input), let original = groups(timedDay, in: prior) else { return nil }
+        guard let change = groupsClean(clockCorrection, in: clean), let original = groups(timedDay, in: prior) else { return nil }
         return "\(original[1]) \(original[2]) \(change[1])"
     }
 
     /// Match the negated promise to its actual actor and object before retracting it.
     static func retractedAction(_ input: String) -> SalesAction? {
-        guard !input.contains("?"), let parts = groups(retraction, in: input) else { return nil }
-        return parse("\(parts[1]) will \(parts[2])")
+        guard !input.contains("?") else { return nil }
+        return retractedActionClean(cleanWhitespace(input))
+    }
+
+    static func retractedActionClean(_ clean: String) -> SalesAction? {
+        guard !clean.contains("?") else { return nil }
+        if let fw = firstWordLowerASCII(clean), fw != "actually" && fw != "i" && fw != "we" {
+            return nil
+        }
+        guard containsLowerASCII(clean, needle: "can") || containsLowerASCII(clean, needle: "won") ||
+                containsLowerASCII(clean, needle: "will") else { return nil }
+        guard let parts = groupsClean(retraction, in: clean) else { return nil }
+        return parseClean("\(parts[1]) will \(parts[2])")
     }
 
     static func parse(_ input: String) -> SalesAction? {
-        if let match = groups(available, in: input) {
-            return SalesAction(label: "Meet", actor: .joint, deadline: match[1], proposal: true)
+        guard input.utf8.count <= 2048 else { return nil }
+        return parseClean(cleanWhitespace(input))
+    }
+
+    static func parseClean(_ clean: String) -> SalesAction? {
+        guard clean.utf8.count <= 2048, !clean.isEmpty else { return nil }
+        let fw = firstWordLowerASCII(clean)
+        if fw == nil || fw == "does" || fw == "would" || fw == "will" {
+            if let match = groupsClean(available, in: clean) {
+                return SalesAction(label: "Meet", actor: .joint, deadline: match[1], proposal: true)
+            }
         }
-        guard let match = groups(expression, in: input) else { return nil }
+        if let fw, !expressionFirstWords.contains(fw) { return nil }
+        guard let match = groupsClean(expression, in: clean) else { return nil }
         let subject = match[1].lowercased(), verb = match[2].lowercased(), object = match[3].lowercased()
-        let proposal = !["i'll", "we'll", "i will", "we will", "i am going to", "we are going to"].contains(subject)
-        if object.isEmpty && !["meet", "follow up", "reconnect", "sync", "sign", "talk", "call", "join"].contains(verb) { return nil }
+        let proposal = !(subject == "i'll" || subject == "we'll" || subject == "i will" ||
+                         subject == "we will" || subject == "i am going to" || subject == "we are going to")
+        if object.isEmpty && !(verb == "meet" || verb == "follow up" || verb == "reconnect" ||
+                               verb == "sync" || verb == "sign" || verb == "talk" ||
+                               verb == "call" || verb == "join") { return nil }
         let actor: Actor
         if subject.hasSuffix(" you") { actor = .buyer }
         else if subject.hasSuffix(" we") || subject == "let's" { actor = .joint }

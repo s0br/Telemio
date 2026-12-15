@@ -12,17 +12,46 @@ struct PostureSample: Codable, Sendable {
     let shoulderTilt: Double?
     let joints: [Joint: CGPoint]
     var context: [SceneContext.Cue]? = nil
-    var isStable: Bool { !(context ?? []).contains(where: \.interrupts) }
+    var isStable: Bool {
+        guard let context else { return true }
+        for cue in context where cue.interrupts { return false }
+        return true
+    }
+
+    /// Single-pass index lookup avoiding FaceSample/PostureSample copies and ARC traffic.
+    @inline(__always)
+    func matchedFaceIndex(in frame: AnalysisFrame) -> Int? {
+        guard let id = track else { return nil }
+        let age = frame.time - time
+        guard age >= 0 && age <= 0.201 else { return nil }
+        var faceIdx = -1
+        let faces = frame.faces
+        for i in faces.indices {
+            if faces[i].id == id {
+                if faceIdx >= 0 { return nil }
+                faceIdx = i
+            }
+        }
+        guard faceIdx >= 0 else { return nil }
+        let quality = faces[faceIdx].quality
+        let box = faces[faceIdx].box
+        guard quality >= 0.5 && quality <= 1 && box.width > 0 && box.height > 0 else { return nil }
+        var poseMatches = 0
+        let poses = frame.poses
+        for i in poses.indices {
+            if poses[i].track == id {
+                poseMatches &+= 1
+                if poseMatches > 1 { return nil }
+            }
+        }
+        return poseMatches == 1 ? faceIdx : nil
+    }
 
     /// A timestamp cached by Vision may appear in several consecutive frames.
     /// Drop ambiguous, low-quality, stale or mismatched observations immediately.
     func matchedFace(in frame: AnalysisFrame) -> FaceSample? {
-        guard let id = track, (0...0.201).contains(frame.time - time),
-              let face = frame.faces.first(where: { $0.id == id }),
-              (0.5...1).contains(face.quality), face.box.width > 0, face.box.height > 0,
-              frame.faces.lazy.filter({ $0.id == id }).count == 1,
-              frame.poses.lazy.filter({ $0.track == id }).count == 1 else { return nil }
-        return face
+        guard let idx = matchedFaceIndex(in: frame) else { return nil }
+        return frame.faces[idx]
     }
 
     static let bones: [(Joint, Joint)] = [
@@ -54,6 +83,15 @@ struct PostureSample: Codable, Sendable {
         self.time = time
         self.track = track
         self.joints = valid
+    }
+
+    init(restoredTime time: Double, track: Int?, shoulderTilt: Double?,
+         joints: [Joint: CGPoint], context: [SceneContext.Cue]?) {
+        self.time = time
+        self.track = track
+        self.shoulderTilt = shoulderTilt
+        self.joints = joints
+        self.context = context
     }
 }
 
@@ -113,21 +151,25 @@ final class PostureDetector {
                 if failure.domain == VNErrorDomain { lastVisionCode = failure.code }
                 return []
             }
-            let bodies = (request.results ?? []).compactMap { observation -> Body? in
-                guard let points = try? observation.recognizedPoints(.all) else { return nil }
-                func point(_ name: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
-                    guard let p = points[name] else { return nil }
-                    return Self.upright(p.location, confidence: p.confidence)
-                }
-                let joints: [PostureSample.Joint: CGPoint?] = [
-                    .leftShoulder: point(.leftShoulder), .rightShoulder: point(.rightShoulder),
-                    .leftElbow: point(.leftElbow), .rightElbow: point(.rightElbow),
-                    .leftWrist: point(.leftWrist), .rightWrist: point(.rightWrist)
-                ]
-                return Body(nose: point(.nose), joints: joints.compactMapValues { $0 })
-            }
+            let bodies = Self.extractBodies(from: request.results ?? [])
             let poses = Self.associate(bodies, faces: faces, at: time, size: size)
             return scene.inspect(buffer, orientation: orientation, at: time, faces: faces, poses: poses)
+        }
+    }
+
+    static func extractBodies(from observations: [VNHumanBodyPoseObservation]) -> [Body] {
+        observations.compactMap { observation -> Body? in
+            guard let points = try? observation.recognizedPoints(.all) else { return nil }
+            func point(_ name: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
+                guard let p = points[name] else { return nil }
+                return Self.upright(p.location, confidence: p.confidence)
+            }
+            let joints: [PostureSample.Joint: CGPoint?] = [
+                .leftShoulder: point(.leftShoulder), .rightShoulder: point(.rightShoulder),
+                .leftElbow: point(.leftElbow), .rightElbow: point(.rightElbow),
+                .leftWrist: point(.leftWrist), .rightWrist: point(.rightWrist)
+            ]
+            return Body(nose: point(.nose), joints: joints.compactMapValues { $0 })
         }
     }
 

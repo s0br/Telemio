@@ -53,7 +53,7 @@ struct FaceSample: Codable, Sendable, Identifiable {
             }
         }
 
-        private init(pairs: [SIMD2<UInt16>]) {
+        init(pairs: [SIMD2<UInt16>]) {
             self.pairs = pairs
         }
 
@@ -70,6 +70,7 @@ struct FaceSample: Codable, Sendable, Identifiable {
     let id: Int
     let box: CGRect
     @PackedLandmarks var points: [CGPoint]
+    var packedLandmarkPairs: [SIMD2<UInt16>] { _points.pairs }
     var hasLandmarks: Bool { !_points.pairs.isEmpty }
     let quality: Double
     // Signed change in percent since calibration. Nil means unavailable.
@@ -77,7 +78,20 @@ struct FaceSample: Codable, Sendable, Identifiable {
     let eye: Double?
     let mouth: Double?
     var dynamics: FaceDynamics? = nil
+}
 
+extension FaceSample {
+    init(id: Int, box: CGRect, packedPoints: PackedLandmarks, quality: Double,
+         brow: Double?, eye: Double?, mouth: Double?, dynamics: FaceDynamics?) {
+        self.id = id
+        self.box = box
+        self._points = packedPoints
+        self.quality = quality
+        self.brow = brow
+        self.eye = eye
+        self.mouth = mouth
+        self.dynamics = dynamics
+    }
 }
 
 struct AnalysisFrame: Codable, Sendable {
@@ -88,7 +102,7 @@ struct AnalysisFrame: Codable, Sendable {
     var zoomRegions: [ZoomRegion]? = nil
 }
 
-struct TranscriptLine: Codable, Sendable, Equatable {
+struct TranscriptLine: Codable, Sendable, Equatable, Hashable {
     let start: Double
     let end: Double
     let speaker: String

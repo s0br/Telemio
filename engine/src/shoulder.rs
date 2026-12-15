@@ -36,29 +36,143 @@ struct Row {
     head: f64,
 }
 
-/// Fit sin and cos at the original observation times. The two basis vectors
-/// are not orthogonal on an irregular clock, so solve the full 2x2 system.
-/// Return explained energy in shoulder motion and simultaneous head motion.
-fn fit(rows: &[Row], rate: f64) -> (f64, f64) {
-    let omega = TAU * rate / 60.;
-    let (mut ss, mut sc, mut cc) = (0., 0., 0.);
-    let (mut ys, mut yc, mut hs, mut hc) = (0., 0., 0., 0.);
-    for r in rows {
-        let (s, c) = (r.t * omega).sin_cos();
-        ss += s * s;
-        sc += s * c;
-        cc += c * c;
-        ys += r.movement * s;
-        yc += r.movement * c;
-        hs += r.head * s;
-        hc += r.head * c;
+/// Sweep `step = 8..=80` (`rate = step * 0.5`) using a single `sin_cos` per
+/// sample (`dω = TAU * 0.5 / 60`), three complex squarings to obtain `8 * dω`,
+/// and a 4-wide ARM64 NEON f64 SoA recurrence. Defers head-motion energy to the
+/// winning frequency only.
+fn sweep_rates(rows: &[Row]) -> (f64, f64) {
+    let n = rows.len();
+    let mut s = [0.0f64; CAPACITY];
+    let mut c = [0.0f64; CAPACITY];
+    let mut ds = [0.0f64; CAPACITY];
+    let mut dc = [0.0f64; CAPACITY];
+    let mut y = [0.0f64; CAPACITY];
+
+    const DOMEGA: f64 = TAU * 0.5 / 60.0;
+    for i in 0..n {
+        let r = rows[i];
+        let (dsi, dci) = (r.t * DOMEGA).sin_cos();
+        // z^2, z^4, z^8 via double-angle formulas: 8 * dω = ω0.
+        let s2 = 2.0 * dsi * dci;
+        let c2 = dci * dci - dsi * dsi;
+        let s4 = 2.0 * s2 * c2;
+        let c4 = c2 * c2 - s2 * s2;
+        s[i] = 2.0 * s4 * c4;
+        c[i] = c4 * c4 - s4 * s4;
+        ds[i] = dsi;
+        dc[i] = dci;
+        y[i] = r.movement;
     }
-    let determinant = ss * cc - sc * sc;
-    if determinant <= 1e-8 {
-        return (0., 0.);
+
+    let mut best = (0.0f64, 0.0f64);
+    for step in 8..=80 {
+        let (ss, sc, cc, ys, yc) = step_accumulate_and_rotate(
+            &mut s[..n],
+            &mut c[..n],
+            &ds[..n],
+            &dc[..n],
+            &y[..n],
+            step < 80,
+        );
+        let determinant = ss * cc - sc * sc;
+        if determinant > 1e-8 {
+            let energy = (cc * ys * ys + ss * yc * yc - 2.0 * sc * ys * yc) / determinant;
+            if energy > best.0 {
+                best = (energy, step as f64 * 0.5);
+            }
+        }
     }
-    let energy = |s: f64, c: f64| (cc * s * s + ss * c * c - 2. * sc * s * c) / determinant;
-    (energy(ys, yc), energy(hs, hc))
+    best
+}
+
+#[inline(always)]
+fn step_accumulate_and_rotate(
+    s: &mut [f64],
+    c: &mut [f64],
+    ds: &[f64],
+    dc: &[f64],
+    y: &[f64],
+    advance: bool,
+) -> (f64, f64, f64, f64, f64) {
+    let n = s.len();
+    let mut i = 0usize;
+    let (mut ss, mut sc, mut cc, mut ys, mut yc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_f64, vaddvq_f64, vdupq_n_f64, vfmaq_f64, vfmsq_f64, vld1q_f64, vmulq_f64,
+            vst1q_f64,
+        };
+        unsafe {
+            let ps = s.as_mut_ptr();
+            let pc = c.as_mut_ptr();
+            let pds = ds.as_ptr();
+            let pdc = dc.as_ptr();
+            let py = y.as_ptr();
+            let mut v_ss0 = vdupq_n_f64(0.0);
+            let mut v_sc0 = vdupq_n_f64(0.0);
+            let mut v_cc0 = vdupq_n_f64(0.0);
+            let mut v_ys0 = vdupq_n_f64(0.0);
+            let mut v_yc0 = vdupq_n_f64(0.0);
+            let mut v_ss1 = vdupq_n_f64(0.0);
+            let mut v_sc1 = vdupq_n_f64(0.0);
+            let mut v_cc1 = vdupq_n_f64(0.0);
+            let mut v_ys1 = vdupq_n_f64(0.0);
+            let mut v_yc1 = vdupq_n_f64(0.0);
+            while i + 4 <= n {
+                let sv0 = vld1q_f64(ps.add(i));
+                let cv0 = vld1q_f64(pc.add(i));
+                let yv0 = vld1q_f64(py.add(i));
+                let sv1 = vld1q_f64(ps.add(i + 2));
+                let cv1 = vld1q_f64(pc.add(i + 2));
+                let yv1 = vld1q_f64(py.add(i + 2));
+                v_ss0 = vfmaq_f64(v_ss0, sv0, sv0);
+                v_sc0 = vfmaq_f64(v_sc0, sv0, cv0);
+                v_cc0 = vfmaq_f64(v_cc0, cv0, cv0);
+                v_ys0 = vfmaq_f64(v_ys0, yv0, sv0);
+                v_yc0 = vfmaq_f64(v_yc0, yv0, cv0);
+                v_ss1 = vfmaq_f64(v_ss1, sv1, sv1);
+                v_sc1 = vfmaq_f64(v_sc1, sv1, cv1);
+                v_cc1 = vfmaq_f64(v_cc1, cv1, cv1);
+                v_ys1 = vfmaq_f64(v_ys1, yv1, sv1);
+                v_yc1 = vfmaq_f64(v_yc1, yv1, cv1);
+                if advance {
+                    let dsv0 = vld1q_f64(pds.add(i));
+                    let dcv0 = vld1q_f64(pdc.add(i));
+                    let dsv1 = vld1q_f64(pds.add(i + 2));
+                    let dcv1 = vld1q_f64(pdc.add(i + 2));
+                    vst1q_f64(ps.add(i), vfmaq_f64(vmulq_f64(sv0, dcv0), cv0, dsv0));
+                    vst1q_f64(pc.add(i), vfmsq_f64(vmulq_f64(cv0, dcv0), sv0, dsv0));
+                    vst1q_f64(ps.add(i + 2), vfmaq_f64(vmulq_f64(sv1, dcv1), cv1, dsv1));
+                    vst1q_f64(pc.add(i + 2), vfmsq_f64(vmulq_f64(cv1, dcv1), sv1, dsv1));
+                }
+                i += 4;
+            }
+            ss += vaddvq_f64(vaddq_f64(v_ss0, v_ss1));
+            sc += vaddvq_f64(vaddq_f64(v_sc0, v_sc1));
+            cc += vaddvq_f64(vaddq_f64(v_cc0, v_cc1));
+            ys += vaddvq_f64(vaddq_f64(v_ys0, v_ys1));
+            yc += vaddvq_f64(vaddq_f64(v_yc0, v_yc1));
+        }
+    }
+    while i < n {
+        let sv = s[i];
+        let cv = c[i];
+        let yv = y[i];
+        ss += sv * sv;
+        sc += sv * cv;
+        cc += cv * cv;
+        ys += yv * sv;
+        yc += yv * cv;
+        if advance {
+            let dsv = ds[i];
+            let dcv = dc[i];
+            s[i] = sv * dcv + cv * dsv;
+            c[i] = cv * dcv - sv * dsv;
+        }
+        i += 1;
+    }
+    (ss, sc, cc, ys, yc)
 }
 
 fn estimate(samples: &[Point]) -> Option<f64> {
@@ -131,24 +245,56 @@ fn estimate(samples: &[Point]) -> Option<f64> {
         return None;
     }
     // Search a wider band than we report to avoid clipping out-of-band peaks.
-    let mut best = (0., 0., 0.);
-    for step in 8..=80 {
-        let rate = step as f64 * 0.5;
-        let (energy, head) = fit(rows, rate);
-        if energy > best.0 {
-            best = (energy, rate, head);
-        }
-    }
-    let (energy, rate, head) = best;
-    if !(8.0..=32.).contains(&rate) || energy < total * 0.65 || head > energy * 0.36 {
+    let (energy, rate) = sweep_rates(rows);
+    if !(8.0..=32.).contains(&rate) || energy < total * 0.65 {
         return None;
     }
-    // Require persistence through both halves, rejecting short bursts.
+    // Compute exact full-window head energy and both half-window persistence checks
+    // from one single sin_cos pass at the winning rate.
     let split = rows.partition_point(|r| r.t < 0.);
-    for part in [&rows[..split], &rows[split..]] {
-        let power = part.iter().map(|r| r.movement.powi(2)).sum::<f64>();
-        // A short interval of camera motion can disappear in the full-window fit.
-        let (periodic, common) = fit(part, rate);
+    let omega = TAU * rate / 60.;
+    let eval_part = |part: &[Row]| {
+        let (mut ss, mut sc, mut cc) = (0., 0., 0.);
+        let (mut ys, mut yc, mut hs, mut hc) = (0., 0., 0., 0.);
+        let mut power = 0.;
+        for r in part {
+            let (s, c) = (r.t * omega).sin_cos();
+            ss += s * s;
+            sc += s * c;
+            cc += c * c;
+            ys += r.movement * s;
+            yc += r.movement * c;
+            hs += r.head * s;
+            hc += r.head * c;
+            power += r.movement * r.movement;
+        }
+        (ss, sc, cc, ys, yc, hs, hc, power)
+    };
+    let a = eval_part(&rows[..split]);
+    let b = eval_part(&rows[split..]);
+    let det_all = (a.0 + b.0) * (a.2 + b.2) - (a.1 + b.1).powi(2);
+    if det_all <= 1e-8 {
+        return None;
+    }
+    let hs_all = a.5 + b.5;
+    let hc_all = a.6 + b.6;
+    let head_all =
+        ((a.2 + b.2) * hs_all * hs_all + (a.0 + b.0) * hc_all * hc_all - 2. * (a.1 + b.1) * hs_all * hc_all)
+            / det_all;
+    if head_all > energy * 0.36 {
+        return None;
+    }
+    for (ss, sc, cc, ys, yc, hs, hc, power) in [a, b] {
+        let det = ss * cc - sc * sc;
+        let (periodic, common) = if det <= 1e-8 {
+            (0., 0.)
+        } else {
+            let inv = 1. / det;
+            (
+                (cc * ys * ys + ss * yc * yc - 2. * sc * ys * yc) * inv,
+                (cc * hs * hs + ss * hc * hc - 2. * sc * hs * hc) * inv,
+            )
+        };
         if power < total * 0.25 || periodic < power * 0.50 || common > periodic * 0.36 {
             return None;
         }

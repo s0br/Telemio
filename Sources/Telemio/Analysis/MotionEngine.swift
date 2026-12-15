@@ -9,6 +9,8 @@ final class MotionEngine {
     private var lastTime = -Double.infinity
     private(set) var eyeLines: [Int: TiltWindow.EyeLine] = [:]
     private var facialTracks: [Int: FacialTrack] = [:]
+    private var inputScratch: [TelemioDetection] = []
+    private var outputScratch: [TelemioSample] = []
 
     init() {
         state = telemio_create()!
@@ -38,21 +40,36 @@ final class MotionEngine {
                 facialTracks[id] = nil
             }
         }
-        let batch = detections.prefix(Int(TELEMIO_MAX_FACES))
-        let input = batch.map {
-            TelemioDetection(x: $0.box.origin.x, y: $0.box.origin.y,
-                         width: $0.box.size.width, height: $0.box.size.height,
-                         quality: $0.quality, brow: $0.brow, eye: $0.eye, mouth: $0.mouth)
+        let count = min(detections.count, Int(TELEMIO_MAX_FACES))
+        inputScratch.removeAll(keepingCapacity: true)
+        if inputScratch.capacity < count { inputScratch.reserveCapacity(count) }
+        for i in 0..<count {
+            let d = detections[i]
+            inputScratch.append(TelemioDetection(x: d.box.origin.x, y: d.box.origin.y,
+                                                 width: d.box.size.width, height: d.box.size.height,
+                                                 quality: d.quality, brow: d.brow, eye: d.eye, mouth: d.mouth))
         }
-        var output = Array(repeating: TelemioSample(), count: input.count)
-        guard telemio_process(state, time, input, input.count, &output) else { return (lastFrame, []) }
+        if outputScratch.count < count {
+            outputScratch = Array(repeating: TelemioSample(), count: count)
+        }
+        let ok = inputScratch.withUnsafeBufferPointer { inBuf in
+            outputScratch.withUnsafeMutableBufferPointer { outBuf in
+                telemio_process(state, time, inBuf.baseAddress, count, outBuf.baseAddress)
+            }
+        }
+        guard ok else { return (lastFrame, []) }
 
         lastTime = time
         var faces: [FaceSample] = []
-        faces.reserveCapacity(input.count)
+        faces.reserveCapacity(count)
         var events: [MotionEvent] = []
-        var updated = Set<Int>()
-        for (detection, sample) in zip(batch, output) where sample.id != 0 {
+        var updatedLow: UInt64 = 0
+        var updatedHigh: Set<Int>?
+        var updatedCount = 0
+        for i in 0..<count {
+            let sample = outputScratch[i]
+            guard sample.id != 0 else { continue }
+            let detection = detections[i]
             let id = Int(sample.id)
             if let line = detection.coarseTilt { eyeLines[id] = line }
             func read(_ value: TelemioReading, _ channel: Int, _ kind: MotionEvent.Category,
@@ -69,7 +86,7 @@ final class MotionEngine {
                 return value.percent
             }
             var face = FaceSample(
-                id: id, box: detection.box, points: detection.points.filter { $0.x.isFinite && $0.y.isFinite },
+                id: id, box: detection.box, points: detection.points,
                 quality: detection.quality.isFinite ? min(1, max(0, detection.quality)) : 0,
                 brow: read(sample.brow, TELEMIO_BROW, .brow, up: "Brow raised", down: "Brow lowered"),
                 eye: read(sample.eye, TELEMIO_EYE, .eye, up: "Eyes widened", down: "Eyes narrowed"),
@@ -89,7 +106,13 @@ final class MotionEngine {
                 }
                 face.dynamics = track.measure(geometry, at: time, id: id, mouth: detection.mouth,
                                               mouthDelta: face.quality >= 0.6 ? face.mouth : nil, events: &events)
-                updated.insert(id)
+                if id >= 1 && id <= 64 {
+                    let bit = UInt64(1) << (id - 1)
+                    if updatedLow & bit == 0 { updatedLow |= bit; updatedCount += 1 }
+                } else {
+                    if updatedHigh == nil { updatedHigh = [] }
+                    if updatedHigh!.insert(id).inserted { updatedCount += 1 }
+                }
             }
             faces.append(face)
             var opening = TelemioReading()
@@ -97,18 +120,21 @@ final class MotionEngine {
                 _ = read(opening, TELEMIO_OPENING, .sustainedOpening, up: "Sustained opening", down: "Sustained opening")
             }
         }
-        if !facialTracks.isEmpty {
-            var kept: [Int: FacialTrack] = [:]
-            kept.reserveCapacity(facialTracks.count)
+        if updatedCount < facialTracks.count {
+            var staleIDs: [Int] = []
             for (id, track) in facialTracks {
-                if updated.contains(id) {
-                    kept[id] = track
-                } else if time - track.last <= 0.4 + 1e-9 {
-                    track.interrupt()
-                    kept[id] = track
+                let wasUpdated = (id >= 1 && id <= 64)
+                    ? ((updatedLow & (UInt64(1) << (id - 1))) != 0)
+                    : (updatedHigh?.contains(id) ?? false)
+                if !wasUpdated {
+                    if time - track.last <= 0.4 + 1e-9 {
+                        track.interrupt()
+                    } else {
+                        staleIDs.append(id)
+                    }
                 }
             }
-            facialTracks = kept
+            for id in staleIDs { facialTracks[id] = nil }
         }
         for i in events.indices { events[i].sourceEpoch = sourceEpoch }
         lastFrame = AnalysisFrame(time: time, faces: faces, sourceEpoch: sourceEpoch)

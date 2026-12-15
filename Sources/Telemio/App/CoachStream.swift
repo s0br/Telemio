@@ -110,8 +110,13 @@ final class CoachStream {
         s.objectWillChange.send()
     }
 
+    private struct WeakBox<T: AnyObject>: @unchecked Sendable {
+        weak var value: T?
+    }
+
     private var active: Input?
     private var scan: Task<Void, Never>?
+    private let salesCache = SalesIntelligence.LineCache()
     private var lastSelection = -Double.infinity
     private var candidates: [SalesIntelligence.Cue] = []
     private var votes: [CoachFeedback] = []
@@ -161,30 +166,30 @@ final class CoachStream {
         // Cancellation propagates even if the next seek returns to the same count.
         let preferences = learned?.0 == learning ? learned?.1 : nil
         let reviews = learning != nil && preferences == nil ? s.history : []
-        let work = Task.detached(priority: .userInitiated) {
+        let cache = salesCache
+        let weakSelf = WeakBox(value: self)
+        let weakSession = WeakBox(value: s)
+        scan = Task.detached(priority: .userInitiated) {
             let preferred = preferences ?? DialogueCoach.preferences(history: reviews.filter { $0.id != learning?.excluding })
-            let cues = SalesIntelligence.analyze(lines, sellers: input.sellers, buyers: input.buyers, through: instant)
-            var proposals: [String: DialogueCoach.Advice] = [:]
-            for cue in cues where instant - cue.line.end <= 18 && (cue.status == .open || cue.status == .missed) {
-                if Task.isCancelled { break }
-                let item = DialogueCoach.advise(cue: cue, cues: cues, lines: lines, sellers: input.sellers,
-                                                buyers: input.buyers, goal: input.goal, preferences: preferred,
-                                                through: instant)
-                if !item.evidence.isEmpty { proposals[cue.id] = item }
-            }
+            let cues = SalesIntelligence.analyzeCached(lines, sellers: input.sellers, buyers: input.buyers,
+                                                       through: instant, cache: cache)
+            let proposals = DialogueCoach.adviseAll(cues: cues, lines: lines, sellers: input.sellers,
+                                                    buyers: input.buyers, goal: input.goal,
+                                                    preferences: preferred, through: instant)
             let nudge = ConversationNudge.choose(lines: lines, sellers: input.sellers, buyers: input.buyers, at: instant)
-            return (cues.filter { proposals[$0.id] != nil }, proposals, preferred, nudge)
-        }
-        scan = Task { [weak self, weak s] in
-            let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-            guard !Task.isCancelled, let self, let s, self.active == input else { return }
-            self.candidates = result.0
-            self.advice = result.1
-            self.nudge = result.3
-            if let learning { self.learned = (learning, result.2) }
-            self.select(s, input: input)
-            self.lastProcessingMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-            s.objectWillChange.send()
+            let filtered = cues.filter { proposals[$0.id] != nil }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled, let self = weakSelf.value, let s = weakSession.value,
+                      self.active == input else { return }
+                self.candidates = filtered
+                self.advice = proposals
+                self.nudge = nudge
+                if let learning { self.learned = (learning, preferred) }
+                self.select(s, input: input)
+                self.lastProcessingMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+                s.objectWillChange.send()
+            }
         }
     }
 
@@ -290,6 +295,7 @@ final class CoachStream {
         learned = nil
         scan?.cancel()
         scan = nil
+        salesCache.clear()
         current = nil
         active = nil
         lastProcessingMS = nil

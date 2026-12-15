@@ -1,6 +1,5 @@
 import Accelerate
 import AVFoundation
-import Accelerate
 
 /// One 16 kHz mono stream per input. Timestamps match the video's presentation
 /// timeline. Keep real gaps (including an initial edit) rather than inventing silence.
@@ -221,6 +220,11 @@ final class LivePCMConverter {
     private var channelCount: UInt32 = 0
     private var unpacker: AVAudioConverter?
     private var unpackerInputFormat: AVAudioFormat?
+    private var cachedPCMBuffer: AVAudioPCMBuffer?
+    private var cachedPCMFormat: AVAudioFormat?
+    private var scratchFloat: [Float] = []
+    private var scratchDoubleA: [Double] = []
+    private var scratchDoubleB: [Double] = []
 
     init(discontinuityTolerance: Double = recordedDiscontinuityTolerance) {
         self.discontinuityTolerance = discontinuityTolerance.isFinite && discontinuityTolerance > 0
@@ -254,9 +258,18 @@ final class LivePCMConverter {
               asbd.mChannelsPerFrame > 0, asbd.mChannelsPerFrame <= 32,
               (8000...384_000).contains(asbd.mSampleRate) else { throw AudioReader.Failure.unsupported }
         let format = AVAudioFormat(cmAudioFormatDescription: description)
-        guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count))
-        else { throw AudioReader.Failure.unsupported }
-        input.frameLength = input.frameCapacity
+        let needed = AVAudioFrameCount(range.count)
+        let input: AVAudioPCMBuffer
+        if let existing = cachedPCMBuffer, cachedPCMFormat == format, existing.frameCapacity >= needed {
+            input = existing
+        } else {
+            guard let created = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: needed)
+            else { throw AudioReader.Failure.unsupported }
+            cachedPCMBuffer = created
+            cachedPCMFormat = format
+            input = created
+        }
+        input.frameLength = needed
         try sample.copyPCMData(fromRange: range, into: input.mutableAudioBufferList)
         return input
     }
@@ -333,43 +346,115 @@ final class LivePCMConverter {
         }
 
         if !isBigEndian, let i16Data = input.int16ChannelData {
-            var mono = [Float](repeating: 0, count: count)
-            let scale = (1.0 / 32_768.0) / Float(channels)
-            if interleaved {
+            var scale = (1.0 / 32_768.0) / Float(channels)
+            let length = vDSP_Length(count)
+            if channels == 1 {
+                return [Float](unsafeUninitializedCapacity: count) { dst, initialized in
+                    guard let base = dst.baseAddress else { initialized = 0; return }
+                    vDSP_vflt16(i16Data[0], 1, base, 1, length)
+                    vDSP_vsmul(base, 1, &scale, base, 1, length)
+                    initialized = count
+                }
+            }
+            if interleaved && channels == 2 {
+                // Single-pass 4-frame NEON stereo Int16 deinterleave + downmix:
+                // avoids strided vDSP_vflt16 and scratch buffer round-trips.
                 let src = i16Data[0]
-                for i in 0..<count {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += Float(src[base + c]) }
-                    mono[i] = sum * scale
+                return [Float](unsafeUninitializedCapacity: count) { dst, initialized in
+                    guard let out = dst.baseAddress else { initialized = 0; return }
+                    let sVec = SIMD4<Float>(repeating: scale)
+                    let vecEnd = count & ~3
+                    var i = 0
+                    let outRaw = UnsafeMutableRawPointer(out)
+                    while i < vecEnd {
+                        let p = src.advanced(by: i &* 2)
+                        let l = SIMD4<Float>(Float(p[0]), Float(p[2]), Float(p[4]), Float(p[6]))
+                        let r = SIMD4<Float>(Float(p[1]), Float(p[3]), Float(p[5]), Float(p[7]))
+                        outRaw.storeBytes(of: (l + r) * sVec, toByteOffset: i &* 4, as: SIMD4<Float>.self)
+                        i &+= 4
+                    }
+                    while i < count {
+                        let base = i &* 2
+                        out[i] = (Float(src[base]) + Float(src[base &+ 1])) * scale
+                        i &+= 1
+                    }
+                    initialized = count
                 }
-            } else {
-                for i in 0..<count {
-                    var sum: Float = 0
-                    for c in 0..<channels { sum += Float(i16Data[c][i]) }
-                    mono[i] = sum * scale
+            }
+            if !interleaved {
+                let stride = vDSP_Stride(interleaved ? channels : 1)
+                func src(_ c: Int) -> UnsafePointer<Int16> {
+                    interleaved ? UnsafePointer(i16Data[0]).advanced(by: c) : UnsafePointer(i16Data[c])
                 }
+                if scratchFloat.count < count { scratchFloat = [Float](repeating: 0, count: count) }
+                return [Float](unsafeUninitializedCapacity: count) { dst, initialized in
+                    guard let out = dst.baseAddress else { initialized = 0; return }
+                    scratchFloat.withUnsafeMutableBufferPointer { tmpBuf in
+                        guard let tmp = tmpBuf.baseAddress else { return }
+                        vDSP_vflt16(src(0), stride, out, 1, length)
+                        vDSP_vflt16(src(1), stride, tmp, 1, length)
+                        if channels == 2 {
+                            vDSP_vasm(out, 1, tmp, 1, &scale, out, 1, length)
+                        } else {
+                            vDSP_vadd(out, 1, tmp, 1, out, 1, length)
+                            for c in 2..<channels {
+                                vDSP_vflt16(src(c), stride, tmp, 1, length)
+                                vDSP_vadd(out, 1, tmp, 1, out, 1, length)
+                            }
+                            vDSP_vsmul(out, 1, &scale, out, 1, length)
+                        }
+                    }
+                    initialized = count
+                }
+            }
+            var mono = [Float](repeating: 0, count: count)
+            let src = i16Data[0]
+            for i in 0..<count {
+                var sum: Float = 0
+                let base = i * channels
+                for c in 0..<channels { sum += Float(src[base + c]) }
+                mono[i] = sum * scale
             }
             return mono
         }
 
         if !isBigEndian, let i32Data = input.int32ChannelData {
+            var scale = (1.0 / 2_147_483_648.0) / Double(channels)
+            let length = vDSP_Length(count)
+            if !interleaved || channels <= 2 {
+                let stride = vDSP_Stride(interleaved ? channels : 1)
+                func src(_ c: Int) -> UnsafePointer<Int32> {
+                    interleaved ? UnsafePointer(i32Data[0]).advanced(by: c) : UnsafePointer(i32Data[c])
+                }
+                if scratchDoubleA.count < count { scratchDoubleA = [Double](repeating: 0, count: count) }
+                if channels > 1 && scratchDoubleB.count < count { scratchDoubleB = [Double](repeating: 0, count: count) }
+                return [Float](unsafeUninitializedCapacity: count) { dst, initialized in
+                    guard let out = dst.baseAddress else { initialized = 0; return }
+                    scratchDoubleA.withUnsafeMutableBufferPointer { bufA in
+                        guard let ptrA = bufA.baseAddress else { return }
+                        vDSP_vflt32D(src(0), stride, ptrA, 1, length)
+                        if channels > 1 {
+                            scratchDoubleB.withUnsafeMutableBufferPointer { bufB in
+                                guard let ptrB = bufB.baseAddress else { return }
+                                for c in 1..<channels {
+                                    vDSP_vflt32D(src(c), stride, ptrB, 1, length)
+                                    vDSP_vaddD(ptrA, 1, ptrB, 1, ptrA, 1, length)
+                                }
+                            }
+                        }
+                        vDSP_vsmulD(ptrA, 1, &scale, ptrA, 1, length)
+                        vDSP_vdpsp(ptrA, 1, out, 1, length)
+                    }
+                    initialized = count
+                }
+            }
             var mono = [Float](repeating: 0, count: count)
-            let scale = (1.0 / 2_147_483_648.0) / Float(channels)
-            if interleaved {
-                let src = i32Data[0]
-                for i in 0..<count {
-                    var sum: Double = 0
-                    let base = i * channels
-                    for c in 0..<channels { sum += Double(src[base + c]) }
-                    mono[i] = Float(sum * Double(scale))
-                }
-            } else {
-                for i in 0..<count {
-                    var sum: Double = 0
-                    for c in 0..<channels { sum += Double(i32Data[c][i]) }
-                    mono[i] = Float(sum * Double(scale))
-                }
+            let src = i32Data[0]
+            for i in 0..<count {
+                var sum: Double = 0
+                let base = i * channels
+                for c in 0..<channels { sum += Double(src[base + c]) }
+                mono[i] = Float(sum * scale)
             }
             return mono
         }
@@ -431,9 +516,8 @@ final class LivePCMConverter {
         func source(_ index: Int) -> UnsafeMutablePointer<Float> {
             interleaved ? first.advanced(by: index) : channelsData[index]
         }
-        var mono = [Float](repeating: 0, count: frames)
-        mono.withUnsafeMutableBufferPointer { buffer in
-            guard let dst = buffer.baseAddress else { return }
+        return [Float](unsafeUninitializedCapacity: frames) { buffer, initialized in
+            guard let dst = buffer.baseAddress else { initialized = 0; return }
             if channels == 2 {
                 vDSP_vasm(first, stride, source(1), stride, &weight, dst, 1, length)
             } else {
@@ -443,8 +527,8 @@ final class LivePCMConverter {
                 }
                 vDSP_vsmul(dst, 1, &weight, dst, 1, length)
             }
+            initialized = frames
         }
-        return mono
     }
 }
 
@@ -467,7 +551,7 @@ private final class PolyphaseResampler {
     private let stepNum: Int64
     private let phases: Int64
     private let tapCount: Int
-    private let phaseKernels: [[Float]]
+    private let flatKernels: [Float]
 
     private var buffer: [Float] = []
     private var bufferHead = 0
@@ -499,36 +583,34 @@ private final class PolyphaseResampler {
             if pCount <= 1024 {
                 self.stepNum = sNum
                 self.phases = pCount
-                var tables: [[Float]] = []
-                tables.reserveCapacity(Int(pCount))
+                var flat = [Float](repeating: 0, count: Int(pCount) * width)
                 let cut = self.cutoffRatio
                 let rad = self.kernelRadius
                 for p in 0..<Int(pCount) {
                     let frac = Double(p) / Double(pCount)
-                    var kernel = [Float](repeating: 0, count: width)
+                    let base = p * width
                     var wsum = 0.0
                     for t in 0..<width {
                         let offset = t - rInt
                         let d = Double(offset) - frac
                         if abs(d) < rad {
                             let w = Self.sinc(d * cut) * Self.blackman(d / rad)
-                            kernel[t] = Float(w)
+                            flat[base + t] = Float(w)
                             wsum += w
                         }
                     }
                     if wsum > 0 {
                         let inv = Float(1.0 / wsum)
-                        for t in 0..<width { kernel[t] *= inv }
+                        for t in 0..<width { flat[base + t] *= inv }
                     }
-                    tables.append(kernel)
                 }
-                self.phaseKernels = tables
+                self.flatKernels = flat
                 return
             }
         }
         self.stepNum = 0
         self.phases = 0
-        self.phaseKernels = []
+        self.flatKernels = []
     }
 
     private static func gcd(_ a: Int64, _ b: Int64) -> Int64 {
@@ -600,69 +682,159 @@ private final class PolyphaseResampler {
     private func emit(through lastK: Int64) -> (samples: [Float], time: Double) {
         let startK = nextOutputIndex
         let count = Int(lastK - startK + 1)
-        var out = [Float](repeating: 0, count: count)
         let lastInput = totalInputFrames - 1
         let rInt = Int64(radiusInt)
         let indexOffset = Int64(bufferHead) - bufferBaseIndex
 
+        let out: [Float]
         if phases > 0 {
             let sNum = stepNum
             let pCount = phases
             let width = tapCount
-            buffer.withUnsafeBufferPointer { bufPtr in
-                let buf = bufPtr.baseAddress!
-                for idx in 0..<count {
-                    let k = startK + Int64(idx)
-                    let prod = k * sNum
-                    let cInt = prod / pCount
-                    let p = Int(prod % pCount)
-                    let startIn = cInt - rInt
-                    let endIn = startIn + Int64(width - 1)
-                    if startIn >= 0 && endIn <= lastInput {
-                        let bOff = Int(startIn + indexOffset)
-                        var sum: Float = 0
-                        phaseKernels[p].withUnsafeBufferPointer { kPtr in
-                            vDSP_dotpr(buf.advanced(by: bOff), 1, kPtr.baseAddress!, 1, &sum, vDSP_Length(width))
+            out = [Float](unsafeUninitializedCapacity: count) { outBuf, initialized in
+                guard let dst = outBuf.baseAddress else { initialized = 0; return }
+                buffer.withUnsafeBufferPointer { bufPtr in
+                    let buf = bufPtr.baseAddress!
+                    flatKernels.withUnsafeBufferPointer { kAllPtr in
+                        let kAll = kAllPtr.baseAddress!
+
+                        @inline(__always)
+                        func boundarySample(startIn: Int64, kBase: UnsafePointer<Float>) -> Float {
+                            var sum = 0.0
+                            var wsum = 0.0
+                            for t in 0..<width {
+                                let j = startIn + Int64(t)
+                                if j < 0 || j > lastInput { continue }
+                                let s = buf[Int(j + indexOffset)]
+                                if !s.isFinite { return .nan }
+                                let w = Double(kBase[t])
+                                sum += Double(s) * w
+                                wsum += w
+                            }
+                            return wsum > 0 ? Float(sum / wsum) : 0
                         }
-                        out[idx] = sum
-                    } else {
-                        var sum = 0.0
-                        var wsum = 0.0
-                        let kernel = phaseKernels[p]
-                        for t in 0..<width {
-                            let j = startIn + Int64(t)
-                            if j < 0 || j > lastInput { continue }
-                            let s = buf[Int(j + indexOffset)]
-                            if !s.isFinite { sum = .nan; break }
-                            let w = Double(kernel[t])
-                            sum += Double(s) * w
-                            wsum += w
+
+                        @inline(__always)
+                        func dotProductNEON(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, count n: Int) -> Float {
+                            var acc0 = SIMD4<Float>.zero
+                            var acc1 = SIMD4<Float>.zero
+                            var acc2 = SIMD4<Float>.zero
+                            var acc3 = SIMD4<Float>.zero
+                            var i = 0
+                            let vecEnd16 = n & ~15
+                            let aRaw = UnsafeRawPointer(a)
+                            let bRaw = UnsafeRawPointer(b)
+                            while i < vecEnd16 {
+                                let off0 = i &* 4
+                                acc0.addProduct(
+                                    aRaw.loadUnaligned(fromByteOffset: off0, as: SIMD4<Float>.self),
+                                    bRaw.loadUnaligned(fromByteOffset: off0, as: SIMD4<Float>.self)
+                                )
+                                acc1.addProduct(
+                                    aRaw.loadUnaligned(fromByteOffset: off0 &+ 16, as: SIMD4<Float>.self),
+                                    bRaw.loadUnaligned(fromByteOffset: off0 &+ 16, as: SIMD4<Float>.self)
+                                )
+                                acc2.addProduct(
+                                    aRaw.loadUnaligned(fromByteOffset: off0 &+ 32, as: SIMD4<Float>.self),
+                                    bRaw.loadUnaligned(fromByteOffset: off0 &+ 32, as: SIMD4<Float>.self)
+                                )
+                                acc3.addProduct(
+                                    aRaw.loadUnaligned(fromByteOffset: off0 &+ 48, as: SIMD4<Float>.self),
+                                    bRaw.loadUnaligned(fromByteOffset: off0 &+ 48, as: SIMD4<Float>.self)
+                                )
+                                i &+= 16
+                            }
+                            let vecEnd4 = n & ~3
+                            while i < vecEnd4 {
+                                let off = i &* 4
+                                acc0.addProduct(
+                                    aRaw.loadUnaligned(fromByteOffset: off, as: SIMD4<Float>.self),
+                                    bRaw.loadUnaligned(fromByteOffset: off, as: SIMD4<Float>.self)
+                                )
+                                i &+= 4
+                            }
+                            let sum4 = (acc0 + acc1) + (acc2 + acc3)
+                            var total = (sum4[0] + sum4[1]) + (sum4[2] + sum4[3])
+                            while i < n {
+                                total += a[i] * b[i]
+                                i &+= 1
+                            }
+                            return total
                         }
-                        out[idx] = sum.isNaN ? .nan : (wsum > 0 ? Float(sum / wsum) : 0)
+
+                        if pCount == 1 {
+                            let loK = max(startK, (rInt + sNum - 1) / sNum)
+                            let maxIn = lastInput - Int64(width - 1) + rInt
+                            let hiK = maxIn < 0 ? -1 : min(lastK, maxIn / sNum)
+                            if loK <= hiK {
+                                let prefixEnd = Int(loK - startK)
+                                for idx in 0..<prefixEnd {
+                                    let startIn = (startK + Int64(idx)) * sNum - rInt
+                                    dst[idx] = boundarySample(startIn: startIn, kBase: kAll)
+                                }
+                                let suffixStart = Int(hiK - startK + 1)
+                                let step = Int(sNum)
+                                var bOff = Int(loK * sNum - rInt + indexOffset)
+                                for idx in prefixEnd..<suffixStart {
+                                    dst[idx] = dotProductNEON(buf.advanced(by: bOff), kAll, count: width)
+                                    bOff &+= step
+                                }
+                                for idx in suffixStart..<count {
+                                    let startIn = (startK + Int64(idx)) * sNum - rInt
+                                    dst[idx] = boundarySample(startIn: startIn, kBase: kAll)
+                                }
+                            } else {
+                                for idx in 0..<count {
+                                    let startIn = (startK + Int64(idx)) * sNum - rInt
+                                    dst[idx] = boundarySample(startIn: startIn, kBase: kAll)
+                                }
+                            }
+                        } else {
+                            for idx in 0..<count {
+                                let k = startK + Int64(idx)
+                                let prod = k * sNum
+                                let cInt = prod / pCount
+                                let p = Int(prod % pCount)
+                                let startIn = cInt - rInt
+                                let endIn = startIn + Int64(width - 1)
+                                let kBase = kAll.advanced(by: p * width)
+                                if startIn >= 0 && endIn <= lastInput {
+                                    let bOff = Int(startIn + indexOffset)
+                                    dst[idx] = dotProductNEON(buf.advanced(by: bOff), kBase, count: width)
+                                } else {
+                                    dst[idx] = boundarySample(startIn: startIn, kBase: kBase)
+                                }
+                            }
+                        }
                     }
                 }
+                initialized = count
             }
         } else {
             let rad = kernelRadius
             let cut = cutoffRatio
-            for idx in 0..<count {
-                let k = startK + Int64(idx)
-                let center = Double(k) * ratio
-                let cInt = Int64(center.rounded(.down))
-                let lo = max(Int64(0), cInt - rInt)
-                let hi = min(lastInput, cInt + rInt + 1)
-                var sum = 0.0
-                var wsum = 0.0
-                for j in lo...hi {
-                    let d = Double(j) - center
-                    if abs(d) >= rad { continue }
-                    let s = buffer[Int(j + indexOffset)]
-                    if !s.isFinite { sum = .nan; break }
-                    let w = Self.sinc(d * cut) * Self.blackman(d / rad)
-                    sum += Double(s) * w
-                    wsum += w
+            out = [Float](unsafeUninitializedCapacity: count) { outBuf, initialized in
+                guard let dst = outBuf.baseAddress else { initialized = 0; return }
+                for idx in 0..<count {
+                    let k = startK + Int64(idx)
+                    let center = Double(k) * ratio
+                    let cInt = Int64(center.rounded(.down))
+                    let lo = max(Int64(0), cInt - rInt)
+                    let hi = min(lastInput, cInt + rInt + 1)
+                    var sum = 0.0
+                    var wsum = 0.0
+                    for j in lo...hi {
+                        let d = Double(j) - center
+                        if abs(d) >= rad { continue }
+                        let s = buffer[Int(j + indexOffset)]
+                        if !s.isFinite { sum = .nan; break }
+                        let w = Self.sinc(d * cut) * Self.blackman(d / rad)
+                        sum += Double(s) * w
+                        wsum += w
+                    }
+                    dst[idx] = sum.isNaN ? .nan : (wsum > 0 ? Float(sum / wsum) : 0)
                 }
-                out[idx] = sum.isNaN ? .nan : (wsum > 0 ? Float(sum / wsum) : 0)
+                initialized = count
             }
         }
 
