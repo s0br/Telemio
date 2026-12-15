@@ -270,5 +270,13 @@ final class BackendOptimizationTests: XCTestCase {
         let cache = SalesIntelligence.LineCache()
         let cached = SalesIntelligence.analyzeCached(socLines, sellers: ["Seller"], buyers: ["Buyer"], through: 7.0, cache: cache)
         XCTAssertEqual(cached, cues)
+
+        // Regression test: amount-only budget statements still emit "Buyer stated a budget" milestone
+        for phrase in ["We have $5000 available.", "We allocated $5000 to spend."] {
+            let bLines = [TranscriptLine(start: 1, end: 3, speaker: "Buyer", text: phrase)]
+            let snap = MeetingCoach.snapshot(lines: bLines, at: 4.0, goal: "Qualify budget", mySpeaker: "Seller", sellers: ["Seller"], buyers: ["Buyer"])
+            XCTAssertTrue(snap.milestones.contains(where: { $0.label == "Buyer stated a budget" }), "Missing budget milestone for: \(phrase)")
+        }
+        XCTAssertEqual(SalesAction.correctedDate("Make   that Friday", replacing: "Thursday"), "Friday")
     }
 }

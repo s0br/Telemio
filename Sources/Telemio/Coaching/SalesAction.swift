@@ -213,11 +213,13 @@ struct SalesAction {
     }
 
     static func correctedDate(_ input: String, replacing prior: String) -> String? {
-        guard containsLowerASCII(input, needle: "make that") else { return nil }
-        if let change = groups(correction, in: input) { return change[1] }
+        guard input.utf8.count <= 2048 else { return nil }
+        let clean = cleanWhitespace(input)
+        guard containsLowerASCII(clean, needle: "make that") else { return nil }
+        if let change = groupsClean(correction, in: clean) { return change[1] }
         // Borrow only a day from this very action. A bare number cannot
         // introduce a date, inherit an AM/PM designator or invent a zone.
-        guard let change = groups(clockCorrection, in: input), let original = groups(timedDay, in: prior) else { return nil }
+        guard let change = groupsClean(clockCorrection, in: clean), let original = groups(timedDay, in: prior) else { return nil }
         return "\(original[1]) \(original[2]) \(change[1])"
     }
 

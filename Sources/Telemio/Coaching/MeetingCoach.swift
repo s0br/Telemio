@@ -384,7 +384,9 @@ enum MeetingCoach {
 
     @inline(__always)
     private static func matchesBudget(_ t: String, range: NSRange) -> Bool {
-        guard hasSubstring(t, "budget") || hasSubstring(t, "funding") else { return false }
+        guard hasSubstring(t, "budget") || hasSubstring(t, "funding") ||
+                hasSubstring(t, "available") || hasSubstring(t, "allocated") ||
+                hasSubstring(t, "to spend") else { return false }
         return budget.matches(t, range: range)
     }
 
