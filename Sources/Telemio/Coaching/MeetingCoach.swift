@@ -14,10 +14,20 @@ enum MeetingCoach {
         let clients = buyers.map { Set($0.compactMap(speakerID)).subtracting(team) }
 
         // A subtitle is indivisible. Do not attribute any of its text before its end.
-        let confirmed = lines.filter {
-            $0.start.isFinite && $0.start >= 0 && $0.end.isFinite && $0.end > $0.start &&
-            $0.end <= time && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }.sorted { $0.end == $1.end ? $0.start < $1.start : $0.end < $1.end }
+        var confirmed: [TranscriptLine] = []
+        confirmed.reserveCapacity(lines.count)
+        var isSorted = true
+        var prevEnd = -Double.infinity
+        var prevStart = -Double.infinity
+        for l in lines where l.start.isFinite && l.start >= 0 && l.end.isFinite && l.end > l.start &&
+            l.end <= time && hasNonWhitespace(l.text) {
+            if l.end < prevEnd || (l.end == prevEnd && l.start < prevStart) { isSorted = false }
+            prevEnd = l.end; prevStart = l.start
+            confirmed.append(l)
+        }
+        if !isSorted {
+            confirmed.sort { $0.end == $1.end ? $0.start < $1.start : $0.end < $1.end }
+        }
 
         var result = CoachSnapshot()
         guard !confirmed.isEmpty else { return result }
@@ -30,8 +40,18 @@ enum MeetingCoach {
         var durations: [String: Double] = [:]
         var skipped = false
         var progress = Progress()
+        var speakerCache: [String: String?] = [:]
+        let isStandardGoal = goals.contains(goal)
         for line in confirmed {
-            guard let who = speakerID(line.speaker), team.contains(who) || clients?.contains(who) != false else {
+            let resolvedWho: String?
+            if let cached = speakerCache[line.speaker] {
+                resolvedWho = cached
+            } else {
+                let computed = speakerID(line.speaker)
+                speakerCache[line.speaker] = computed
+                resolvedWho = computed
+            }
+            guard let who = resolvedWho, team.contains(who) || clients?.contains(who) != false else {
                 skipped = true
                 progress.pending = nil
                 progress.canAmend = false
@@ -39,19 +59,30 @@ enum MeetingCoach {
             }
             durations[who, default: 0] += line.end - line.start
             let seller = team.contains(who)
-            let signal = progress.observe(line, seller: seller)
+            let clean = SalesAction.cleanWhitespace(line.text)
+            let norm = lowercaseClean(clean)
+            let normRange = NSRange(location: 0, length: (norm as NSString).length)
+            let signal = progress.observe(line, who: who, seller: seller, clean: clean, text: norm, range: normRange)
             if let signal { progress.record(signal) }
-            if let item = progress.commitment, signal != nil, item.evidence.last == SalesAnchor(line) {
+            var cachedAnchor: SalesAnchor?
+            @inline(__always)
+            func anchor() -> SalesAnchor {
+                if let a = cachedAnchor { return a }
+                let a = SalesAnchor(line)
+                cachedAnchor = a
+                return a
+            }
+            if let item = progress.commitment, signal != nil, item.evidence.last == anchor() {
                 progress.ledger.record(item, buyer: seller ? progress.responsibleSpeaker : who,
                                        seller: seller ? who : progress.sellerOffer?.speaker)
             } else if case .acceptance(let offer, _) = progress.pending?.reply {
                 progress.ledger.record(offer, buyer: nil, seller: who)
             }
-            if let criterion, !goals.contains(goal), criterion.matches(line, seller: seller, accepted: signal == .action || signal == .dated) {
-                result.criterionEvidence.append(SalesAnchor(line))
+            if let criterion, !isStandardGoal, criterion.matches(line, seller: seller, accepted: signal == .action || signal == .dated) {
+                result.criterionEvidence.append(anchor())
             }
             guard let signal else { continue }
-            let turn = SalesAnchor(line)
+            let turn = anchor()
             func mark(_ value: Signal) -> Milestone {
                 Milestone(time: line.end, label: value.rawValue,
                           evidence: "\(line.speaker): “\(line.text)”", level: value.level, turn: turn)
@@ -59,7 +90,7 @@ enum MeetingCoach {
             result.milestones.append(mark(signal))
             // One turn may state both. A blocker, question or hypothetical
             // takes precedence and cannot be promoted by this secondary rule.
-            if signal == .need, interest(normalize(line.text)) {
+            if signal == .need, matchesInterest(norm, range: normRange) {
                 result.milestones.append(mark(.interest))
             }
         }
@@ -137,35 +168,267 @@ enum MeetingCoach {
         }
     }
 
+    @inline(__always)
+    private static func hasNonWhitespace(_ s: String) -> Bool {
+        if s.isEmpty { return false }
+        if s.utf8.allSatisfy({ $0 < 0x80 }) {
+            for b in s.utf8 {
+                if !(b == 0x20 || (b >= 0x09 && b <= 0x0D)) { return true }
+            }
+            return false
+        }
+        return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @inline(__always)
+    private static func lowercaseClean(_ clean: String) -> String {
+        if clean.utf8.allSatisfy({ $0 < 0x80 }) {
+            var hasUpper = false
+            for b in clean.utf8 {
+                if b >= 65 && b <= 90 { hasUpper = true; break }
+            }
+            if !hasUpper { return clean }
+            var out = [UInt8]()
+            out.reserveCapacity(clean.utf8.count)
+            for b in clean.utf8 {
+                out.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        return clean.lowercased()
+    }
+
     private static func speakerID(_ id: String) -> String? {
         let name = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["", "speaker", "unknown", "unknown speaker", "unidentified", "observer", "unassigned"].contains(name) ? nil : name
+        switch name {
+        case "", "speaker", "unknown", "unknown speaker", "unidentified", "observer", "unassigned": return nil
+        default: return name
+        }
     }
 
     private static func normalize(_ text: String) -> String {
-        text.lowercased().replacingOccurrences(of: "’", with: "'")
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        lowercaseClean(SalesAction.cleanWhitespace(text))
     }
 
-    private static func classify(_ text: String) -> Signal? {
-        // Conservative precedence for mixed or conditional statements.
-        if resolved(text) { return nil }
-        if text.contains("?") || questionStart(text) {
-            // A question about cancellation, approval or funding is not a decision.
-            if uncertain(text) { return nil }
-            if pilotRequest(text) { return .pilot }
-            return pricingQuestion(text) ? .pricing : nil
+    @inline(__always)
+    private static func hasSubstring(_ s: String, _ needle: StaticString) -> Bool {
+        let nCount = needle.utf8CodeUnitCount
+        let hCount = s.utf8.count
+        guard hCount >= nCount else { return false }
+        let nPtr = needle.utf8Start
+        return s.utf8.withContiguousStorageIfAvailable { hBuf -> Bool in
+            let first = nPtr[0]
+            let limit = hCount - nCount
+            var i = 0
+            while i <= limit {
+                if hBuf[i] == first {
+                    var j = 1
+                    while j < nCount && hBuf[i &+ j] == nPtr[j] { j &+= 1 }
+                    if j == nCount { return true }
+                }
+                i &+= 1
+            }
+            return false
+        } ?? s.contains(needle.description)
+    }
+
+    private static let questionStartWords: Set<Substring> = [
+        "can", "could", "should", "would", "will", "did", "is", "are", "do", "does",
+        "what", "why", "how", "when", "where", "who"
+    ]
+
+    private static let uncertainSingleWords: Set<Substring> = [
+        "no", "not", "never", "nobody", "cannot", "without", "if", "unless",
+        "maybe", "perhaps", "might", "possibly", "hypothetically", "assuming",
+        "provided", "pending", "uncertain", "doubt", "depends", "probably",
+        "tentative", "unsure"
+    ]
+
+    /// Pure-Swift exact equivalent of `questionStart` regex `^(?:can|could|...)\b` (avoids ICU regex on every buyer turn).
+    @inline(__always)
+    private static func matchesQuestionStart(_ t: String) -> Bool {
+        if !t.utf8.allSatisfy({ $0 < 0x80 }) { return questionStart(t) }
+        var end = t.startIndex
+        while end < t.endIndex {
+            let u = t.utf8[end]
+            let isWord = (u >= 97 && u <= 122) || (u >= 48 && u <= 57) || u == 95
+            if !isWord { break }
+            end = t.index(after: end)
         }
-        if withdrawn(text) { return .withdrawn }
-        if budgetBlock(text) { return .budgetBlock }
-        if concern(text) { return .blocker }
-        if uncertain(text) { return nil }
-        if pilotRequest(text) { return .pilot }
-        if pricingQuestion(text) { return .pricing }
-        if decision(text) { return .decision }
-        if budget(text) { return .budget }
-        if need(text) { return .need }
-        if interest(text) { return .interest }
+        guard end > t.startIndex else { return false }
+        return questionStartWords.contains(t[t.startIndex..<end])
+    }
+
+    /// Pure-Swift exact equivalent of `uncertain` regex (zero ICU backtracking on `\w+n't`).
+    @inline(__always)
+    private static func matchesUncertain(_ t: String, range: NSRange) -> Bool {
+        if !t.utf8.allSatisfy({ $0 < 0x80 }) { return uncertain.matches(t, range: range) }
+        // Fast ASCII word tokenizer matching ICU `\b` word boundaries ([a-z0-9_]).
+        let utf8 = t.utf8
+        var i = utf8.startIndex
+        let end = utf8.endIndex
+        var prevWord: Substring = ""
+        var prevEndedBeforeSpace = false
+        while i < end {
+            // Skip non-word chars, tracking if gap is a single space (for exact 2-word phrases).
+            var gapCount = 0
+            var singleSpace = false
+            while i < end {
+                let u = utf8[i]
+                let isWord = (u >= 97 && u <= 122) || (u >= 48 && u <= 57) || u == 95
+                if isWord { break }
+                if gapCount == 0 && u == 0x20 { singleSpace = true } else { singleSpace = false }
+                gapCount &+= 1
+                i = utf8.index(after: i)
+            }
+            if i == end { break }
+            let wStart = i
+            while i < end {
+                let u = utf8[i]
+                let isWord = (u >= 97 && u <= 122) || (u >= 48 && u <= 57) || u == 95
+                if !isWord { break }
+                i = utf8.index(after: i)
+            }
+            let word = t[wStart..<i]
+            if uncertainSingleWords.contains(word) { return true }
+            // Check `\w+n't\b`: word ends with "n", followed immediately by "'t" and non-word/end.
+            if word.utf8.count >= 2 && word.utf8.last == 110 /* 'n' */ && i < end && utf8[i] == 39 /* '\'' */ {
+                let afterApos = utf8.index(after: i)
+                if afterApos < end && utf8[afterApos] == 116 /* 't' */ {
+                    let afterT = utf8.index(after: afterApos)
+                    if afterT == end {
+                        return true
+                    }
+                    let nextU = utf8[afterT]
+                    let nextIsWord = (nextU >= 97 && nextU <= 122) || (nextU >= 48 && nextU <= 57) || nextU == 95
+                    if !nextIsWord { return true }
+                }
+            }
+            if prevEndedBeforeSpace && singleSpace {
+                if (prevWord == "could" && word == "be") ||
+                    (prevWord == "waiting" && word == "on") ||
+                    (prevWord == "subject" && word == "to") ||
+                    (prevWord == "would" && word == "have") ||
+                    (prevWord == "you" && word == "said") ||
+                    (prevWord == "they" && word == "said") ||
+                    (prevWord == "for" && word == "example") {
+                    return true
+                }
+            }
+            prevWord = word
+            prevEndedBeforeSpace = true
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func matchesWithdrawn(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "not") || hasSubstring(t, "n't") || hasSubstring(t, "no ") ||
+                hasSubstring(t, "cancel") || hasSubstring(t, "pause") || hasSubstring(t, "postpone") ||
+                hasSubstring(t, "withdraw") || hasSubstring(t, "hold") || hasSubstring(t, "pass") ||
+                hasSubstring(t, "never") || hasSubstring(t, "scratch") || hasSubstring(t, "second") ||
+                hasSubstring(t, "back") || hasSubstring(t, "changed") || hasSubstring(t, "unable") else { return false }
+        return withdrawn.matches(t, range: range)
+    }
+    @inline(__always)
+    private static func matchesResolved(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "no ") || hasSubstring(t, "not") || hasSubstring(t, "n't") else { return false }
+        return resolved.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesBudgetBlock(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "budget") || hasSubstring(t, "funding") || hasSubstring(t, "afford") ||
+                hasSubstring(t, "expensive") || hasSubstring(t, "costly") || hasSubstring(t, "pricey") ||
+                hasSubstring(t, "too high") else { return false }
+        return budgetBlock.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesConcern(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "concern") || hasSubstring(t, "worried") || hasSubstring(t, "blocker") ||
+                hasSubstring(t, "dealbreaker") || hasSubstring(t, "approval") || hasSubstring(t, "review") ||
+                hasSubstring(t, "sign") || hasSubstring(t, "work for us") || hasSubstring(t, "legal") ||
+                hasSubstring(t, "security") || hasSubstring(t, "procurement") || hasSubstring(t, "board") ||
+                hasSubstring(t, "finance") || hasSubstring(t, "management") else { return false }
+        return concern.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesDependency(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "as long as") || hasSubstring(t, "subject to") ||
+                hasSubstring(t, "after") || hasSubstring(t, "once") || hasSubstring(t, "upon") else { return false }
+        return dependency.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesPilotRequest(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "pilot") || hasSubstring(t, "trial") ||
+                hasSubstring(t, "proof of concept") || hasSubstring(t, "poc") else { return false }
+        return pilotRequest.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesPricingQuestion(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "how much") || hasSubstring(t, "price") || hasSubstring(t, "pricing") ||
+                hasSubstring(t, "cost") || hasSubstring(t, "quote") || hasSubstring(t, "fees") else { return false }
+        return pricingQuestion.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesDecision(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "decided") || hasSubstring(t, "approve") || hasSubstring(t, "accept") ||
+                hasSubstring(t, "agree") || hasSubstring(t, "will ") || hasSubstring(t, "let's ") else { return false }
+        return decision.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesBudget(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "budget") || hasSubstring(t, "funding") else { return false }
+        return budget.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesNeed(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "need") || hasSubstring(t, "require") || hasSubstring(t, "struggl") ||
+                hasSubstring(t, "problem") || hasSubstring(t, "looking for") ||
+                hasSubstring(t, "challenge") || hasSubstring(t, "priority") || hasSubstring(t, "goal") else { return false }
+        return need.matches(t, range: range)
+    }
+
+    @inline(__always)
+    private static func matchesInterest(_ t: String, range: NSRange) -> Bool {
+        guard hasSubstring(t, "interest") || hasSubstring(t, "curious") ||
+                hasSubstring(t, "want ") || hasSubstring(t, "like ") else { return false }
+        return interest.matches(t, range: range)
+    }
+
+    private static func classify(_ text: String, range: NSRange, hasQuestionMark: Bool, isUncertain: inout Bool?) -> Signal? {
+        @inline(__always)
+        func checkUncertain() -> Bool {
+            if let u = isUncertain { return u }
+            let u = matchesUncertain(text, range: range)
+            isUncertain = u
+            return u
+        }
+        // Conservative precedence for mixed or conditional statements.
+        if matchesResolved(text, range: range) { return nil }
+        if hasQuestionMark || matchesQuestionStart(text) {
+            // A question about cancellation, approval or funding is not a decision.
+            if checkUncertain() { return nil }
+            if matchesPilotRequest(text, range: range) { return .pilot }
+            return matchesPricingQuestion(text, range: range) ? .pricing : nil
+        }
+        if matchesWithdrawn(text, range: range) { return .withdrawn }
+        if matchesBudgetBlock(text, range: range) { return .budgetBlock }
+        if matchesConcern(text, range: range) { return .blocker }
+        if checkUncertain() { return nil }
+        if matchesPilotRequest(text, range: range) { return .pilot }
+        if matchesPricingQuestion(text, range: range) { return .pricing }
+        if matchesDecision(text, range: range) { return .decision }
+        if matchesBudget(text, range: range) { return .budget }
+        if matchesNeed(text, range: range) { return .need }
+        if matchesInterest(text, range: range) { return .interest }
         return nil
     }
 
@@ -199,9 +462,8 @@ enum MeetingCoach {
 
         /// Restrict a short correction to the owner of the immediately preceding action.
         /// Changing a shared date reopens the proposal until the other side agrees.
-        mutating func amend(_ line: TranscriptLine, seller: Bool) -> Signal? {
-            guard var current = commitment, current.stage == .accepted,
-                  let who = speakerID(line.speaker) else { return nil }
+        mutating func amend(_ line: TranscriptLine, who: String, seller: Bool) -> Signal? {
+            guard var current = commitment, current.stage == .accepted else { return nil }
             let joint = sellerOffer?.action.actor == .joint
             if seller {
                 guard let offer = sellerOffer, who == offer.speaker, offer.action.actor != .buyer else { return nil }
@@ -221,8 +483,8 @@ enum MeetingCoach {
             return joint ? (seller ? .offer : .proposal) : .dated
         }
 
-        mutating func observe(_ line: TranscriptLine, seller: Bool) -> Signal? {
-            let text = normalize(line.text)
+        mutating func observe(_ line: TranscriptLine, who: String, seller: Bool,
+                              clean: String, text: String, range: NSRange) -> Signal? {
             simultaneous = false
             // A reply must be adjacent and close to its prompt. Overlapping
             // speech cannot prove a listener heard a complete proposal.
@@ -232,7 +494,7 @@ enum MeetingCoach {
                 (0...30).contains(line.start - $0.end)
             } == true
             canAmend = false
-            if let retraction = SalesAction.retractedAction(line.text), let who = speakerID(line.speaker) {
+            if let retraction = SalesAction.retractedActionClean(clean) {
                 guard var prior = ledger.withdrawal(retraction, who: who, seller: seller),
                       let last = prior.evidence.last, last.end <= line.start else { return nil }
                 prior.stage = .declined
@@ -246,27 +508,28 @@ enum MeetingCoach {
                 sellerOffer = nil
                 return seller ? .sellerWithdrawal : .withdrawn
             }
-            if adjacent, let change = amend(line, seller: seller) { return change }
+            if adjacent, let change = amend(line, who: who, seller: seller) { return change }
+            let hasQ = text.contains("?")
             if seller {
                 if case .sellerConfirmation(var current) = reply,
-                   sellerOffer?.speaker == speakerID(line.speaker), accepts(text) {
+                   sellerOffer?.speaker == who, accepts.matches(text, range: range) {
                     current.stage = .accepted
                     current.evidence.append(SalesAnchor(line))
                     commitment = current
                     return .dated
                 }
-                if adjacent, askDate(text), var current = commitment, current.deadline.isEmpty,
+                if adjacent, askDate.matches(text, range: range), var current = commitment, current.deadline.isEmpty,
                    current.stage == .accepted, let responsibleSpeaker,
                    sellerOffer == nil || sellerOffer?.action.actor == .buyer {
                     current.evidence.append(SalesAnchor(line))
                     pending = (line.end, .deadline(current, responsibleSpeaker))
                     return nil
                 }
-                if let question = text.firstIndex(of: "?"), question != text.index(before: text.endIndex) {
+                if hasQ, let question = text.firstIndex(of: "?"), question != text.index(before: text.endIndex) {
                     return nil
                 }
-                guard !uncertain(text), !dependency(text), let offer = SalesAction.parse(line.text),
-                      let who = speakerID(line.speaker) else { return nil }
+                guard !matchesUncertain(text, range: range), !matchesDependency(text, range: range),
+                      let offer = SalesAction.parseClean(clean) else { return nil }
                 sellerOffer = (who, offer)
                 let candidate = offer.candidate(from: line, seller: true)
                 pending = (line.end, .acceptance(candidate, offer))
@@ -278,9 +541,19 @@ enum MeetingCoach {
                 return .offer
             }
 
-            let signal = classify(text)
-            if dependency(text), !text.contains("?"), signal != .withdrawn, signal != .budgetBlock,
-               let action = SalesAction.parse(line.text), !action.proposal {
+            var cachedUncertain: Bool? = nil
+            @inline(__always)
+            func checkUncertain() -> Bool {
+                if let u = cachedUncertain { return u }
+                let u = matchesUncertain(text, range: range)
+                cachedUncertain = u
+                return u
+            }
+
+            let signal = classify(text, range: range, hasQuestionMark: hasQ, isUncertain: &cachedUncertain)
+            let isDependent = matchesDependency(text, range: range)
+            if isDependent, !hasQ, signal != .withdrawn, signal != .budgetBlock,
+               let action = SalesAction.parseClean(clean), !action.proposal {
                 var candidate = action.candidate(from: line, seller: false)
                 candidate.stage = .conditional
                 commitment = candidate
@@ -290,18 +563,18 @@ enum MeetingCoach {
                 sellerOffer = nil
                 return .conditional
             }
-            if let responsibleSpeaker, speakerID(line.speaker) != responsibleSpeaker,
+            if let responsibleSpeaker, who != responsibleSpeaker,
                reply == nil, (signal == .withdrawn || signal == .blocker || signal == .budgetBlock ||
-                              (adjacent && (reject(text) || qualify(text)))) {
+                              (adjacent && (reject.matches(text, range: range) || qualify.matches(text, range: range)))) {
                 conflict = true
                 ledger.dispute(commitment, at: SalesAnchor(line))
                 commitment = ledger.current(commitment)
                 return nil
             }
             if signal == .withdrawn || signal == .blocker || signal == .budgetBlock ||
-                (!text.contains("?") && (reject(text) || qualify(text) || dependency(text)) &&
-                 (reply != nil || adjacent)) {
-                let declined = signal == .withdrawn || reject(text)
+                (!hasQ && (reply != nil || adjacent) &&
+                 (reject.matches(text, range: range) || qualify.matches(text, range: range) || isDependent)) {
+                let declined = signal == .withdrawn || reject.matches(text, range: range)
                 var current = commitment ?? SalesCommitment()
                 if case .acceptance(let candidate, let offer) = reply {
                     current = candidate
@@ -315,11 +588,11 @@ enum MeetingCoach {
                 responsibleSpeaker = nil
                 return declined ? .withdrawn : (signal ?? .conditional)
             }
-            if dependency(text) { return nil }
+            if isDependent { return nil }
             if signal == .pilot {
                 // Requesting a trial doesn't establish a responsible person.
                 commitment = SalesCommitment(stage: .proposed, action: "Start pilot",
-                                             deadline: SalesAction.parse(line.text)?.deadline ?? "",
+                                             deadline: SalesAction.parseClean(clean)?.deadline ?? "",
                                              evidence: [SalesAnchor(line)])
                 pilotCommitment = commitment
                 responsibleSpeaker = nil
@@ -327,50 +600,50 @@ enum MeetingCoach {
                 return .pilot
             }
             if case .acceptance(var candidate, let offer) = reply,
-               let date = SalesAction.replyDate(line.text), !uncertain(text) {
+               let date = SalesAction.replyDate(clean), !checkUncertain() {
                 // A changed date is a counterproposal. It still needs agreement.
-                let confirmed = !text.contains("?") && normalize(date) == normalize(candidate.deadline)
-                    && (text.hasPrefix("yes") || text.contains("works"))
+                let confirmed = !hasQ && normalize(date) == normalize(candidate.deadline)
+                    && (text.hasPrefix("yes") || hasSubstring(text, "works"))
                 candidate.stage = confirmed ? .accepted : .proposed
                 candidate.deadline = date
                 if offer.actor == .buyer, confirmed { candidate.owner = line.speaker }
                 candidate.evidence.append(SalesAnchor(line))
                 commitment = candidate
                 pilotAction = offer.pilot
-                responsibleSpeaker = speakerID(line.speaker)
+                responsibleSpeaker = who
                 if !confirmed, offer.actor == .joint {
                     pending = (line.end, .sellerConfirmation(candidate))
                 }
                 return confirmed ? .dated : .proposal
             }
-            if text.contains("?"), !uncertain(text), let proposal = SalesAction.parse(line.text), proposal.proposal {
+            if hasQ, !checkUncertain(), let proposal = SalesAction.parseClean(clean), proposal.proposal {
                 commitment = proposal.candidate(from: line, seller: false)
                 pilotAction = proposal.pilot
                 responsibleSpeaker = nil
                 return .proposal
             }
-            guard !uncertain(text), !text.contains("?") else { return signal }
-            if case .deadline(var current, let who) = reply,
-               who == speakerID(line.speaker), let date = SalesAction.replyDate(line.text) {
+            guard !checkUncertain(), !hasQ else { return signal }
+            if case .deadline(var current, let targetWho) = reply,
+               targetWho == who, let date = SalesAction.replyDate(clean) {
                 current.deadline = date
                 current.evidence.append(SalesAnchor(line))
                 commitment = current
                 return .dated
             }
-            if case .acceptance(var candidate, let offer) = reply, accepts(text) {
+            if case .acceptance(var candidate, let offer) = reply, accepts.matches(text, range: range) {
                 candidate.stage = .accepted
                 if offer.actor == .buyer { candidate.owner = line.speaker }
                 candidate.evidence.append(SalesAnchor(line))
                 commitment = candidate
                 pilotAction = offer.pilot
-                responsibleSpeaker = speakerID(line.speaker)
+                responsibleSpeaker = who
                 return candidate.deadline.isEmpty ? .action : .dated
             }
-            let promises = SalesAction.concurrentPromises(line.text)
+            let promises = SalesAction.concurrentPromisesClean(clean)
             if promises.count > 1 {
                 simultaneous = true
                 sellerOffer = nil
-                responsibleSpeaker = speakerID(line.speaker)
+                responsibleSpeaker = who
                 for (index, action) in promises.enumerated() {
                     var candidate = action.candidate(from: line, seller: false)
                     candidate.segment = index == 0 ? nil : index
@@ -384,13 +657,31 @@ enum MeetingCoach {
                 }
                 return promises.last?.deadline.isEmpty == true ? .action : .dated
             }
-            let clauses = line.text.components(separatedBy: CharacterSet(charactersIn: ".!;"))
-            if let action = SalesAction.parse(line.text) ?? clauses.reversed().compactMap(SalesAction.parse).first {
+            var parsedAction = SalesAction.parseClean(clean)
+            if parsedAction == nil {
+                // Only split clauses if the cleaned text actually contains a clause separator.
+                var hasSep = false
+                for b in clean.utf8 {
+                    if b == 0x2E || b == 0x21 || b == 0x3B { hasSep = true; break }
+                }
+                if hasSep {
+                    let parts = clean.split(whereSeparator: { $0 == "." || $0 == "!" || $0 == ";" })
+                    if parts.count > 1 {
+                        for part in parts.reversed() {
+                            if let a = SalesAction.parse(String(part)) {
+                                parsedAction = a
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if let action = parsedAction {
                 let candidate = action.candidate(from: line, seller: false)
                 sellerOffer = nil
                 commitment = candidate
                 pilotAction = action.pilot
-                responsibleSpeaker = speakerID(line.speaker)
+                responsibleSpeaker = who
                 if action.proposal { return .proposal }
                 return candidate.deadline.isEmpty ? .action : .dated
             }
@@ -510,8 +801,12 @@ enum MeetingCoach {
             let body = alternatives.joined(separator: "|")
             expression = try! NSRegularExpression(pattern: #"\b(?:"# + body + #")\b"#)
         }
+        @inline(__always)
+        func matches(_ input: String, range: NSRange) -> Bool {
+            expression.firstMatch(in: input, range: range) != nil
+        }
         func callAsFunction(_ input: String) -> Bool {
-            expression.firstMatch(in: input, range: NSRange(input.startIndex..., in: input)) != nil
+            expression.firstMatch(in: input, range: NSRange(location: 0, length: (input as NSString).length)) != nil
         }
     }
 

@@ -1,5 +1,9 @@
 import AVFoundation
+import CoreImage
+import CoreVideo
 import Foundation
+import ImageIO
+import Vision
 
 /// A pin is scoped to an assigned tracking run, never a screen location.
 struct TrackPin: Equatable, Sendable {
@@ -72,6 +76,107 @@ enum PinnedAnalysis {
         let body = CGRect(x: face.midX - face.width*1.9, y: face.minY - face.height*0.25,
                           width: face.width*3.8, height: face.height*3.8).integral.intersection(bounds)
         return body.width >= face.width*2 && body.maxY >= face.maxY + face.height*0.6 ? body : nil
+    }
+
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    /// Direct NV12/BGRA torso-region posture measurement without software rendering
+    /// the full video frame. Uses a reusable IOSurface pixel buffer and the caller's
+    /// Vision request (with optional 1.55x ShoulderFraming retry on close-ups).
+    static func bodySample(from source: CVPixelBuffer, orientation: CGImagePropertyOrientation,
+                           face: FaceSample, frame: AnalysisFrame,
+                           context: CIContext,
+                           cropBuffer: inout CVPixelBuffer?,
+                           framedBuffer: inout CVPixelBuffer?,
+                           request: inout VNDetectHumanBodyPoseRequest,
+                           mayRetryWithoutPreference: inout Bool,
+                           requests: inout Int, failures: inout Int,
+                           lastVisionCode: inout Int?) -> PostureSample? {
+        guard FaceDetector.supportsSurfaces, face.quality >= 0.5 else { return nil }
+        let orientedSize = FaceDetector.orientedSize(of: source, orientation: orientation)
+        let imgW = Int(orientedSize.width), imgH = Int(orientedSize.height)
+        guard let region = torso(face.box, width: imgW, height: imgH) else { return nil }
+        let w = Int(region.width), h = Int(region.height)
+        guard w > 0, h > 0 else { return nil }
+
+        let buffer: CVPixelBuffer
+        if let existing = cropBuffer,
+           CVPixelBufferGetWidth(existing) == w,
+           CVPixelBufferGetHeight(existing) == h,
+           CVPixelBufferGetPixelFormatType(existing) == kCVPixelFormatType_32BGRA {
+            buffer = existing
+        } else {
+            var created: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA,
+                                      attrs as CFDictionary, &created) == kCVReturnSuccess,
+                  let created else { return nil }
+            cropBuffer = created
+            buffer = created
+        }
+
+        let ciSource = CIImage(cvPixelBuffer: source).oriented(orientation)
+        let ciRect = CGRect(x: region.minX, y: CGFloat(imgH) - region.maxY,
+                            width: region.width, height: region.height)
+        let croppedCI = ciSource.cropped(to: ciRect)
+            .transformed(by: CGAffineTransform(translationX: -ciRect.minX, y: -ciRect.minY))
+        context.render(croppedCI, to: buffer, bounds: CGRect(x: 0, y: 0, width: w, height: h),
+                       colorSpace: rgbColorSpace)
+
+        let scaled = face.box.applying(.init(scaleX: CGFloat(imgW), y: CGFloat(imgH)))
+            .offsetBy(dx: -region.minX, dy: -region.minY)
+            .applying(.init(scaleX: 1 / region.width, y: 1 / region.height))
+        let local = FaceSample(id: face.id, box: scaled, points: [], quality: face.quality,
+                               brow: nil, eye: nil, mouth: nil)
+
+        requests += 1
+        do {
+            do {
+                try VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request])
+            } catch {
+                guard mayRetryWithoutPreference else { throw error }
+                mayRetryWithoutPreference = false
+                request = VNDetectHumanBodyPoseRequest()
+                try VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request])
+            }
+        } catch {
+            failures += 1
+            let failure = error as NSError
+            if failure.domain == VNErrorDomain { lastVisionCode = failure.code }
+            return nil
+        }
+
+        let bodies = PostureDetector.extractBodies(from: request.results ?? [])
+        let associated = PostureDetector.associate(bodies, faces: [local], at: frame.time,
+                                                   size: CGSize(width: w, height: h))
+        var poses = SceneContext().assess(at: frame.time, faces: [local], poses: associated, masks: nil)
+        if poses.isEmpty, !Task.isCancelled, failures == 0,
+           !frame.faces.contains(where: { other in
+               guard other.id != face.id else { return false }
+               let box = other.box.applying(.init(scaleX: CGFloat(imgW), y: CGFloat(imgH)))
+               return region.contains(CGPoint(x: box.midX, y: box.midY))
+           }), let layout = ShoulderFraming(width: w, height: h) {
+            requests += 1
+            do {
+                if let retry = try layout.measure(cropCI: croppedCI, context: context,
+                                                  reusableBuffer: &framedBuffer, face: local,
+                                                  time: frame.time, request: &request,
+                                                  mayRetryWithoutPreference: &mayRetryWithoutPreference) {
+                    poses = [retry]
+                }
+            } catch {
+                failures += 1
+                lastVisionCode = (error as NSError).code
+            }
+        }
+        guard poses.count == 1, let pose = poses.first, pose.track == face.id, pose.isStable,
+              let left = pose.joints[.leftShoulder], let right = pose.joints[.rightShoulder],
+              min(left.y, right.y) > scaled.midY, min(left.x, right.x) < scaled.midX,
+              max(left.x, right.x) > scaled.midX else { return nil }
+        return mapPose(pose, region: region, size: orientedSize, frame: frame, face: face)
     }
 
     static func bodySample(_ image: CGImage, face: FaceSample, frame: AnalysisFrame,

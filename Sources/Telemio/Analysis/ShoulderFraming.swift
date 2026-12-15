@@ -1,3 +1,5 @@
+import CoreImage
+import CoreVideo
 import Vision
 
 /// Some close-ups omit enough surrounding context for Vision to return no
@@ -29,6 +31,64 @@ struct ShoulderFraming {
         let pixel = CGPoint(x: upright.x * CGFloat(side), y: upright.y * CGFloat(side))
         guard pixel.x.isFinite, pixel.y.isFinite, pixels.contains(pixel) else { return nil }
         return CGPoint(x: (pixel.x - pixels.minX) / pixels.width, y: (pixel.y - pixels.minY) / pixels.height)
+    }
+
+    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+    /// Render the constant-border square directly into a reusable IOSurface BGRA
+    /// pixel buffer via CoreImage, avoiding per-tick full-frame CGImage allocations.
+    func measure(cropCI: CIImage, context: CIContext, reusableBuffer: inout CVPixelBuffer?,
+                 face: FaceSample, time: Double,
+                 request: inout VNDetectHumanBodyPoseRequest,
+                 mayRetryWithoutPreference: inout Bool) throws -> PostureSample? {
+        let buffer: CVPixelBuffer
+        if let existing = reusableBuffer,
+           CVPixelBufferGetWidth(existing) == side,
+           CVPixelBufferGetHeight(existing) == side,
+           CVPixelBufferGetPixelFormatType(existing) == kCVPixelFormatType_32BGRA {
+            buffer = existing
+        } else {
+            var created: CVPixelBuffer?
+            let attrs: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true
+            ]
+            guard CVPixelBufferCreate(nil, side, side, kCVPixelFormatType_32BGRA,
+                                      attrs as CFDictionary, &created) == kCVReturnSuccess,
+                  let created else { return nil }
+            reusableBuffer = created
+            buffer = created
+        }
+        guard let grayColor = CIColor(red: 0.45, green: 0.45, blue: 0.45, alpha: 1,
+                                      colorSpace: Self.colorSpace) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        let background = CIImage(color: grayColor).cropped(to: bounds)
+        let framed = cropCI
+            .transformed(by: CGAffineTransform(translationX: pixels.minX,
+                                               y: CGFloat(side) - pixels.maxY))
+            .composited(over: background)
+        context.render(framed, to: buffer, bounds: bounds, colorSpace: Self.colorSpace)
+        do {
+            try VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request])
+        } catch {
+            guard mayRetryWithoutPreference else { throw error }
+            mayRetryWithoutPreference = false
+            request = VNDetectHumanBodyPoseRequest()
+            try VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up).perform([request])
+        }
+        guard let bodies = request.results, bodies.count == 1, let points = try? bodies[0].recognizedPoints(.all)
+        else { return nil }
+        func point(_ name: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
+            guard let p = points[name], let upright = PostureDetector.upright(p.location, confidence: p.confidence)
+            else { return nil }
+            return local(upright)
+        }
+        guard let nose = point(.nose), face.box.contains(nose),
+              let a = point(.leftShoulder), let b = point(.rightShoulder),
+              min(a.x, b.x) < face.box.midX, max(a.x, b.x) > face.box.midX,
+              min(a.y, b.y) > face.box.midY,
+              abs(a.x - b.x) >= face.box.width * 0.8 else { return nil }
+        return PostureSample(time: time, track: face.id, joints: [.leftShoulder: a, .rightShoulder: b], size: pixels.size)
     }
 
     func measure(_ crop: CGImage, face: FaceSample, time: Double,

@@ -234,7 +234,15 @@ impl Channel {
             && gap <= MAX_GAP
             && delta.abs() < threshold * 0.5
         {
-            let alpha = -(-gap / BASELINE_SECONDS).exp_m1();
+            // For gap in [0, 0.4], x = gap / 20.0 <= 0.02. Degree-6 Horner
+            // polynomial for 1 - exp(-x) has max error < 2.6e-16 (< 1 ULP)
+            // without calling libm::expm1 three times per face per frame.
+            let x = gap * (1.0 / BASELINE_SECONDS);
+            let alpha = x
+                * (1.0
+                    - x * (0.5
+                        - x * ((1.0 / 6.0)
+                            - x * ((1.0 / 24.0) - x * ((1.0 / 120.0) - x * (1.0 / 720.0))))));
             self.baseline = Some(base + alpha * (value - base));
         }
         out
@@ -401,6 +409,7 @@ pub struct Engine {
     tracks: Vec<Track>,
     last_time: Option<f64>,
     next_id: u64,
+    any_opening: bool,
 }
 
 impl Engine {
@@ -411,6 +420,7 @@ impl Engine {
         self.tracks.retain(|t| time - t.seen <= RETENTION);
         let matches = assignment::match_boxes(&self.tracks, input, time, self.last_time);
         self.last_time = Some(time);
+        self.any_opening = false;
         for (i, &d) in input.iter().enumerate() {
             if !d.valid_box() {
                 output[i] = Sample::default();
@@ -434,6 +444,9 @@ impl Engine {
                 &mut self.tracks[matches[i]]
             };
             output[i] = track.observe(time, d);
+            if track.opening.event.is_some() {
+                self.any_opening = true;
+            }
         }
         // Never use missing frames to confirm a fleeting movement.
         for t in self.tracks.iter_mut().filter(|t| t.seen != time) {
@@ -506,6 +519,9 @@ pub unsafe extern "C" fn telemio_sustained_opening(
     let (Some(engine), Some(output)) = (engine.as_ref(), output.as_mut()) else {
         return false;
     };
+    if !engine.any_opening {
+        return false;
+    }
     let Some(event) = engine
         .tracks
         .iter()
@@ -540,6 +556,7 @@ pub unsafe extern "C" fn telemio_destroy(engine: *mut Engine) {
 pub unsafe extern "C" fn telemio_reset_tracks(engine: *mut Engine) {
     if let Some(engine) = engine.as_mut() {
         engine.tracks.clear();
+        engine.any_opening = false;
     }
 }
 

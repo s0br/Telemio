@@ -30,12 +30,31 @@ struct ReactionEvent: Codable, Equatable, Identifiable, Sendable {
     var box: CGRect? = nil
     var revision: Int = 1
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    private static func hexDigest(_ digest: SHA256.Digest) -> String {
+        var bytes = [UInt8](repeating: 0, count: 64)
+        var i = 0
+        for b in digest {
+            bytes[i] = hexDigits[Int(b >> 4)]
+            bytes[i &+ 1] = hexDigits[Int(b & 0x0F)]
+            i &+= 2
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     static func key(_ anchor: SalesAnchor, label: ReactionLabel, topic: String, resolved: Bool) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        var data = (try? encoder.encode(anchor)) ?? Data()
-        data.append(Data("\(label.rawValue)|\(topic)|\(resolved)".utf8))
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        var hasher = SHA256()
+        if let encoded = try? encoder.encode(anchor) {
+            hasher.update(data: encoded)
+        }
+        let suffix = "\(label.rawValue)|\(topic)|\(resolved)"
+        suffix.utf8.withContiguousStorageIfAvailable { buf in
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+        } ?? hasher.update(data: Data(suffix.utf8))
+        return hexDigest(hasher.finalize())
     }
     var valid: Bool {
         start.isFinite && end.isFinite && end > start && start >= 0 &&

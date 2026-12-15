@@ -36,12 +36,12 @@ pub struct VoicePoint {
 }
 
 /// Precomputed 512-point Hann window, bit-reversal map, and radix-2 twiddle
-/// factors so `spectrum()` performs zero trig calls per voiced window.
+/// factors in f32 so `spectrum()` runs 4-lane ARM64 NEON with zero trig calls.
 struct FftTables {
-    hann: [f64; 512],
+    hann: [f32; 512],
     bitrev: [u16; 512],
-    twiddle_cos: [f64; 512],
-    twiddle_sin: [f64; 512],
+    twiddle_cos: [f32; 512],
+    twiddle_sin: [f32; 512],
 }
 
 fn fft_tables() -> &'static FftTables {
@@ -49,23 +49,23 @@ fn fft_tables() -> &'static FftTables {
     TABLES.get_or_init(|| {
         const N: usize = 512;
         const TAU: f64 = std::f64::consts::TAU;
-        let mut hann = [0.; N];
+        let mut hann = [0.0f32; N];
         let mut bitrev = [0u16; N];
         for i in 0..N {
-            hann[i] = 0.5 - 0.5 * (TAU * i as f64 / N as f64).cos();
+            hann[i] = (0.5 - 0.5 * (TAU * i as f64 / N as f64).cos()) as f32;
             bitrev[i] = (i.reverse_bits() >> (usize::BITS - 9)) as u16;
         }
         // Stage width w has half = w/2 twiddles stored at offset half..w.
-        let mut twiddle_cos = [0.; N];
-        let mut twiddle_sin = [0.; N];
+        let mut twiddle_cos = [0.0f32; N];
+        let mut twiddle_sin = [0.0f32; N];
         let mut width = 2;
         while width <= N {
             let half = width / 2;
             let step = -TAU / width as f64;
             for k in 0..half {
                 let (s, c) = (step * k as f64).sin_cos();
-                twiddle_cos[half + k] = c;
-                twiddle_sin[half + k] = s;
+                twiddle_cos[half + k] = c as f32;
+                twiddle_sin[half + k] = s as f32;
             }
             width *= 2;
         }
@@ -78,167 +78,346 @@ fn fft_tables() -> &'static FftTables {
     })
 }
 
-/// 4-lag register-blocked ARM64 NEON f64 autocorrelation kernel (`ext.16b` +
-/// 8-accumulator `fmla.2d`). Computes four consecutive lags (`lag..lag+4`) for
-/// even `lag` in a single pass over `signal`, cutting L1 cache load traffic 4x
-/// while remaining mathematically equivalent to four separate 800-sample dots.
+/// 8-lag register-blocked ARM64 NEON f32 autocorrelation kernel (`ext.16b` +
+/// 8-accumulator `fmla.4s`). Computes eight consecutive lags (`lag..lag+8`) for
+/// even `lag` in a single pass over `signal_f32`, halving FMA count and cutting
+/// L1 load traffic 4x vs 4-lag f64 NEON. Winning peaks are refined in exact f64.
 #[inline(always)]
-fn dot_products_4lags_800(signal: &[f64; WINDOW], lag: usize) -> [f64; 4] {
-    debug_assert!(lag % 2 == 0 && lag + 3 <= MAX_LAG + 1);
+fn dot_products_8lags_800_f32(signal: &[f32; WINDOW], lag: usize) -> [f64; 8] {
+    debug_assert!(lag % 2 == 0 && lag + 7 <= MAX_LAG + 1);
     let s = WINDOW / 4 - lag / 2;
     let t = s + lag;
     #[cfg(target_arch = "aarch64")]
     {
-        use std::arch::aarch64::{
-            vaddq_f64, vaddvq_f64, vdupq_n_f64, vextq_f64, vfmaq_f64, vld1q_f64,
-        };
-        // Safety: for even lag in 0..=244, s in 278..=400 so s-1 >= 277 >= 0,
-        // and t in 400..=522 so t + 801 <= 1323 < WINDOW (1600).
+        use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vextq_f32, vfmaq_f32, vld1q_f32};
+        // Safety: for even lag in 0..=240, s in 280..=400 so s-3 >= 277 >= 0,
+        // and t in 400..=520 so t + 804 <= 1324 < WINDOW (1600).
         unsafe {
-            let pa = signal.as_ptr().add(s - 1);
+            let pa = signal.as_ptr().add(s - 3);
             let pb = signal.as_ptr().add(t);
-            let mut acc0a = vdupq_n_f64(0.0);
-            let mut acc0b = vdupq_n_f64(0.0);
-            let mut acc1a = vdupq_n_f64(0.0);
-            let mut acc1b = vdupq_n_f64(0.0);
-            let mut acc2a = vdupq_n_f64(0.0);
-            let mut acc2b = vdupq_n_f64(0.0);
-            let mut acc3a = vdupq_n_f64(0.0);
-            let mut acc3b = vdupq_n_f64(0.0);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut acc4 = vdupq_n_f32(0.0);
+            let mut acc5 = vdupq_n_f32(0.0);
+            let mut acc6 = vdupq_n_f32(0.0);
+            let mut acc7 = vdupq_n_f32(0.0);
 
-            let mut a_prev = vld1q_f64(pa);
-            let mut b_prev = vld1q_f64(pb);
+            let mut a_prev = vld1q_f32(pa);
+            let mut b_prev = vld1q_f32(pb);
             let mut i = 0usize;
             while i < 800 {
-                let a_mid = vld1q_f64(pa.add(i + 2));
-                let b_mid = vld1q_f64(pb.add(i + 2));
-                let a0 = vextq_f64::<1>(a_prev, a_mid);
-                let b1 = vextq_f64::<1>(b_prev, b_mid);
-                acc0a = vfmaq_f64(acc0a, a0, b_prev);
-                acc1a = vfmaq_f64(acc1a, a0, b1);
-                acc2a = vfmaq_f64(acc2a, a_prev, b1);
-                acc3a = vfmaq_f64(acc3a, a_prev, b_mid);
+                let a_next = vld1q_f32(pa.add(i + 4));
+                let b_next = vld1q_f32(pb.add(i + 4));
 
-                let a_next = vld1q_f64(pa.add(i + 4));
-                let b_next = vld1q_f64(pb.add(i + 4));
-                let a0_2 = vextq_f64::<1>(a_mid, a_next);
-                let b1_2 = vextq_f64::<1>(b_mid, b_next);
-                acc0b = vfmaq_f64(acc0b, a0_2, b_mid);
-                acc1b = vfmaq_f64(acc1b, a0_2, b1_2);
-                acc2b = vfmaq_f64(acc2b, a_mid, b1_2);
-                acc3b = vfmaq_f64(acc3b, a_mid, b_next);
+                let a0 = vextq_f32::<3>(a_prev, a_next); // s, s+1, s+2, s+3
+                let a1 = vextq_f32::<2>(a_prev, a_next); // s-1, s, s+1, s+2
+                let a2 = vextq_f32::<1>(a_prev, a_next); // s-2, s-1, s, s+1
+                let a3 = a_prev;                          // s-3, s-2, s-1, s
+
+                let b0 = b_prev;                          // t, t+1, t+2, t+3
+                let b1 = vextq_f32::<1>(b_prev, b_next); // t+1, t+2, t+3, t+4
+                let b2 = vextq_f32::<2>(b_prev, b_next); // t+2, t+3, t+4, t+5
+                let b3 = vextq_f32::<3>(b_prev, b_next); // t+3, t+4, t+5, t+6
+                let b4 = b_next;                          // t+4, t+5, t+6, t+7
+
+                acc0 = vfmaq_f32(acc0, a0, b0);
+                acc1 = vfmaq_f32(acc1, a0, b1);
+                acc2 = vfmaq_f32(acc2, a1, b1);
+                acc3 = vfmaq_f32(acc3, a1, b2);
+                acc4 = vfmaq_f32(acc4, a2, b2);
+                acc5 = vfmaq_f32(acc5, a2, b3);
+                acc6 = vfmaq_f32(acc6, a3, b3);
+                acc7 = vfmaq_f32(acc7, a3, b4);
 
                 a_prev = a_next;
                 b_prev = b_next;
                 i += 4;
             }
             [
-                vaddvq_f64(vaddq_f64(acc0a, acc0b)),
-                vaddvq_f64(vaddq_f64(acc1a, acc1b)),
-                vaddvq_f64(vaddq_f64(acc2a, acc2b)),
-                vaddvq_f64(vaddq_f64(acc3a, acc3b)),
+                vaddvq_f32(acc0) as f64,
+                vaddvq_f32(acc1) as f64,
+                vaddvq_f32(acc2) as f64,
+                vaddvq_f32(acc3) as f64,
+                vaddvq_f32(acc4) as f64,
+                vaddvq_f32(acc5) as f64,
+                vaddvq_f32(acc6) as f64,
+                vaddvq_f32(acc7) as f64,
             ]
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        [
-            dot_product_800(&signal[s..s + 800], &signal[t..t + 800]),
-            dot_product_800(&signal[s..s + 800], &signal[t + 1..t + 801]),
-            dot_product_800(&signal[s - 1..s + 799], &signal[t + 1..t + 801]),
-            dot_product_800(&signal[s - 1..s + 799], &signal[t + 2..t + 802]),
-        ]
+        let mut out = [0.0f64; 8];
+        for d in 0..8 {
+            let l = lag + d;
+            let st = WINDOW / 4 - l / 2;
+            let mut sum = 0.0f64;
+            for i in 0..800 {
+                sum += signal[st + i] as f64 * signal[st + l + i] as f64;
+            }
+            out[d] = sum;
+        }
+        out
     }
 }
 
-/// 8-element unrolled ARM64 NEON f64 dot product (`fmla.2d` across 4 vector
-/// accumulators). Breaks LLVM's serial scalar fadd dependency chain while
-/// preserving exact double-precision accuracy.
+/// Single-pass ARM64 NEON sum (in exact f64) and max absolute value over 1600 f32 samples.
 #[inline(always)]
-fn dot_product_800(a: &[f64], b: &[f64]) -> f64 {
+fn sum_and_max_abs(samples: &[f32; WINDOW]) -> (f64, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vabsq_f32, vaddq_f64, vaddvq_f64, vcvt_f64_f32, vcvt_high_f64_f32, vdupq_n_f32,
+            vdupq_n_f64, vld1q_f32, vmaxq_f32, vmaxvq_f32,
+        };
+        unsafe {
+            let p = samples.as_ptr();
+            let mut sum0 = vdupq_n_f64(0.0);
+            let mut sum1 = vdupq_n_f64(0.0);
+            let mut sum2 = vdupq_n_f64(0.0);
+            let mut sum3 = vdupq_n_f64(0.0);
+            let mut mx0 = vdupq_n_f32(0.0);
+            let mut mx1 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i < WINDOW {
+                let v0 = vld1q_f32(p.add(i));
+                let v1 = vld1q_f32(p.add(i + 4));
+                mx0 = vmaxq_f32(mx0, vabsq_f32(v0));
+                mx1 = vmaxq_f32(mx1, vabsq_f32(v1));
+                sum0 = vaddq_f64(sum0, vcvt_f64_f32(std::arch::aarch64::vget_low_f32(v0)));
+                sum1 = vaddq_f64(sum1, vcvt_high_f64_f32(v0));
+                sum2 = vaddq_f64(sum2, vcvt_f64_f32(std::arch::aarch64::vget_low_f32(v1)));
+                sum3 = vaddq_f64(sum3, vcvt_high_f64_f32(v1));
+                i += 8;
+            }
+            let sum = vaddvq_f64(vaddq_f64(vaddq_f64(sum0, sum1), vaddq_f64(sum2, sum3)));
+            let max_abs = vmaxvq_f32(vmaxq_f32(mx0, mx1));
+            (sum, max_abs)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for &s in samples {
+            sum += s as f64;
+            let a = s.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        (sum, max_abs)
+    }
+}
+
+#[inline(always)]
+fn dot_product_800_f32_to_f64(a: &[f32], b: &[f32]) -> f64 {
     debug_assert!(a.len() >= 800 && b.len() >= 800);
     #[cfg(target_arch = "aarch64")]
     {
-        use std::arch::aarch64::{vaddq_f64, vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
-        // Safety: a and b have at least 800 elements; aarch64 always supports NEON.
+        use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
         unsafe {
             let pa = a.as_ptr();
             let pb = b.as_ptr();
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i < 800 {
+                acc0 = vfmaq_f32(acc0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                acc1 = vfmaq_f32(acc1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+                acc2 = vfmaq_f32(acc2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
+                acc3 = vfmaq_f32(acc3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+                i += 16;
+            }
+            vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3))) as f64
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s = 0.0f64;
+        for i in 0..800 {
+            s += a[i] as f64 * b[i] as f64;
+        }
+        s
+    }
+}
+
+/// Exact f64 dot product of `(a[i] - mean) * (b[i] - mean)` directly from f32 PCM
+/// for 3-point peak refinement without materializing a 12.8 KiB f64 signal buffer.
+#[inline(always)]
+fn dot_product_centered_800(a: &[f32], b: &[f32], mean: f64) -> f64 {
+    debug_assert!(a.len() >= 800 && b.len() >= 800);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vaddq_f64, vaddvq_f64, vcvt_f64_f32, vcvt_high_f64_f32, vdupq_n_f64, vfmaq_f64,
+            vget_low_f32, vld1q_f32, vsubq_f64,
+        };
+        unsafe {
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let vm = vdupq_n_f64(mean);
             let mut acc0 = vdupq_n_f64(0.0);
             let mut acc1 = vdupq_n_f64(0.0);
             let mut acc2 = vdupq_n_f64(0.0);
             let mut acc3 = vdupq_n_f64(0.0);
             let mut i = 0usize;
             while i < 800 {
-                acc0 = vfmaq_f64(acc0, vld1q_f64(pa.add(i)), vld1q_f64(pb.add(i)));
-                acc1 = vfmaq_f64(acc1, vld1q_f64(pa.add(i + 2)), vld1q_f64(pb.add(i + 2)));
-                acc2 = vfmaq_f64(acc2, vld1q_f64(pa.add(i + 4)), vld1q_f64(pb.add(i + 4)));
-                acc3 = vfmaq_f64(acc3, vld1q_f64(pa.add(i + 6)), vld1q_f64(pb.add(i + 6)));
+                let va0 = vld1q_f32(pa.add(i));
+                let vb0 = vld1q_f32(pb.add(i));
+                let va1 = vld1q_f32(pa.add(i + 4));
+                let vb1 = vld1q_f32(pb.add(i + 4));
+                acc0 = vfmaq_f64(
+                    acc0,
+                    vsubq_f64(vcvt_f64_f32(vget_low_f32(va0)), vm),
+                    vsubq_f64(vcvt_f64_f32(vget_low_f32(vb0)), vm),
+                );
+                acc1 = vfmaq_f64(
+                    acc1,
+                    vsubq_f64(vcvt_high_f64_f32(va0), vm),
+                    vsubq_f64(vcvt_high_f64_f32(vb0), vm),
+                );
+                acc2 = vfmaq_f64(
+                    acc2,
+                    vsubq_f64(vcvt_f64_f32(vget_low_f32(va1)), vm),
+                    vsubq_f64(vcvt_f64_f32(vget_low_f32(vb1)), vm),
+                );
+                acc3 = vfmaq_f64(
+                    acc3,
+                    vsubq_f64(vcvt_high_f64_f32(va1), vm),
+                    vsubq_f64(vcvt_high_f64_f32(vb1), vm),
+                );
                 i += 8;
             }
-            let sum = vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3));
-            vaddvq_f64(sum)
+            vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)))
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let mut s0 = 0.0;
-        let mut s1 = 0.0;
-        let mut s2 = 0.0;
-        let mut s3 = 0.0;
-        let mut i = 0usize;
-        while i < 800 {
-            s0 += a[i] * b[i];
-            s1 += a[i + 1] * b[i + 1];
-            s2 += a[i + 2] * b[i + 2];
-            s3 += a[i + 3] * b[i + 3];
-            i += 4;
+        let mut s = 0.0f64;
+        for i in 0..800 {
+            s += (a[i] as f64 - mean) * (b[i] as f64 - mean);
         }
-        (s0 + s1) + (s2 + s3)
+        s
     }
 }
 
 /// Four Hann windows cover 100 ms. Retain only a coarse, level-independent
 /// log spectrum for local clustering. No PCM leaves the stream.
-fn spectrum(signal: &[f64; WINDOW]) -> [f32; 12] {
+///
+/// Packs pairs of real 512-point windows `(seg_a, seg_b)` into a single complex
+/// 512-point FFT (`z = a + i*b`) and runs 4-lane ARM64 NEON f32 butterflies.
+fn spectrum(signal: &[f32; WINDOW]) -> [f32; 12] {
     const N: usize = 512;
     const EDGES: [usize; 13] = [3, 8, 13, 19, 26, 35, 47, 61, 78, 99, 126, 161, 205];
     let tables = fft_tables();
-    let mut energies = [0.; 12];
-    for offset in [0, 363, 725, 1088] {
-        let mut re = [0.; N];
-        let mut im = [0.; N];
-        let seg = &signal[offset..offset + N];
+    let mut energies = [0.0f64; 12];
+    for (off_a, off_b) in [(0usize, 363usize), (725usize, 1088usize)] {
+        let mut re = [0.0f32; N];
+        let mut im = [0.0f32; N];
+        let seg_a = &signal[off_a..off_a + N];
+        let seg_b = &signal[off_b..off_b + N];
         for i in 0..N {
-            re[tables.bitrev[i] as usize] = seg[i] * tables.hann[i];
+            let h = tables.hann[i];
+            let dst = tables.bitrev[i] as usize;
+            re[dst] = seg_a[i] * h;
+            im[dst] = seg_b[i] * h;
         }
-        let mut width = 2;
+        // Fused width=2 & width=4 radix-4 stage (twiddles +/-1, +/-i).
+        for base in (0..N).step_by(4) {
+            let a0r = re[base] + re[base + 1];
+            let a0i = im[base] + im[base + 1];
+            let a1r = re[base] - re[base + 1];
+            let a1i = im[base] - im[base + 1];
+            let b0r = re[base + 2] + re[base + 3];
+            let b0i = im[base + 2] + im[base + 3];
+            let b1r = re[base + 2] - re[base + 3];
+            let b1i = im[base + 2] - im[base + 3];
+            re[base] = a0r + b0r;
+            im[base] = a0i + b0i;
+            re[base + 2] = a0r - b0r;
+            im[base + 2] = a0i - b0i;
+            re[base + 1] = a1r + b1i;
+            im[base + 1] = a1i - b1r;
+            re[base + 3] = a1r - b1i;
+            im[base + 3] = a1i + b1r;
+        }
+        // Stages width = 8..=512 (half >= 4, exact multiples of 4 for ARM64 NEON f32).
+        let mut width = 8;
         while width <= N {
             let half = width / 2;
             let tc = &tables.twiddle_cos[half..width];
             let ts = &tables.twiddle_sin[half..width];
-            for base in (0..N).step_by(width) {
-                for m in 0..half {
-                    let j = base + m;
-                    let k = j + half;
-                    let c = tc[m];
-                    let s = ts[m];
-                    let rk = re[k];
-                    let ik = im[k];
-                    let r = c * rk - s * ik;
-                    let ii = c * ik + s * rk;
-                    re[k] = re[j] - r;
-                    im[k] = im[j] - ii;
-                    re[j] += r;
-                    im[j] += ii;
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::{
+                    vaddq_f32, vfmaq_f32, vfmsq_f32, vld1q_f32, vmulq_f32, vst1q_f32, vsubq_f32,
+                };
+                unsafe {
+                    let pre = re.as_mut_ptr();
+                    let pim = im.as_mut_ptr();
+                    let ptc = tc.as_ptr();
+                    let pts = ts.as_ptr();
+                    let mut base = 0usize;
+                    while base < N {
+                        let mut m = 0usize;
+                        while m < half {
+                            let j = base + m;
+                            let k = j + half;
+                            let c = vld1q_f32(ptc.add(m));
+                            let s = vld1q_f32(pts.add(m));
+                            let rk = vld1q_f32(pre.add(k));
+                            let ik = vld1q_f32(pim.add(k));
+                            let rj = vld1q_f32(pre.add(j));
+                            let ij = vld1q_f32(pim.add(j));
+                            let r = vfmsq_f32(vmulq_f32(c, rk), s, ik);
+                            let ii = vfmaq_f32(vmulq_f32(c, ik), s, rk);
+                            vst1q_f32(pre.add(j), vaddq_f32(rj, r));
+                            vst1q_f32(pim.add(j), vaddq_f32(ij, ii));
+                            vst1q_f32(pre.add(k), vsubq_f32(rj, r));
+                            vst1q_f32(pim.add(k), vsubq_f32(ij, ii));
+                            m += 4;
+                        }
+                        base += width;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for base in (0..N).step_by(width) {
+                    for m in 0..half {
+                        let j = base + m;
+                        let k = j + half;
+                        let c = tc[m];
+                        let s = ts[m];
+                        let rk = re[k];
+                        let ik = im[k];
+                        let r = c * rk - s * ik;
+                        let ii = c * ik + s * rk;
+                        re[k] = re[j] - r;
+                        im[k] = im[j] - ii;
+                        re[j] += r;
+                        im[j] += ii;
+                    }
                 }
             }
             width *= 2;
         }
         for (band, bounds) in EDGES.windows(2).enumerate() {
+            let mut sum = 0.0f64;
             for i in bounds[0]..bounds[1] {
-                energies[band] += re[i] * re[i] + im[i] * im[i];
+                let m = N - i;
+                let ri = re[i] as f64;
+                let ii = im[i] as f64;
+                let rm = re[m] as f64;
+                let im_ = im[m] as f64;
+                sum += ri * ri + ii * ii + rm * rm + im_ * im_;
             }
+            energies[band] += 0.5 * sum;
         }
     }
     let total: f64 = energies.iter().sum();
@@ -251,10 +430,10 @@ fn spectrum(signal: &[f64; WINDOW]) -> [f32; 12] {
 
 /// Adjacent cycle changes on a stable, unclipped, periodic segment. Reject
 /// ambiguous epoch matches instead of reporting subharmonics as perturbation.
-fn perturbation(signal: &[f64; WINDOW], period: f64) -> Option<(f64, f64)> {
-    fn peak(signal: &[f64], start: usize, end: usize) -> Option<f64> {
+fn perturbation(signal: &[f32; WINDOW], period: f64) -> Option<(f64, f64)> {
+    fn peak(signal: &[f32], start: usize, end: usize) -> Option<f64> {
         let i = (start..=end).max_by(|&i, &j| signal[i].total_cmp(&signal[j]))?;
-        let (l, c, r) = (signal[i - 1], signal[i], signal[i + 1]);
+        let (l, c, r) = (signal[i - 1] as f64, signal[i] as f64, signal[i + 1] as f64);
         if c <= 0. || c <= l || c < r {
             return None;
         }
@@ -272,10 +451,10 @@ fn perturbation(signal: &[f64; WINDOW], period: f64) -> Option<(f64, f64)> {
         let cycle = &signal[last.round() as usize..next.round() as usize];
         let (lo, hi) = cycle
             .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
                 (lo.min(v), hi.max(v))
             });
-        let amplitude = hi - lo;
+        let amplitude = (hi - lo) as f64;
         if amplitude <= 0. || (n > 0 && !(0.65..=1.55).contains(&(amplitude / amplitudes[n - 1]))) {
             return None;
         }
@@ -305,29 +484,31 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
         spectrum: [f32::NAN; 12],
         flags: 0,
     };
-    let mean = samples.iter().map(|&s| s as f64).sum::<f64>() / WINDOW as f64;
+    let (sum, max_abs) = sum_and_max_abs(samples);
+    let mean = sum / WINDOW as f64;
     // Match the TelemioVoicePoint flag bits. Digital zeros were actually
     // observed, unlike invalid PCM or a missing packet.
     if !mean.is_finite() {
         point.flags = 4;
         return point;
     }
-    if samples.iter().any(|v| v.abs() >= 0.995) {
+    if max_abs >= 0.995 {
         point.flags |= 2;
     }
-    let mut signal = [0.; WINDOW];
-    let mut prefix_sq = [0.; WINDOW + 1];
-    let mut energy = 0.;
+    if max_abs == 0.0 {
+        point.flags = 1;
+        return point;
+    }
+    let mut signal_f32 = [0.0f32; WINDOW];
+    let mut prefix_sq = [0.0f64; WINDOW + 1];
+    let mut energy = 0.0f64;
     for (i, &sample) in samples.iter().enumerate() {
         let v = sample as f64 - mean;
-        signal[i] = v;
+        signal_f32[i] = v as f32;
         energy += v * v;
         prefix_sq[i + 1] = energy;
     }
     if energy == 0. {
-        if samples.iter().all(|&v| v == 0.) {
-            point.flags = 1;
-        }
         return point;
     }
     point.level_db = 10. * (energy / WINDOW as f64).log10();
@@ -338,14 +519,14 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
     // Normalized autocorrelation on the central 50 ms. Compare the two
     // segments' energies as well as phase, reducing peaks from transients.
     // Check short lags too so a high tone cannot alias to a lower octave.
-    // Prefix sums evaluate both segment energies in O(1); 4-lag register-blocked
-    // ARM64 NEON fmla.2d + ext.16b computes 4 lags per scan with 4x fewer L1 loads.
+    // Prefix sums evaluate both segment energies in O(1); 8-lag register-blocked
+    // ARM64 NEON f32 computes 8 lags per scan, with exact f64 peak refinement.
     let mut correlation = [0.; MAX_LAG + 2];
     const SPAN: usize = WINDOW / 2;
     let mut lag = 0usize;
-    while lag + 4 <= correlation.len() {
-        let products = dot_products_4lags_800(&signal, lag);
-        for d in 0..4 {
+    while lag + 8 <= correlation.len() {
+        let products = dot_products_8lags_800_f32(&signal_f32, lag);
+        for d in 0..8 {
             let l = lag + d;
             let start = WINDOW / 4 - l / 2;
             let power = (prefix_sq[start + SPAN] - prefix_sq[start])
@@ -354,16 +535,16 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
                 correlation[l] = 2. * products[d] / power;
             }
         }
-        lag += 4;
+        lag += 8;
     }
     while lag < correlation.len() {
         let start = WINDOW / 4 - lag / 2;
         let power = (prefix_sq[start + SPAN] - prefix_sq[start])
             + (prefix_sq[start + lag + SPAN] - prefix_sq[start + lag]);
         if power > 0. {
-            let product = dot_product_800(
-                &signal[start..start + SPAN],
-                &signal[start + lag..start + lag + SPAN],
+            let product = dot_product_800_f32_to_f64(
+                &signal_f32[start..start + SPAN],
+                &signal_f32[start + lag..start + lag + SPAN],
             );
             correlation[lag] = 2. * product / power;
         }
@@ -377,20 +558,40 @@ fn measure(samples: &[f32; WINDOW], time: f64) -> VoicePoint {
     let best = correlation[zero..].iter().copied().fold(0., f64::max);
     let threshold = (0.94 * best).max(0.76);
     for lag in (zero + 1)..=MAX_LAG {
-        let a = correlation[lag - 1];
-        let b = correlation[lag];
-        let c = correlation[lag + 1];
-        if b >= threshold && b > a && b >= c {
+        let a_approx = correlation[lag - 1];
+        let b_approx = correlation[lag];
+        let c_approx = correlation[lag + 1];
+        if b_approx >= threshold && b_approx > a_approx && b_approx >= c_approx {
+            // Refine the 3-point peak in exact f64 (centered from original PCM)
+            // for bit-accurate pitch & harmonicity without materializing a 12.8 KiB f64 buffer.
+            let exact_r = |l: usize| -> f64 {
+                let start = WINDOW / 4 - l / 2;
+                let power = (prefix_sq[start + SPAN] - prefix_sq[start])
+                    + (prefix_sq[start + l + SPAN] - prefix_sq[start + l]);
+                if power > 0. {
+                    let product = dot_product_centered_800(
+                        &samples[start..start + SPAN],
+                        &samples[start + l..start + l + SPAN],
+                        mean,
+                    );
+                    2. * product / power
+                } else {
+                    0.
+                }
+            };
+            let a = exact_r(lag - 1);
+            let b = exact_r(lag);
+            let c = exact_r(lag + 1);
             let delta = 0.5 * (a - c) / (a - 2. * b + c);
             let pitch = RATE / (lag as f64 + delta);
             if (64.95..=400.05).contains(&pitch) {
                 point.pitch_hz = pitch.clamp(65., 400.);
                 let coherence = (b + 0.25 * delta * (c - a)).min(0.999999);
                 if point.level_db >= -48. && point.flags == 0 {
-                    point.spectrum = spectrum(&signal);
+                    point.spectrum = spectrum(&signal_f32);
                     point.harmonicity_db = 10. * (coherence / (1. - coherence)).log10();
                     if coherence >= 0.90 {
-                        if let Some((jitter, shimmer)) = perturbation(&signal, RATE / pitch) {
+                        if let Some((jitter, shimmer)) = perturbation(&signal_f32, RATE / pitch) {
                             point.jitter_percent = jitter;
                             point.shimmer_percent = shimmer;
                         }

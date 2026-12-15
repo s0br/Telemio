@@ -3,56 +3,153 @@ import Foundation
 /// Uses only poses with an unambiguous track. Repeated preview frames may
 /// carry the same pose for 200 ms and must not count as independent readings.
 final class BodyDynamics {
-    private var tracks: [Int: BodyTrack] = [:]
+    // Grouping mutable fields in one struct reduces Swift class exclusivity checks to 1 per frame.
+    private struct State {
+        // Parallel contiguous arrays avoid per-frame Set/Dictionary heap allocations and hashing.
+        var trackIDs: [Int] = []
+        var trackStates: [BodyTrack] = []
+        var tick: UInt64 = 0
+        var epoch: UInt64?
+        var lastFrame = -Double.infinity
 
-    private var epoch: UInt64?
-    private var lastFrame = -Double.infinity
+        mutating func reset() {
+            trackIDs.removeAll(keepingCapacity: true)
+            trackStates.removeAll(keepingCapacity: true)
+            tick = 0
+            epoch = nil
+            lastFrame = -.infinity
+        }
+
+        mutating func process(_ frame: AnalysisFrame) -> [MotionEvent] {
+            guard frame.time.isFinite, frame.time >= 0 else { return [] }
+            if epoch != frame.sourceEpoch || frame.time < lastFrame { reset() }
+            epoch = frame.sourceEpoch
+            lastFrame = frame.time
+            tick &+= 1
+            let currentTick = tick
+            var seenCount = 0
+            var events: [MotionEvent] = []
+            let poses = frame.poses
+            let faces = frame.faces
+            for pi in poses.indices {
+                guard poses[pi].isStable, let fi = poses[pi].matchedFaceIndex(in: frame) else { continue }
+                let id = faces[fi].id
+                let faceBox = faces[fi].box
+                let poseTime = poses[pi].time
+                var slot = -1
+                let nTracks = trackIDs.count
+                for k in 0..<nTracks where trackIDs[k] == id {
+                    slot = k
+                    break
+                }
+                if slot >= 0 {
+                    if trackStates[slot].seenTick != currentTick {
+                        trackStates[slot].seenTick = currentTick
+                        seenCount &+= 1
+                    }
+                    guard poseTime > trackStates[slot].last else { continue }
+                    if poseTime - trackStates[slot].last > 0.35 {
+                        trackStates[slot] = BodyTrack(seenTick: currentTick)
+                    }
+                    trackStates[slot].observe(poses[pi], faceID: id, faceBox: faceBox, faces: faces, events: &events)
+                } else {
+                    guard poseTime > -Double.infinity else { continue }
+                    var state = BodyTrack(seenTick: currentTick)
+                    state.observe(poses[pi], faceID: id, faceBox: faceBox, faces: faces, events: &events)
+                    trackIDs.append(id)
+                    trackStates.append(state)
+                    seenCount &+= 1
+                }
+            }
+            if !events.isEmpty {
+                let evEpoch = frame.sourceEpoch ?? 0
+                let evTime = frame.time
+                for i in events.indices {
+                    events[i].sourceEpoch = evEpoch
+                    events[i].confirmation = evTime
+                }
+            }
+            if seenCount != trackIDs.count {
+                var write = 0
+                for read in 0..<trackIDs.count {
+                    if trackStates[read].seenTick == currentTick {
+                        if write != read {
+                            trackIDs[write] = trackIDs[read]
+                            trackStates[write] = trackStates[read]
+                        }
+                        write &+= 1
+                    }
+                }
+                if write < trackIDs.count {
+                    trackIDs.removeLast(trackIDs.count &- write)
+                    trackStates.removeLast(trackStates.count &- write)
+                }
+            }
+            return events
+        }
+    }
+
+    private var state = State()
 
     func reset() {
-        tracks.removeAll(keepingCapacity: true)
-        epoch = nil
-        lastFrame = -.infinity
+        state.reset()
     }
 
     func process(_ frame: AnalysisFrame) -> [MotionEvent] {
-        guard frame.time.isFinite, frame.time >= 0 else { return [] }
-        if epoch != frame.sourceEpoch || frame.time < lastFrame { reset() }
-        epoch = frame.sourceEpoch
-        lastFrame = frame.time
-        var visible = Set<Int>()
-        var events: [MotionEvent] = []
-        for pose in frame.poses {
-            guard pose.isStable, let face = pose.matchedFace(in: frame) else { continue }
-            let id = face.id
-            visible.insert(id)
-            var state = tracks[id] ?? BodyTrack()
-            guard pose.time > state.last else { continue }
-            if pose.time - state.last > 0.35 { state = BodyTrack() }
-            state.observe(pose, face: face, faces: frame.faces, events: &events)
-            tracks[id] = state
-        }
-        for i in events.indices {
-            events[i].sourceEpoch = frame.sourceEpoch ?? 0
-            events[i].confirmation = frame.time
-        }
-        tracks = tracks.filter { visible.contains($0.key) }
-        return events
+        state.process(frame)
     }
 }
 
 private struct BodyTrack {
+    var seenTick: UInt64 = 0
     var last = -Double.infinity
     private var scale = ScaleChange()
     private var left = WristMotion()
     private var right = WristMotion()
     private var tilt = ScaleChange()
 
-    mutating func observe(_ pose: PostureSample, face: FaceSample, faces: [FaceSample], events: inout [MotionEvent]) {
+    @inline(__always)
+    private static func isWristOccluded(_ point: CGPoint, faceID: Int, faces: [FaceSample]) -> Bool {
+        let px = point.x
+        let py = point.y
+        for fi in faces.indices {
+            if faces[fi].id != faceID {
+                let b = faces[fi].box
+                if b.size.width > 0 && b.size.height > 0 {
+                    if px >= b.origin.x && px < b.origin.x + b.size.width &&
+                       py >= b.origin.y && py < b.origin.y + b.size.height {
+                        return true
+                    }
+                } else if b.contains(point) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    mutating func observe(_ pose: borrowing PostureSample, faceID: Int, faceBox: CGRect,
+                          faces: [FaceSample], events: inout [MotionEvent]) {
         let t = pose.time
         last = t
-        guard let a = pose.joints[.leftShoulder], let b = pose.joints[.rightShoulder],
-              let angle = pose.shoulderTilt, abs(angle) < 35, face.box.midY < min(a.y, b.y) else {
-            self = BodyTrack()
+        var leftShoulder: CGPoint? = nil
+        var rightShoulder: CGPoint? = nil
+        var leftWrist: CGPoint? = nil
+        var rightWrist: CGPoint? = nil
+        for (joint, pt) in pose.joints {
+            switch joint {
+            case .leftShoulder: leftShoulder = pt
+            case .rightShoulder: rightShoulder = pt
+            case .leftWrist: leftWrist = pt
+            case .rightWrist: rightWrist = pt
+            case .leftElbow, .rightElbow: break
+            }
+        }
+        let faceMidY = faceBox.origin.y + faceBox.size.height * 0.5
+        guard let a = leftShoulder, let b = rightShoulder,
+              let angle = pose.shoulderTilt, abs(angle) < 35, faceMidY < min(a.y, b.y) else {
+            let savedTick = seenTick
+            self = BodyTrack(seenTick: savedTick)
             last = t
             return
         }
@@ -60,27 +157,24 @@ private struct BodyTrack {
         guard span > 0 else { return }
         // Face width relative to the shoulders rejects uniform zoom. This is a
         // perspective cue for leaning, not a 3D distance or spine angle.
-        let ratio = face.box.width / span
-        if let marker = scale.observe(t, value: ratio, threshold: 16, reference: nil, id: face.id, category: .lean,
+        let ratio = faceBox.size.width / span
+        if let marker = scale.observe(t, value: ratio, threshold: 16, reference: nil, id: faceID, category: .lean,
                                       up: "Lean cue · face larger vs shoulders",
                                       down: "Lean cue · face smaller vs shoulders") {
             events.append(marker)
         }
         // A change in the vertical drop across shoulder span is unitless.
-        if let marker = tilt.observe(t, value: tan(angle * .pi / 180), threshold: 14, reference: 1, id: face.id, category: .shoulderSlope,
+        if let marker = tilt.observe(t, value: tan(angle * .pi / 180), threshold: 14, reference: 1, id: faceID, category: .shoulderSlope,
                                      up: "Shoulder slope increased · % span", down: "Shoulder slope decreased · % span") {
             events.append(marker)
         }
         let center = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
         // A skeleton can reach into a neighbouring tile during occlusion.
         // Reject a wrist inside another face instead of mixing approach bouts.
-        func observed(_ joint: PostureSample.Joint) -> CGPoint? {
-            guard let point = pose.joints[joint],
-                  !faces.contains(where: { $0.id != face.id && $0.box.contains(point) }) else { return nil }
-            return point
-        }
-        left.observe(observed(.leftWrist), t, face, center, span, "Left", &events)
-        right.observe(observed(.rightWrist), t, face, center, span, "Right", &events)
+        let obsLeft: CGPoint? = if let lw = leftWrist, !Self.isWristOccluded(lw, faceID: faceID, faces: faces) { lw } else { nil }
+        let obsRight: CGPoint? = if let rw = rightWrist, !Self.isWristOccluded(rw, faceID: faceID, faces: faces) { rw } else { nil }
+        left.observe(obsLeft, t, faceID, faceBox, center, span, "Left", &events)
+        right.observe(obsRight, t, faceID, faceBox, center, span, "Right", &events)
     }
 }
 
@@ -133,11 +227,13 @@ private struct WristMotion {
     private var vertical = Alternations()
     private var lastRepetition = -Double.infinity
 
-    mutating func observe(_ wrist: CGPoint?, _ t: Double, _ face: FaceSample, _ center: CGPoint,
+    mutating func observe(_ wrist: CGPoint?, _ t: Double, _ faceID: Int, _ faceBox: CGRect, _ center: CGPoint,
                           _ span: Double, _ side: String, _ events: inout [MotionEvent]) {
         guard let wrist else { self = WristMotion(); return }
-        let dx = (wrist.x - face.box.midX) / face.box.width
-        let dy = (wrist.y - face.box.midY) / face.box.height
+        let faceMidX = faceBox.origin.x + faceBox.size.width * 0.5
+        let faceMidY = faceBox.origin.y + faceBox.size.height * 0.5
+        let dx = (wrist.x - faceMidX) / faceBox.size.width
+        let dy = (wrist.y - faceMidY) / faceBox.size.height
         let distance = hypot(dx, dy)
         if distance > 1.0 {
             handStart = nil
@@ -157,7 +253,7 @@ private struct WristMotion {
             // face at first acquisition cannot establish a movement.
             if let start = handStart, let initialDistance, !emitted, t - start >= 0.19 {
                 emitted = true
-                events.append(MotionEvent(track: face.id, start: start, end: t,
+                events.append(MotionEvent(track: faceID, start: start, end: t,
                     label: side + " wrist near face", change: 100 * (closest / initialDistance - 1),
                     peakTime: closestTime, category: .handNearFace))
             }
@@ -171,10 +267,10 @@ private struct WristMotion {
         // Subtract shoulder translation. Normalization along y uses face height
         // because the normalized image axes need not have the same pixel scale.
         let x = horizontal.observe((wrist.x - center.x) / span, time: t)
-        let y = vertical.observe((wrist.y - center.y) / face.box.height, time: t)
+        let y = vertical.observe((wrist.y - center.y) / faceBox.size.height, time: t)
         if let swing = x ?? y, t - lastRepetition > 1.0 {
             let reference = x == nil ? "face height" : "shoulder span"
-            events.append(MotionEvent(track: face.id, start: swing.start, end: t,
+            events.append(MotionEvent(track: faceID, start: swing.start, end: t,
                 label: side + " wrist repeated movement · % " + reference, change: 100 * swing.distance, peakTime: t, category: .wristMovement))
             lastRepetition = t
         }

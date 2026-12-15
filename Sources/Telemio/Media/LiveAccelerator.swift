@@ -81,6 +81,136 @@ enum LiveImageScaler {
         }
     }
 
+    private struct BilinearPtrs: @unchecked Sendable {
+        let srcBase: UnsafeRawPointer
+        let dstU32: UnsafeMutablePointer<UInt32>
+        let xOff: UnsafePointer<Int>
+        let xW: UnsafePointer<UInt32>
+    }
+
+    private static func bilinearScaleBGRA(srcBase: UnsafeRawPointer, srcRow: Int, srcW: Int, srcH: Int,
+                                          dstBase: UnsafeMutableRawPointer, dstRow: Int, dstW: Int, dstH: Int) {
+        let dstU32 = dstBase.assumingMemoryBound(to: UInt32.self)
+        let dstStride = dstRow >> 2
+        let xOff = UnsafeMutablePointer<Int>.allocate(capacity: dstW)
+        let xW = UnsafeMutablePointer<UInt32>.allocate(capacity: dstW)
+        defer { xOff.deallocate(); xW.deallocate() }
+
+        let scaleX = Double(srcW) / Double(dstW)
+        let maxSrcX = srcW - 1
+        for x in 0..<dstW {
+            let fx = (Double(x) + 0.5) * scaleX - 0.5
+            if fx <= 0 {
+                xOff[x] = 0
+                xW[x] = 0
+            } else if fx >= Double(maxSrcX) {
+                xOff[x] = (maxSrcX - 1) &<< 2
+                xW[x] = 256
+            } else {
+                let ix = Int(fx)
+                xOff[x] = ix &<< 2
+                xW[x] = UInt32((fx - Double(ix)) * 256.0 + 0.5)
+            }
+        }
+
+        let ptrs = BilinearPtrs(srcBase: srcBase, dstU32: dstU32,
+                                xOff: UnsafePointer(xOff), xW: UnsafePointer(xW))
+        let scaleY = Double(srcH) / Double(dstH)
+        let maxSrcY = srcH - 1
+        let padBytes = dstRow - dstW * 4
+        let vecEnd = dstW & ~3
+
+        @inline(__always)
+        func renderRows(_ yStart: Int, _ yEnd: Int) {
+            let maskRB = SIMD4<UInt32>(repeating: 0x00FF00FF)
+            let maskGA = SIMD4<UInt32>(repeating: 0xFF00FF00)
+            let c256 = SIMD4<UInt32>(repeating: 256)
+            for y in yStart..<yEnd {
+                let fy = (Double(y) + 0.5) * scaleY - 0.5
+                let iy0: Int
+                let iy1: Int
+                let wy1s: UInt32
+                if fy <= 0 {
+                    iy0 = 0; iy1 = 0; wy1s = 0
+                } else if fy >= Double(maxSrcY) {
+                    iy0 = maxSrcY; iy1 = maxSrcY; wy1s = 0
+                } else {
+                    iy0 = Int(fy); iy1 = iy0 + 1
+                    wy1s = UInt32((fy - Double(iy0)) * 256.0 + 0.5)
+                }
+                let wy1 = SIMD4<UInt32>(repeating: wy1s)
+                let wy0 = c256 &- wy1
+                let r0 = ptrs.srcBase.advanced(by: iy0 * srcRow)
+                let r1 = ptrs.srcBase.advanced(by: iy1 * srcRow)
+                let dRow = ptrs.dstU32.advanced(by: y * dstStride)
+                var x = 0
+                while x < vecEnd {
+                    let o0 = ptrs.xOff[x], o1 = ptrs.xOff[x &+ 1], o2 = ptrs.xOff[x &+ 2], o3 = ptrs.xOff[x &+ 3]
+                    let a0 = r0.loadUnaligned(fromByteOffset: o0, as: UInt64.self)
+                    let a1 = r0.loadUnaligned(fromByteOffset: o1, as: UInt64.self)
+                    let a2 = r0.loadUnaligned(fromByteOffset: o2, as: UInt64.self)
+                    let a3 = r0.loadUnaligned(fromByteOffset: o3, as: UInt64.self)
+                    let b0 = r1.loadUnaligned(fromByteOffset: o0, as: UInt64.self)
+                    let b1 = r1.loadUnaligned(fromByteOffset: o1, as: UInt64.self)
+                    let b2 = r1.loadUnaligned(fromByteOffset: o2, as: UInt64.self)
+                    let b3 = r1.loadUnaligned(fromByteOffset: o3, as: UInt64.self)
+                    let wx1 = SIMD4<UInt32>(ptrs.xW[x], ptrs.xW[x &+ 1], ptrs.xW[x &+ 2], ptrs.xW[x &+ 3])
+                    let wx0 = c256 &- wx1
+                    let p00 = SIMD4<UInt32>(UInt32(truncatingIfNeeded: a0), UInt32(truncatingIfNeeded: a1),
+                                            UInt32(truncatingIfNeeded: a2), UInt32(truncatingIfNeeded: a3))
+                    let p01 = SIMD4<UInt32>(UInt32(truncatingIfNeeded: a0 &>> 32), UInt32(truncatingIfNeeded: a1 &>> 32),
+                                            UInt32(truncatingIfNeeded: a2 &>> 32), UInt32(truncatingIfNeeded: a3 &>> 32))
+                    let p10 = SIMD4<UInt32>(UInt32(truncatingIfNeeded: b0), UInt32(truncatingIfNeeded: b1),
+                                            UInt32(truncatingIfNeeded: b2), UInt32(truncatingIfNeeded: b3))
+                    let p11 = SIMD4<UInt32>(UInt32(truncatingIfNeeded: b0 &>> 32), UInt32(truncatingIfNeeded: b1 &>> 32),
+                                            UInt32(truncatingIfNeeded: b2 &>> 32), UInt32(truncatingIfNeeded: b3 &>> 32))
+                    let t0_rb = ((p00 & maskRB) &* wx0 &+ (p01 & maskRB) &* wx1) &>> 8
+                    let t0_ga = (((p00 &>> 8) & maskRB) &* wx0 &+ ((p01 &>> 8) & maskRB) &* wx1) &>> 8
+                    let t1_rb = ((p10 & maskRB) &* wx0 &+ (p11 & maskRB) &* wx1) &>> 8
+                    let t1_ga = (((p10 &>> 8) & maskRB) &* wx0 &+ ((p11 &>> 8) & maskRB) &* wx1) &>> 8
+                    let rb = (((t0_rb & maskRB) &* wy0 &+ (t1_rb & maskRB) &* wy1) &>> 8) & maskRB
+                    let ga = ((t0_ga & maskRB) &* wy0 &+ (t1_ga & maskRB) &* wy1) & maskGA
+                    let out = rb | ga
+                    UnsafeMutableRawPointer(dRow.advanced(by: x)).storeBytes(of: out, as: SIMD4<UInt32>.self)
+                    x &+= 4
+                }
+                while x < dstW {
+                    let o = ptrs.xOff[x]
+                    let wx1 = ptrs.xW[x]
+                    let wx0 = 256 &- wx1
+                    let a = r0.loadUnaligned(fromByteOffset: o, as: UInt64.self)
+                    let b = r1.loadUnaligned(fromByteOffset: o, as: UInt64.self)
+                    let p00 = UInt32(truncatingIfNeeded: a), p01 = UInt32(truncatingIfNeeded: a &>> 32)
+                    let p10 = UInt32(truncatingIfNeeded: b), p11 = UInt32(truncatingIfNeeded: b &>> 32)
+                    let m: UInt32 = 0x00FF00FF
+                    let t0_rb = ((p00 & m) &* wx0 &+ (p01 & m) &* wx1) &>> 8
+                    let t0_ga = (((p00 &>> 8) & m) &* wx0 &+ ((p01 &>> 8) & m) &* wx1) &>> 8
+                    let t1_rb = ((p10 & m) &* wx0 &+ (p11 & m) &* wx1) &>> 8
+                    let t1_ga = (((p10 &>> 8) & m) &* wx0 &+ ((p11 &>> 8) & m) &* wx1) &>> 8
+                    let rb = (((t0_rb & m) &* (256 &- wy1s) &+ (t1_rb & m) &* wy1s) &>> 8) & m
+                    let ga = ((t0_ga & m) &* (256 &- wy1s) &+ (t1_ga & m) &* wy1s) & ~m
+                    dRow[x] = rb | ga
+                    x &+= 1
+                }
+                if padBytes > 0 {
+                    memset(UnsafeMutableRawPointer(dRow.advanced(by: dstW)), 0, padBytes)
+                }
+            }
+        }
+
+        if dstW * dstH >= 250_000 && dstH >= 16 {
+            let stripes = 4
+            let rowsPerStripe = (dstH + stripes - 1) / stripes
+            DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
+                let yStart = stripe * rowsPerStripe
+                let yEnd = min(dstH, yStart + rowsPerStripe)
+                if yStart < yEnd { renderRows(yStart, yEnd) }
+            }
+        } else {
+            renderRows(0, dstH)
+        }
+    }
+
     static func scaledBGRA(from buffer: CVPixelBuffer, targetWidth: Int, targetHeight: Int,
                            maxDimension: Int = 8192) -> ScaledBGRA? {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
@@ -95,25 +225,36 @@ enum LiveImageScaler {
         guard let srcBase = CVPixelBufferGetBaseAddress(buffer) else { return nil }
 
         let dstRow = ((targetWidth * 4 + 63) / 64) * 64
-        var data = Data(count: targetHeight * dstRow)
-        let ok: Bool = data.withUnsafeMutableBytes { dstRaw in
-            guard let dstBase = dstRaw.baseAddress else { return false }
-            if targetWidth == width && targetHeight == height {
-                if srcRow == dstRow {
-                    memcpy(dstBase, srcBase, targetHeight * dstRow)
-                } else {
-                    let copyBytes = width * 4
-                    for y in 0..<height {
-                        memcpy(dstBase.advanced(by: y * dstRow), srcBase.advanced(by: y * srcRow), copyBytes)
-                    }
+        let totalBytes = targetHeight * dstRow
+        let dstBase = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 64)
+        var succeeded = true
+        let padBytes = dstRow - targetWidth * 4
+
+        if targetWidth == width && targetHeight == height {
+            if srcRow == dstRow {
+                memcpy(dstBase, srcBase, totalBytes)
+            } else {
+                let copyBytes = width * 4
+                for y in 0..<height {
+                    let rowDst = dstBase.advanced(by: y * dstRow)
+                    memcpy(rowDst, srcBase.advanced(by: y * srcRow), copyBytes)
+                    if padBytes > 0 { memset(rowDst.advanced(by: copyBytes), 0, padBytes) }
                 }
-                return true
             }
-            if width == targetWidth * 2 && height == targetHeight * 2 && srcRow % 4 == 0 && dstRow % 4 == 0 {
-                decimate2xBGRA(srcBase: srcBase, srcRow: srcRow, dstBase: dstBase, dstRow: dstRow,
-                               dstWidth: targetWidth, dstHeight: targetHeight)
-                return true
+        } else if width == targetWidth * 2 && height == targetHeight * 2 && srcRow % 4 == 0 && dstRow % 4 == 0 {
+            decimate2xBGRA(srcBase: srcBase, srcRow: srcRow, dstBase: dstBase, dstRow: dstRow,
+                           dstWidth: targetWidth, dstHeight: targetHeight)
+            if padBytes > 0 {
+                let rowEnd = targetWidth * 4
+                for y in 0..<targetHeight {
+                    memset(dstBase.advanced(by: y * dstRow + rowEnd), 0, padBytes)
+                }
             }
+        } else if width >= 2 && height >= 2 && dstRow % 4 == 0 {
+            bilinearScaleBGRA(srcBase: srcBase, srcRow: srcRow, srcW: width, srcH: height,
+                              dstBase: dstBase, dstRow: dstRow, dstW: targetWidth, dstH: targetHeight)
+        } else {
+            memset(dstBase, 0, totalBytes)
             var src = vImage_Buffer(
                 data: srcBase,
                 height: vImagePixelCount(height),
@@ -126,9 +267,16 @@ enum LiveImageScaler {
                 width: vImagePixelCount(targetWidth),
                 rowBytes: dstRow
             )
-            return vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+            succeeded = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError
         }
-        guard ok else { return nil }
+
+        guard succeeded else {
+            dstBase.deallocate()
+            return nil
+        }
+        let data = Data(bytesNoCopy: dstBase, count: totalBytes, deallocator: .custom({ ptr, _ in
+            ptr.deallocate()
+        }))
         return ScaledBGRA(data: data, width: targetWidth, height: targetHeight, bytesPerRow: dstRow)
     }
 
@@ -199,6 +347,12 @@ enum LiveImageScaler {
         if width == dstW * 2 && height == dstH * 2 && srcRow % 4 == 0 && dstRow % 4 == 0 {
             decimate2xBGRA(srcBase: srcBase, srcRow: srcRow, dstBase: dstBase, dstRow: dstRow,
                            dstWidth: dstW, dstHeight: dstH)
+            return target
+        }
+
+        if width >= 2 && height >= 2 && dstRow % 4 == 0 {
+            bilinearScaleBGRA(srcBase: srcBase, srcRow: srcRow, srcW: width, srcH: height,
+                              dstBase: dstBase, dstRow: dstRow, dstW: dstW, dstH: dstH)
             return target
         }
 

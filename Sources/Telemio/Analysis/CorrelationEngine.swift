@@ -166,12 +166,17 @@ struct CorrelationEngine: Sendable {
         "Buyer action · date open", "Action with owner and date", "Next step accepted", "Proposal declined", "Seller proposed a step", "Agreement qualified"
     ]
 
+    private static let unknownBodyKeywords = [
+        "shoulder", "posture", "lean", "hand", "wrist", "fidget", "repetitive", "arm "
+    ]
+
     init(lines: [TranscriptLine], events: [MotionEvent], voice: [VoicePoint], milestones: [Milestone],
          through: Double = .infinity, live: Bool = false, microphone: [VoicePoint] = [],
          recordingTrack: Int? = nil, roles: SearchRoles = .init(), duration: Double = .infinity,
          reactions: [SearchReaction] = []) {
         var all: [Cue] = []
         guard duration >= 0, through >= 0 else { cues = []; return }
+        all.reserveCapacity(lines.count + events.count + milestones.count + voice.count / 8)
         let through = min(duration, through)
         let ordered = lines.filter {
             $0.start.isFinite && $0.end.isFinite && $0.start >= 0 && $0.end >= $0.start && $0.start <= duration && min($0.end, duration) <= through &&
@@ -191,9 +196,15 @@ struct CorrelationEngine: Sendable {
         }
         for event in events where event.isConfirmed(through: through) && event.end <= through {
             if Task.isCancelled { break }
-            let lower = event.label.lowercased()
-            let body = event.modality == .posture || (event.modality == .unknown &&
-                ["shoulder", "posture", "lean", "hand", "wrist", "fidget", "repetitive", "arm "].contains(where: lower.contains))
+            let body: Bool
+            if event.modality == .posture {
+                body = true
+            } else if event.modality == .unknown {
+                let lower = event.label.lowercased()
+                body = Self.unknownBodyKeywords.contains(where: lower.contains)
+            } else {
+                body = false
+            }
             let safe = Self.motions.contains(event.label) ? event.label : (body ? "Body movement" : "Facial movement")
             all.append(Cue(kind: body ? .posture : .motion, start: event.start, end: event.end,
                            label: safe, change: event.change, track: event.track,
@@ -255,9 +266,57 @@ struct CorrelationEngine: Sendable {
         }
     }
 
+    @inline(__always)
+    private static func median3(_ a: Double, _ b: Double, _ c: Double) -> Double {
+        max(min(a, b), min(max(a, b), c))
+    }
+
+    /// In-place Quickselect placing the k-th smallest element at `a[k]` with all
+    /// smaller elements in `0..<k`. O(n) average with zero heap allocations.
+    private static func quickselect(_ a: UnsafeMutablePointer<Double>, count n: Int, k: Int) {
+        var lo = 0
+        var hi = n - 1
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            // Median-of-three pivot
+            if a[mid] < a[lo] { swap(&a[mid], &a[lo]) }
+            if a[hi] < a[lo] { swap(&a[hi], &a[lo]) }
+            if a[hi] < a[mid] { swap(&a[hi], &a[mid]) }
+            let pivot = a[mid]
+            var i = lo
+            var j = hi
+            while true {
+                while a[i] < pivot { i += 1 }
+                while a[j] > pivot { j -= 1 }
+                if i >= j { break }
+                let tmp = a[i]; a[i] = a[j]; a[j] = tmp
+                i += 1
+                j -= 1
+            }
+            if k <= j {
+                hi = j
+            } else {
+                lo = j + 1
+            }
+        }
+    }
+
+    private static func medianInPlace(_ a: UnsafeMutablePointer<Double>, count n: Int) -> Double {
+        let mid = n >> 1
+        quickselect(a, count: n, k: mid)
+        let upper = a[mid]
+        if (n & 1) != 0 { return upper }
+        var lower = a[0]
+        for i in 1..<mid where a[i] > lower { lower = a[i] }
+        return (lower + upper) * 0.5
+    }
+
     private static func median(_ items: [Double]) -> Double {
-        let sorted = items.sorted()
-        return (sorted[(items.count - 1) / 2] + sorted[items.count / 2]) / 2
+        var copy = items
+        let count = copy.count
+        return copy.withUnsafeMutableBufferPointer { buf in
+            medianInPlace(buf.baseAddress!, count: count)
+        }
     }
 
     // Compare rolling 300 ms medians with the preceding six seconds of usable mix.
@@ -265,74 +324,135 @@ struct CorrelationEngine: Sendable {
     // measurable audio on both sides and contiguous windows below the fixed floor.
     private static func audio(_ points: [VoicePoint], through: Double, source: SearchAudio,
                               recordingTrack: Int?, into result: inout [Cue]) {
-        var recent: [VoicePoint] = []
+        // Fixed 64-slot power-of-2 ring buffers (holds up to 63 samples; NaN = invalid).
+        var pitchRing = [Double](repeating: .nan, count: 64)
+        var levelRing = [Double](repeating: .nan, count: 64)
+        var scratch = [Double](repeating: 0, count: 64)
+        var ringHead = 0
+        var ringCount = 0
+        var lastPoint: VoicePoint?
         var lowStart: Double?
         var previous: Double?
         var nextTest = 0.0
-        var lastDirection: [Kind: Int] = [:]
-        for point in points where point.time.isFinite && point.time >= 0 && point.time <= through {
-            if Task.isCancelled { return }
-            let now = point.time
-            if let previous {
-                if now <= previous { continue }
-                if abs(now - previous - 0.1) > 0.005 {
-                    recent.removeAll(keepingCapacity: true)
-                    lowStart = nil
-                    lastDirection.removeAll(keepingCapacity: true)
-                }
-            }
-            previous = now
-            if let quiet = point.quiet(below: -46) {
-                if quiet {
-                    if lowStart == nil, let before = recent.last, let prior = before.levelDB,
-                       prior.isFinite, prior > -46 { lowStart = before.refinedQuietStart }
-                } else if let start = lowStart {
-                    let end = point.refinedQuietEnd
-                    if end - start >= 0.19999 {
-                        result.append(Cue(kind: .quiet, start: start, end: end, label: source == .microphone ? "Quiet microphone" : "Quiet mix",
-                                          confirmation: now, audio: source, recordingTrack: recordingTrack))
-                    }
-                    lowStart = nil
-                }
-            } else { lowStart = nil }
+        var lastPitchIdx: Int?
+        var lastLevelIdx: Int?
 
-            recent.append(point)
-            if recent.count > 63 { recent.removeFirst(recent.count - 63) }
-            guard recent.count >= 8, now >= nextTest else { continue }
-            nextTest = now + 0.299
-            for kind in [Kind.pitch, .level] {
-                func valid(_ p: VoicePoint) -> Double? {
-                    if kind == .pitch {
-                        guard let hz = p.usablePitch, hz.isFinite, (65...400).contains(hz) else { return nil }
-                        return hz
+        pitchRing.withUnsafeMutableBufferPointer { pBuf in
+            levelRing.withUnsafeMutableBufferPointer { lBuf in
+                scratch.withUnsafeMutableBufferPointer { sBuf in
+                    let pRing = pBuf.baseAddress!
+                    let lRing = lBuf.baseAddress!
+                    let refPtr = sBuf.baseAddress!
+
+                    @inline(__always)
+                    func evaluateChannel(ring: UnsafeMutablePointer<Double>, kind: Kind,
+                                         now: Double, lastIdx: inout Int?) {
+                        let tail0 = ring[(ringHead + ringCount - 3) & 63]
+                        let tail1 = ring[(ringHead + ringCount - 2) & 63]
+                        let tail2 = ring[(ringHead + ringCount - 1) & 63]
+                        guard !tail0.isNaN && !tail1.isNaN && !tail2.isNaN else {
+                            lastIdx = nil
+                            return
+                        }
+                        let refLen = ringCount - 3
+                        var refCount = 0
+                        for i in 0..<refLen {
+                            let v = ring[(ringHead + i) & 63]
+                            if !v.isNaN {
+                                refPtr[refCount] = v
+                                refCount += 1
+                            }
+                        }
+                        guard refCount >= 5 else {
+                            lastIdx = nil
+                            return
+                        }
+                        let before = medianInPlace(refPtr, count: refCount)
+                        let current = median3(tail0, tail1, tail2)
+                        let change = kind == .pitch ? (current / before - 1) * 100 : current - before
+                        let minimum = kind == .pitch ? 5.0 : 3.0
+                        guard abs(change) >= minimum else {
+                            lastIdx = nil
+                            return
+                        }
+                        let sign = change > 0 ? 1.0 : -1.0
+                        let cue = Cue(kind: kind, start: max(0, now - 0.3), end: now, label: kind.rawValue,
+                                      change: change, reference: before, current: current,
+                                      audio: source, recordingTrack: recordingTrack)
+                        if let idx = lastIdx, let old = result[idx].change,
+                           old * sign > 0, now - result[idx].end < 1.2 {
+                            if abs(change) > abs(old) { result[idx] = cue }
+                        } else {
+                            lastIdx = result.count
+                            result.append(cue)
+                        }
                     }
-                    guard let db = p.levelDB, db.isFinite, (-100...12).contains(db) else { return nil }
-                    return db
-                }
-                let latest = recent.suffix(3).compactMap(valid)
-                let reference = recent.dropLast(3).compactMap(valid)
-                guard latest.count == 3, reference.count >= 5 else {
-                    lastDirection[kind] = nil
-                    continue
-                }
-                let before = median(reference), current = median(latest)
-                let change = kind == .pitch ? (current / before - 1) * 100 : current - before
-                let minimum = kind == .pitch ? 5.0 : 3.0
-                guard abs(change) >= minimum else {
-                    lastDirection[kind] = nil
-                    continue
-                }
-                let sign = change > 0 ? 1 : -1
-                let cue = Cue(kind: kind, start: max(0, now - 0.3), end: now, label: kind.rawValue,
-                              change: change, reference: before, current: current, audio: source, recordingTrack: recordingTrack)
-                // Retain the strongest measurement of a run, including peaks
-                // that exceed the selected threshold only after the onset.
-                if let idx = lastDirection[kind], let old = result[idx].change,
-                   old * Double(sign) > 0, now - result[idx].end < 1.2 {
-                    if abs(change) > abs(old) { result[idx] = cue }
-                } else {
-                    lastDirection[kind] = result.count
-                    result.append(cue)
+
+                    let quietLabel = source == .microphone ? "Quiet microphone" : "Quiet mix"
+                    var checkIter = 0
+                    for point in points {
+                        let now = point.time
+                        guard now.isFinite && now >= 0 && now <= through else { continue }
+                        checkIter &+= 1
+                        if (checkIter & 255) == 0 && Task.isCancelled { return }
+                        if let prev = previous {
+                            if now <= prev { continue }
+                            if abs(now - prev - 0.1) > 0.005 {
+                                ringHead = 0
+                                ringCount = 0
+                                lastPoint = nil
+                                lowStart = nil
+                                lastPitchIdx = nil
+                                lastLevelIdx = nil
+                            }
+                        }
+                        previous = now
+                        if let quiet = point.quiet(below: -46) {
+                            if quiet {
+                                if lowStart == nil, let before = lastPoint, let prior = before.levelDB,
+                                   prior.isFinite, prior > -46 { lowStart = before.refinedQuietStart }
+                            } else if let start = lowStart {
+                                let end = point.refinedQuietEnd
+                                if end - start >= 0.19999 {
+                                    result.append(Cue(kind: .quiet, start: start, end: end, label: quietLabel,
+                                                      confirmation: now, audio: source, recordingTrack: recordingTrack))
+                                }
+                                lowStart = nil
+                            }
+                        } else {
+                            lowStart = nil
+                        }
+
+                        let pVal: Double
+                        if let hz = point.usablePitch, hz.isFinite, hz >= 65 && hz <= 400 {
+                            pVal = hz
+                        } else {
+                            pVal = .nan
+                        }
+                        let lVal: Double
+                        if let db = point.levelDB, db.isFinite, db >= -100 && db <= 12 {
+                            lVal = db
+                        } else {
+                            lVal = .nan
+                        }
+                        if ringCount < 63 {
+                            let slot = (ringHead + ringCount) & 63
+                            pRing[slot] = pVal
+                            lRing[slot] = lVal
+                            ringCount += 1
+                        } else {
+                            let slot = (ringHead + 63) & 63
+                            pRing[slot] = pVal
+                            lRing[slot] = lVal
+                            ringHead = (ringHead + 1) & 63
+                        }
+                        lastPoint = point
+
+                        guard ringCount >= 8, now >= nextTest else { continue }
+                        nextTest = now + 0.299
+                        evaluateChannel(ring: pRing, kind: .pitch, now: now, lastIdx: &lastPitchIdx)
+                        evaluateChannel(ring: lRing, kind: .level, now: now, lastIdx: &lastLevelIdx)
+                    }
                 }
             }
         }

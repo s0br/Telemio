@@ -26,19 +26,172 @@ final class CoreMLFaceEngine: @unchecked Sendable {
     static let detectorHeight = 384
     static let landmarkSize = 256
 
-    // MARK: - Shared Resources (Device, Compiled Metal Shaders, Cached MLModels)
+    /// Zero-allocation reusable single-tensor `MLFeatureProvider` avoiding
+    /// `MLDictionaryFeatureProvider` dictionary/value allocations per frame.
+    private final class SingleFeatureProvider: NSObject, MLFeatureProvider {
+        let featureNames: Set<String>
+        private let name: String
+        private let value: MLFeatureValue
+
+        init(name: String, array: MLMultiArray) {
+            self.name = name
+            self.featureNames = [name]
+            self.value = MLFeatureValue(multiArray: array)
+        }
+
+        func featureValue(for featureName: String) -> MLFeatureValue? {
+            featureName == name ? value : nil
+        }
+    }
+
+    private struct SurfaceTensor {
+        let pixelBuffer: CVPixelBuffer
+        let texture: MTLTexture
+        let array: MLMultiArray
+        let provider: SingleFeatureProvider
+    }
+
+    // MARK: - Independent Model Cache (Loads Concurrently With Metal Device Initialization)
+
+    private final class ModelCache: @unchecked Sendable {
+        static let shared = ModelCache()
+
+        private let condition = NSCondition()
+        private var detectors: [Int: MLModel] = [:]
+        private var landmarks: [Int: MLModel] = [:]
+        private var loadingDetectors: Set<Int> = []
+        private var loadingLandmarks: Set<Int> = []
+
+        func hasDetector(computeUnits: MLComputeUnits) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            return detectors[computeUnits.rawValue] != nil
+        }
+
+        func hasLandmarks(computeUnits: MLComputeUnits) -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            return landmarks[computeUnits.rawValue] != nil
+        }
+
+        func loadDetector(url: URL, computeUnits: MLComputeUnits) throws -> MLModel {
+            let key = computeUnits.rawValue
+            condition.lock()
+            while true {
+                if let existing = detectors[key] {
+                    condition.unlock()
+                    return existing
+                }
+                if !loadingDetectors.contains(key) {
+                    loadingDetectors.insert(key)
+                    condition.unlock()
+                    break
+                }
+                condition.wait()
+            }
+            let result = Result {
+                let cfg = MLModelConfiguration()
+                cfg.computeUnits = computeUnits
+                return try MLModel(contentsOf: url, configuration: cfg)
+            }
+            condition.lock()
+            loadingDetectors.remove(key)
+            if case .success(let model) = result { detectors[key] = model }
+            condition.broadcast()
+            condition.unlock()
+            return try result.get()
+        }
+
+        func loadLandmarks(url: URL, computeUnits: MLComputeUnits) throws -> MLModel {
+            let key = computeUnits.rawValue
+            condition.lock()
+            while true {
+                if let existing = landmarks[key] {
+                    condition.unlock()
+                    return existing
+                }
+                if !loadingLandmarks.contains(key) {
+                    loadingLandmarks.insert(key)
+                    condition.unlock()
+                    break
+                }
+                condition.wait()
+            }
+            let result = Result {
+                let cfg = MLModelConfiguration()
+                cfg.computeUnits = computeUnits
+                return try MLModel(contentsOf: url, configuration: cfg)
+            }
+            condition.lock()
+            loadingLandmarks.remove(key)
+            if case .success(let model) = result { landmarks[key] = model }
+            condition.broadcast()
+            condition.unlock()
+            return try result.get()
+        }
+
+        func loadPair(detectorURL: URL, landmarksURL: URL,
+                      detectorUnits: MLComputeUnits,
+                      landmarkUnits: MLComputeUnits) throws -> (detector: MLModel, landmarks: MLModel) {
+            let detCached = hasDetector(computeUnits: detectorUnits)
+            let lmCached = hasLandmarks(computeUnits: landmarkUnits)
+            if detCached && lmCached {
+                return (try loadDetector(url: detectorURL, computeUnits: detectorUnits),
+                        try loadLandmarks(url: landmarksURL, computeUnits: landmarkUnits))
+            }
+            if detCached {
+                return (try loadDetector(url: detectorURL, computeUnits: detectorUnits),
+                        try loadLandmarks(url: landmarksURL, computeUnits: landmarkUnits))
+            }
+            if lmCached {
+                return (try loadDetector(url: detectorURL, computeUnits: detectorUnits),
+                        try loadLandmarks(url: landmarksURL, computeUnits: landmarkUnits))
+            }
+            let group = DispatchGroup()
+            let resultLock = NSLock()
+            var detResult: Result<MLModel, Error>?
+            var lmResult: Result<MLModel, Error>?
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = Result { try self.loadDetector(url: detectorURL, computeUnits: detectorUnits) }
+                resultLock.withLock { detResult = res }
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = Result { try self.loadLandmarks(url: landmarksURL, computeUnits: landmarkUnits) }
+                resultLock.withLock { lmResult = res }
+                group.leave()
+            }
+            group.wait()
+            guard let dr = detResult, let lr = lmResult else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return (try dr.get(), try lr.get())
+        }
+    }
+
+    // MARK: - Shared Resources (Device, Compiled Metal Shaders)
 
     private final class SharedResources: @unchecked Sendable {
+        struct BufferPipelines: Sendable {
+            let nv12YuNet: MTLComputePipelineState
+            let nv12Crop: MTLComputePipelineState
+            let bgraYuNet: MTLComputePipelineState
+            let bgraCrop: MTLComputePipelineState
+        }
+
         let device: MTLDevice
-        let nv12YuNetPipeline: MTLComputePipelineState
-        let nv12CropPipeline: MTLComputePipelineState
-        let bgraYuNetPipeline: MTLComputePipelineState
-        let bgraCropPipeline: MTLComputePipelineState
+        let nv12YuNetTexPipeline: MTLComputePipelineState
+        let nv12CropTexPipeline: MTLComputePipelineState
+        let bgraYuNetTexPipeline: MTLComputePipelineState
+        let bgraCropTexPipeline: MTLComputePipelineState
         let detectorURL: URL
         let landmarksURL: URL
 
-        private let lock = NSLock()
-        private var models: [Int: (detector: MLModel, landmarks: MLModel)] = [:]
+        private let condition = NSCondition()
+        private var cachedBufferPipelines: BufferPipelines?
+        private var attemptedBufferPipelines = false
 
         init?() {
             if ProcessInfo.processInfo.environment["TELEMIO_DISABLE_COREML"] == "1" {
@@ -46,7 +199,32 @@ final class CoreMLFaceEngine: @unchecked Sendable {
             }
             guard let urls = CoreMLFaceEngine.locateModels(),
                   let device = MTLCreateSystemDefaultDevice(),
-                  let library = try? device.makeLibrary(source: Self.metalSource, options: nil),
+                  let library = try? device.makeLibrary(source: Self.texMetalSource, options: nil),
+                  let f5 = library.makeFunction(name: "nv12_to_yunet_bgr_tex"),
+                  let f6 = library.makeFunction(name: "nv12_crop_faces_rgb_tex"),
+                  let f7 = library.makeFunction(name: "bgra_to_yunet_bgr_tex"),
+                  let f8 = library.makeFunction(name: "bgra_crop_faces_rgb_tex"),
+                  let p5 = try? device.makeComputePipelineState(function: f5),
+                  let p6 = try? device.makeComputePipelineState(function: f6),
+                  let p7 = try? device.makeComputePipelineState(function: f7),
+                  let p8 = try? device.makeComputePipelineState(function: f8) else {
+                return nil
+            }
+            self.device = device
+            self.nv12YuNetTexPipeline = p5
+            self.nv12CropTexPipeline = p6
+            self.bgraYuNetTexPipeline = p7
+            self.bgraCropTexPipeline = p8
+            self.detectorURL = urls.detector
+            self.landmarksURL = urls.landmarks
+        }
+
+        func bufferPipelines() -> BufferPipelines? {
+            condition.lock()
+            defer { condition.unlock() }
+            if attemptedBufferPipelines { return cachedBufferPipelines }
+            attemptedBufferPipelines = true
+            guard let library = try? device.makeLibrary(source: Self.bufferMetalSource, options: nil),
                   let f1 = library.makeFunction(name: "nv12_to_yunet_bgr"),
                   let f2 = library.makeFunction(name: "nv12_crop_faces_rgb"),
                   let f3 = library.makeFunction(name: "bgra_to_yunet_bgr"),
@@ -57,33 +235,12 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                   let p4 = try? device.makeComputePipelineState(function: f4) else {
                 return nil
             }
-            self.device = device
-            self.nv12YuNetPipeline = p1
-            self.nv12CropPipeline = p2
-            self.bgraYuNetPipeline = p3
-            self.bgraCropPipeline = p4
-            self.detectorURL = urls.detector
-            self.landmarksURL = urls.landmarks
+            let built = BufferPipelines(nv12YuNet: p1, nv12Crop: p2, bgraYuNet: p3, bgraCrop: p4)
+            cachedBufferPipelines = built
+            return built
         }
 
-        func loadModels(computeUnits: MLComputeUnits) throws -> (detector: MLModel, landmarks: MLModel) {
-            let key = computeUnits.rawValue
-            if let existing = lock.withLock({ models[key] }) {
-                return existing
-            }
-            let cfg = MLModelConfiguration()
-            cfg.computeUnits = computeUnits
-            let det = try MLModel(contentsOf: detectorURL, configuration: cfg)
-            let lm = try MLModel(contentsOf: landmarksURL, configuration: cfg)
-            return lock.withLock {
-                if let existing = models[key] { return existing }
-                let pair = (det, lm)
-                models[key] = pair
-                return pair
-            }
-        }
-
-        private static let metalSource = """
+        private static let metalPrelude = """
         #include <metal_stdlib>
         using namespace metal;
 
@@ -127,6 +284,100 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                           clamp(yv - 0.1873f * cb - 0.4681f * cr, 0.0f, 1.0f),
                           clamp(yv + 1.8556f * cb, 0.0f, 1.0f));
         }
+        """
+
+        private static let texMetalSource = metalPrelude + """
+
+        kernel void nv12_to_yunet_bgr_tex(
+            texture2d<float, access::sample> yTex [[texture(0)]],
+            texture2d<float, access::sample> uvTex [[texture(1)]],
+            texture2d<half, access::write> outTex [[texture(2)]],
+            constant YuNetParams &params [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]])
+        {
+            if (gid.x >= params.dstW || gid.y >= params.dstH) return;
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 uprightUV = (float2(gid) + 0.5f) / float2(params.dstW, params.dstH);
+            float2 rawUV = orientUV(uprightUV, params.orientation);
+            float3 rgb = sampleNV12_RGB(yTex, uvTex, s, rawUV, params.isFullRange) * 255.0f;
+            outTex.write(half4(half(rgb.b), 0.0h, 0.0h, 0.0h), uint2(gid.x, gid.y));
+            outTex.write(half4(half(rgb.g), 0.0h, 0.0h, 0.0h), uint2(gid.x, params.dstH + gid.y));
+            outTex.write(half4(half(rgb.r), 0.0h, 0.0h, 0.0h), uint2(gid.x, 2 * params.dstH + gid.y));
+        }
+
+        kernel void bgra_to_yunet_bgr_tex(
+            texture2d<float, access::sample> bgraTex [[texture(0)]],
+            texture2d<half, access::write> outTex [[texture(1)]],
+            constant YuNetParams &params [[buffer(0)]],
+            uint2 gid [[thread_position_in_grid]])
+        {
+            if (gid.x >= params.dstW || gid.y >= params.dstH) return;
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float2 uprightUV = (float2(gid) + 0.5f) / float2(params.dstW, params.dstH);
+            float2 rawUV = orientUV(uprightUV, params.orientation);
+            float3 rgb = bgraTex.sample(s, rawUV).rgb * 255.0f;
+            outTex.write(half4(half(rgb.b), 0.0h, 0.0h, 0.0h), uint2(gid.x, gid.y));
+            outTex.write(half4(half(rgb.g), 0.0h, 0.0h, 0.0h), uint2(gid.x, params.dstH + gid.y));
+            outTex.write(half4(half(rgb.r), 0.0h, 0.0h, 0.0h), uint2(gid.x, 2 * params.dstH + gid.y));
+        }
+
+        kernel void nv12_crop_faces_rgb_tex(
+            texture2d<float, access::sample> yTex [[texture(0)]],
+            texture2d<float, access::sample> uvTex [[texture(1)]],
+            texture2d<half, access::write> outTex [[texture(2)]],
+            constant CropParams *crops [[buffer(0)]],
+            constant uint &faceCount [[buffer(1)]],
+            constant float2 &orientedSize [[buffer(2)]],
+            uint3 gid [[thread_position_in_grid]])
+        {
+            uint b = gid.z;
+            if (gid.x >= 256 || gid.y >= 256 || b >= faceCount) return;
+            CropParams c = crops[b];
+            float nx = (float(gid.x) + 0.5f) / 256.0f - 0.5f;
+            float ny = (float(gid.y) + 0.5f) / 256.0f - 0.5f;
+            float dx = (nx * c.cosA - ny * c.sinA) * c.side;
+            float dy = (nx * c.sinA + ny * c.cosA) * c.side;
+            float2 uprightUV = float2(c.cx + dx, c.cy + dy) / orientedSize;
+            float3 rgb = float3(0.0f);
+            if (uprightUV.x >= 0.0f && uprightUV.x <= 1.0f && uprightUV.y >= 0.0f && uprightUV.y <= 1.0f) {
+                constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+                rgb = sampleNV12_RGB(yTex, uvTex, s, orientUV(uprightUV, c.orientation), c.isFullRange);
+            }
+            uint yBase = b * 768 + gid.y;
+            outTex.write(half4(half(rgb.r), 0.0h, 0.0h, 0.0h), uint2(gid.x, yBase));
+            outTex.write(half4(half(rgb.g), 0.0h, 0.0h, 0.0h), uint2(gid.x, yBase + 256));
+            outTex.write(half4(half(rgb.b), 0.0h, 0.0h, 0.0h), uint2(gid.x, yBase + 512));
+        }
+
+        kernel void bgra_crop_faces_rgb_tex(
+            texture2d<float, access::sample> bgraTex [[texture(0)]],
+            texture2d<half, access::write> outTex [[texture(1)]],
+            constant CropParams *crops [[buffer(0)]],
+            constant uint &faceCount [[buffer(1)]],
+            constant float2 &orientedSize [[buffer(2)]],
+            uint3 gid [[thread_position_in_grid]])
+        {
+            uint b = gid.z;
+            if (gid.x >= 256 || gid.y >= 256 || b >= faceCount) return;
+            CropParams c = crops[b];
+            float nx = (float(gid.x) + 0.5f) / 256.0f - 0.5f;
+            float ny = (float(gid.y) + 0.5f) / 256.0f - 0.5f;
+            float dx = (nx * c.cosA - ny * c.sinA) * c.side;
+            float dy = (nx * c.sinA + ny * c.cosA) * c.side;
+            float2 uprightUV = float2(c.cx + dx, c.cy + dy) / orientedSize;
+            float3 rgb = float3(0.0f);
+            if (uprightUV.x >= 0.0f && uprightUV.x <= 1.0f && uprightUV.y >= 0.0f && uprightUV.y <= 1.0f) {
+                constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+                rgb = bgraTex.sample(s, orientUV(uprightUV, c.orientation)).rgb;
+            }
+            uint yBase = b * 768 + gid.y;
+            outTex.write(half4(half(rgb.r), 0.0h, 0.0h, 0.0h), uint2(gid.x, yBase));
+            outTex.write(half4(half(rgb.g), 0.0h, 0.0h, 0.0h), uint2(gid.x, yBase + 256));
+            outTex.write(half4(half(rgb.b), 0.0h, 0.0h, 0.0h), uint2(gid.x, yBase + 512));
+        }
+        """
+
+        private static let bufferMetalSource = metalPrelude + """
 
         kernel void nv12_to_yunet_bgr(
             texture2d<float, access::sample> yTex [[texture(0)]],
@@ -226,10 +477,83 @@ final class CoreMLFaceEngine: @unchecked Sendable {
         """
     }
 
-    private static let sharedResources: SharedResources? = SharedResources()
+    private static let sharedLock = NSLock()
+    private static var _sharedResources: SharedResources?
+    private static var _sharedInitialized = false
+
+    private static var sharedResources: SharedResources? {
+        sharedLock.lock()
+        if _sharedInitialized {
+            let res = _sharedResources
+            sharedLock.unlock()
+            return res
+        }
+        sharedLock.unlock()
+        let created = SharedResources()
+        sharedLock.lock()
+        if !_sharedInitialized {
+            _sharedResources = created
+            _sharedInitialized = true
+        }
+        let res = _sharedResources
+        sharedLock.unlock()
+        return res
+    }
+
+    private static let cachedModelURLs: (detector: URL, landmarks: URL)? = {
+        if ProcessInfo.processInfo.environment["TELEMIO_DISABLE_COREML"] == "1" {
+            return nil
+        }
+        return locateModels()
+    }()
+
+    /// Cheap file-only check that does not touch Metal or CoreML on the caller's thread.
+    static var canAttemptLoad: Bool { cachedModelURLs != nil }
 
     /// True when Metal and both compiled CoreML models are present on disk.
     static var isAvailable: Bool { sharedResources != nil }
+
+    static func hasCachedResources(detectorUnits: MLComputeUnits, landmarkUnits: MLComputeUnits) -> Bool {
+        sharedLock.lock()
+        let ready = _sharedInitialized && _sharedResources != nil
+        sharedLock.unlock()
+        guard ready else { return false }
+        return ModelCache.shared.hasDetector(computeUnits: detectorUnits) &&
+            ModelCache.shared.hasLandmarks(computeUnits: landmarkUnits)
+    }
+
+    static func hasCachedModels(computeUnits: MLComputeUnits) -> Bool {
+        ModelCache.shared.hasDetector(computeUnits: computeUnits) &&
+            ModelCache.shared.hasLandmarks(computeUnits: computeUnits)
+    }
+
+    static func hasCachedLandmarks(computeUnits: MLComputeUnits) -> Bool {
+        ModelCache.shared.hasLandmarks(computeUnits: computeUnits)
+    }
+
+    /// Concurrently warms Metal device/pipelines and CoreML models so cold-start
+    /// initialization overlaps Metal shader setup with MLModel loading.
+    static func warmUp(detectorUnits: MLComputeUnits, landmarkUnits: MLComputeUnits) -> Bool {
+        guard let urls = cachedModelURLs else { return false }
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = Self.sharedResources
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? ModelCache.shared.loadDetector(url: urls.detector, computeUnits: detectorUnits)
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? ModelCache.shared.loadLandmarks(url: urls.landmarks, computeUnits: landmarkUnits)
+            group.leave()
+        }
+        group.wait()
+        return hasCachedResources(detectorUnits: detectorUnits, landmarkUnits: landmarkUnits)
+    }
 
     static func locateModels() -> (detector: URL, landmarks: URL)? {
         let fm = FileManager.default
@@ -416,21 +740,68 @@ final class CoreMLFaceEngine: @unchecked Sendable {
     private var textureCache: CVMetalTextureCache
     private let detectorModel: MLModel
     private let landmarksModel: MLModel
-    private let yunetBuffer: MTLBuffer
-    private let yunetArray: MLMultiArray
-    private let facesBuffer: MTLBuffer
+    private let yunetSurface: SurfaceTensor?
+    private let yunetBuffer: MTLBuffer?
+    private let yunetProvider: SingleFeatureProvider
+    private var faceSurfaces: [Int: SurfaceTensor] = [:]
+    private let facesBuffer: MTLBuffer?
+    private let faceProviders: [Int: SingleFeatureProvider]
     private let cropParamsBuffer: MTLBuffer
-    private let faceArrays: [Int: MLMultiArray]
+    private let useSurfaces: Bool
+    private var framesProcessed = 0
     private var uploadTexture: MTLTexture?
     private var uploadSize: (width: Int, height: Int) = (0, 0)
     private var cropPointsScratch: [(Float, Float, Float)] = []
+    private var leftEyeScratch: [CGPoint] = []
+    private var rightEyeScratch: [CGPoint] = []
+    private var leftBrowScratch: [CGPoint] = []
+    private var rightBrowScratch: [CGPoint] = []
+    private var innerLipsScratch: [CGPoint] = []
+    private var outerLipsScratch: [CGPoint] = []
 
     let computeUnits: MLComputeUnits
 
-    init?(computeUnits: MLComputeUnits = .cpuAndNeuralEngine) {
+    private static func makeSurfaceTensor(device: MTLDevice, width: Int, height: Int,
+                                          shape: [NSNumber], featureName: String) -> SurfaceTensor? {
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var pb: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_OneComponent16Half,
+                                  attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let pb,
+              let ioSurface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else {
+            return nil
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float,
+                                                            width: width, height: height, mipmapped: false)
+        desc.usage = [.shaderWrite, .shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc, iosurface: ioSurface, plane: 0) else {
+            return nil
+        }
+        let arr = MLMultiArray(pixelBuffer: pb, shape: shape)
+        return SurfaceTensor(pixelBuffer: pb, texture: tex, array: arr,
+                             provider: SingleFeatureProvider(name: featureName, array: arr))
+    }
+
+    convenience init?(computeUnits: MLComputeUnits = .cpuAndNeuralEngine) {
+        self.init(detectorUnits: computeUnits, landmarkUnits: computeUnits)
+    }
+
+    init?(detectorUnits: MLComputeUnits, landmarkUnits: MLComputeUnits) {
+        guard let urls = Self.cachedModelURLs else { return nil }
+        // On cold start, overlap Metal device/PSO setup with CoreML model loading.
+        if !Self.hasCachedResources(detectorUnits: detectorUnits, landmarkUnits: landmarkUnits) {
+            _ = Self.warmUp(detectorUnits: detectorUnits, landmarkUnits: landmarkUnits)
+        }
         guard let shared = Self.sharedResources,
               let queue = shared.device.makeCommandQueue(),
-              let models = try? shared.loadModels(computeUnits: computeUnits) else {
+              let models = try? ModelCache.shared.loadPair(detectorURL: urls.detector,
+                                                           landmarksURL: urls.landmarks,
+                                                           detectorUnits: detectorUnits,
+                                                           landmarkUnits: landmarkUnits) else {
             return nil
         }
         var cache: CVMetalTextureCache?
@@ -438,12 +809,50 @@ final class CoreMLFaceEngine: @unchecked Sendable {
               let cache else {
             return nil
         }
+        let pBytes = MemoryLayout<CropParams>.stride * 8
+        guard let pBuf = shared.device.makeBuffer(length: pBytes, options: .storageModeShared) else {
+            return nil
+        }
+
+        // Prefer zero-copy IOSurface-backed CVPixelBuffer MLMultiArrays (eliminates
+        // per-call CoreML CPU->ANE IOSurface copy, >2x faster YuNet on ANE).
+        let ySurf = Self.makeSurfaceTensor(
+            device: shared.device,
+            width: Self.detectorWidth,
+            height: 3 * Self.detectorHeight,
+            shape: [1, 3, NSNumber(value: Self.detectorHeight), NSNumber(value: Self.detectorWidth)],
+            featureName: "image"
+        )
+
+        if let ySurf {
+            self.resources = shared
+            self.commandQueue = queue
+            self.textureCache = cache
+            self.detectorModel = models.detector
+            self.landmarksModel = models.landmarks
+            self.yunetSurface = ySurf
+            self.yunetBuffer = nil
+            self.yunetProvider = ySurf.provider
+            self.facesBuffer = nil
+            self.faceProviders = [:]
+            self.cropParamsBuffer = pBuf
+            self.useSurfaces = true
+            self.computeUnits = landmarkUnits
+            self.cropPointsScratch.reserveCapacity(478)
+            self.leftEyeScratch.reserveCapacity(Self.leftEyeIndices.count)
+            self.rightEyeScratch.reserveCapacity(Self.rightEyeIndices.count)
+            self.leftBrowScratch.reserveCapacity(Self.leftBrowIndices.count)
+            self.rightBrowScratch.reserveCapacity(Self.rightBrowIndices.count)
+            self.innerLipsScratch.reserveCapacity(Self.innerLipsIndices.count)
+            self.outerLipsScratch.reserveCapacity(Self.outerLipsIndices.count)
+            return
+        }
+
         let yBytes = (3 * Self.detectorHeight * Self.detectorWidth * MemoryLayout<Float16>.stride + 4095) & ~4095
         let fBytes = (8 * 3 * Self.landmarkSize * Self.landmarkSize * MemoryLayout<Float16>.stride + 4095) & ~4095
-        let pBytes = MemoryLayout<CropParams>.stride * 8
-        guard let yBuf = shared.device.makeBuffer(length: yBytes, options: .storageModeShared),
-              let fBuf = shared.device.makeBuffer(length: fBytes, options: .storageModeShared),
-              let pBuf = shared.device.makeBuffer(length: pBytes, options: .storageModeShared) else {
+        guard shared.bufferPipelines() != nil,
+              let yBuf = shared.device.makeBuffer(length: yBytes, options: .storageModeShared),
+              let fBuf = shared.device.makeBuffer(length: fBytes, options: .storageModeShared) else {
             return nil
         }
         do {
@@ -459,10 +868,10 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                 ],
                 deallocator: nil
             )
-            var arrays: [Int: MLMultiArray] = [:]
+            var providers: [Int: SingleFeatureProvider] = [:]
             let plane = Self.landmarkSize * Self.landmarkSize
             for batch in [1, 2, 4, 8] {
-                arrays[batch] = try MLMultiArray(
+                let arr = try MLMultiArray(
                     dataPointer: fBuf.contents(),
                     shape: [NSNumber(value: batch), 3, NSNumber(value: Self.landmarkSize), NSNumber(value: Self.landmarkSize)],
                     dataType: .float16,
@@ -474,22 +883,44 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                     ],
                     deallocator: nil
                 )
+                providers[batch] = SingleFeatureProvider(name: "faces", array: arr)
             }
             self.resources = shared
             self.commandQueue = queue
             self.textureCache = cache
             self.detectorModel = models.detector
             self.landmarksModel = models.landmarks
+            self.yunetSurface = nil
             self.yunetBuffer = yBuf
-            self.yunetArray = yArr
+            self.yunetProvider = SingleFeatureProvider(name: "image", array: yArr)
             self.facesBuffer = fBuf
+            self.faceProviders = providers
             self.cropParamsBuffer = pBuf
-            self.faceArrays = arrays
-            self.computeUnits = computeUnits
+            self.useSurfaces = false
+            self.computeUnits = landmarkUnits
             self.cropPointsScratch.reserveCapacity(478)
+            self.leftEyeScratch.reserveCapacity(Self.leftEyeIndices.count)
+            self.rightEyeScratch.reserveCapacity(Self.rightEyeIndices.count)
+            self.leftBrowScratch.reserveCapacity(Self.leftBrowIndices.count)
+            self.rightBrowScratch.reserveCapacity(Self.rightBrowIndices.count)
+            self.innerLipsScratch.reserveCapacity(Self.innerLipsIndices.count)
+            self.outerLipsScratch.reserveCapacity(Self.outerLipsIndices.count)
         } catch {
             return nil
         }
+    }
+
+    private func faceSurface(for batchSize: Int) -> SurfaceTensor? {
+        if let existing = faceSurfaces[batchSize] { return existing }
+        guard let created = Self.makeSurfaceTensor(
+            device: resources.device,
+            width: Self.landmarkSize,
+            height: batchSize * 3 * Self.landmarkSize,
+            shape: [NSNumber(value: batchSize), 3, NSNumber(value: Self.landmarkSize), NSNumber(value: Self.landmarkSize)],
+            featureName: "faces"
+        ) else { return nil }
+        faceSurfaces[batchSize] = created
+        return created
     }
 
     // MARK: - Public Detection API
@@ -497,6 +928,10 @@ final class CoreMLFaceEngine: @unchecked Sendable {
     func detect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) throws -> [Detection] {
         let orientedSize = FaceDetector.orientedSize(of: buffer, orientation: orientation)
         guard orientedSize.width >= 2, orientedSize.height >= 2 else { return [] }
+        framesProcessed &+= 1
+        if framesProcessed & 127 == 0 {
+            CVMetalTextureCacheFlush(textureCache, 0)
+        }
         let format = CVPixelBufferGetPixelFormatType(buffer)
         if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
             format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
@@ -558,25 +993,44 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                                   dstH: UInt32(Self.detectorHeight),
                                   orientation: orientation.rawValue,
                                   isFullRange: 0)
-        switch source {
-        case .nv12(let yTex, let uvTex, let isFullRange):
-            yParams.isFullRange = isFullRange
-            enc1.setComputePipelineState(resources.nv12YuNetPipeline)
-            enc1.setTexture(yTex, index: 0)
-            enc1.setTexture(uvTex, index: 1)
-        case .bgra(let tex):
-            enc1.setComputePipelineState(resources.bgraYuNetPipeline)
-            enc1.setTexture(tex, index: 0)
+        if let ySurf = yunetSurface {
+            switch source {
+            case .nv12(let yTex, let uvTex, let isFullRange):
+                yParams.isFullRange = isFullRange
+                enc1.setComputePipelineState(resources.nv12YuNetTexPipeline)
+                enc1.setTexture(yTex, index: 0)
+                enc1.setTexture(uvTex, index: 1)
+                enc1.setTexture(ySurf.texture, index: 2)
+            case .bgra(let tex):
+                enc1.setComputePipelineState(resources.bgraYuNetTexPipeline)
+                enc1.setTexture(tex, index: 0)
+                enc1.setTexture(ySurf.texture, index: 1)
+            }
+            enc1.setBytes(&yParams, length: MemoryLayout<YuNetParams>.stride, index: 0)
+        } else {
+            guard let bufPipes = resources.bufferPipelines() else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            switch source {
+            case .nv12(let yTex, let uvTex, let isFullRange):
+                yParams.isFullRange = isFullRange
+                enc1.setComputePipelineState(bufPipes.nv12YuNet)
+                enc1.setTexture(yTex, index: 0)
+                enc1.setTexture(uvTex, index: 1)
+            case .bgra(let tex):
+                enc1.setComputePipelineState(bufPipes.bgraYuNet)
+                enc1.setTexture(tex, index: 0)
+            }
+            enc1.setBuffer(yunetBuffer!, offset: 0, index: 0)
+            enc1.setBytes(&yParams, length: MemoryLayout<YuNetParams>.stride, index: 1)
         }
-        enc1.setBuffer(yunetBuffer, offset: 0, index: 0)
-        enc1.setBytes(&yParams, length: MemoryLayout<YuNetParams>.stride, index: 1)
         enc1.dispatchThreads(MTLSize(width: Self.detectorWidth, height: Self.detectorHeight, depth: 1),
                              threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         enc1.endEncoding()
         cmd1.commit()
         cmd1.waitUntilCompleted()
 
-        let detOut = try detectorModel.prediction(from: MLDictionaryFeatureProvider(dictionary: ["image": yunetArray]))
+        let detOut = try detectorModel.prediction(from: yunetProvider)
         guard let scArr = detOut.featureValue(for: "scores")?.multiArrayValue,
               let bbArr = detOut.featureValue(for: "bboxes")?.multiArrayValue,
               let kpArr = detOut.featureValue(for: "keypoints")?.multiArrayValue else {
@@ -596,7 +1050,7 @@ final class CoreMLFaceEngine: @unchecked Sendable {
         while offset < rawFaces.count {
             let chunk = min(8, rawFaces.count - offset)
             let batchSize = chunk <= 1 ? 1 : (chunk <= 2 ? 2 : (chunk <= 4 ? 4 : 8))
-            var cropMeta: [(cx: Float, cy: Float, side: Float, angle: Float)] = []
+            var cropMeta: [(cx: Float, cy: Float, side: Float, angle: Float, cosA: Float, sinA: Float)] = []
             cropMeta.reserveCapacity(chunk)
 
             let fullFlag: UInt32
@@ -614,38 +1068,61 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                 let eyeDX = (f.eyeRX - f.eyeLX) * wf
                 let eyeDY = (f.eyeRY - f.eyeLY) * hf
                 let angle: Float = (eyeDX > 2.0) ? atan2(eyeDY, eyeDX) : 0.0
-                cropPtr[i] = CropParams(cx: cx, cy: cy, side: side, cosA: cos(angle), sinA: sin(angle),
+                let cosA = cos(angle)
+                let sinA = sin(angle)
+                cropPtr[i] = CropParams(cx: cx, cy: cy, side: side, cosA: cosA, sinA: sinA,
                                         orientation: orientation.rawValue, isFullRange: fullFlag)
-                cropMeta.append((cx, cy, side, angle))
+                cropMeta.append((cx, cy, side, angle, cosA, sinA))
             }
 
             guard let cmd2 = commandQueue.makeCommandBuffer(),
                   let enc2 = cmd2.makeComputeCommandEncoder() else {
                 throw CocoaError(.coderInvalidValue)
             }
-            switch source {
-            case .nv12(let yTex, let uvTex, _):
-                enc2.setComputePipelineState(resources.nv12CropPipeline)
-                enc2.setTexture(yTex, index: 0)
-                enc2.setTexture(uvTex, index: 1)
-            case .bgra(let tex):
-                enc2.setComputePipelineState(resources.bgraCropPipeline)
-                enc2.setTexture(tex, index: 0)
-            }
-            enc2.setBuffer(facesBuffer, offset: 0, index: 0)
-            enc2.setBuffer(cropParamsBuffer, offset: 0, index: 1)
             var faceCountU32 = UInt32(chunk)
             var sizeVec = SIMD2<Float>(wf, hf)
-            enc2.setBytes(&faceCountU32, length: MemoryLayout<UInt32>.stride, index: 2)
-            enc2.setBytes(&sizeVec, length: MemoryLayout<SIMD2<Float>>.stride, index: 3)
+            let lmProvider: SingleFeatureProvider
+            if useSurfaces, let fSurf = faceSurface(for: batchSize) {
+                switch source {
+                case .nv12(let yTex, let uvTex, _):
+                    enc2.setComputePipelineState(resources.nv12CropTexPipeline)
+                    enc2.setTexture(yTex, index: 0)
+                    enc2.setTexture(uvTex, index: 1)
+                    enc2.setTexture(fSurf.texture, index: 2)
+                case .bgra(let tex):
+                    enc2.setComputePipelineState(resources.bgraCropTexPipeline)
+                    enc2.setTexture(tex, index: 0)
+                    enc2.setTexture(fSurf.texture, index: 1)
+                }
+                enc2.setBuffer(cropParamsBuffer, offset: 0, index: 0)
+                enc2.setBytes(&faceCountU32, length: MemoryLayout<UInt32>.stride, index: 1)
+                enc2.setBytes(&sizeVec, length: MemoryLayout<SIMD2<Float>>.stride, index: 2)
+                lmProvider = fSurf.provider
+            } else {
+                guard let bufPipes = resources.bufferPipelines(),
+                      let fallbackProvider = faceProviders[batchSize], let fBuf = facesBuffer else { break }
+                switch source {
+                case .nv12(let yTex, let uvTex, _):
+                    enc2.setComputePipelineState(bufPipes.nv12Crop)
+                    enc2.setTexture(yTex, index: 0)
+                    enc2.setTexture(uvTex, index: 1)
+                case .bgra(let tex):
+                    enc2.setComputePipelineState(bufPipes.bgraCrop)
+                    enc2.setTexture(tex, index: 0)
+                }
+                enc2.setBuffer(fBuf, offset: 0, index: 0)
+                enc2.setBuffer(cropParamsBuffer, offset: 0, index: 1)
+                enc2.setBytes(&faceCountU32, length: MemoryLayout<UInt32>.stride, index: 2)
+                enc2.setBytes(&sizeVec, length: MemoryLayout<SIMD2<Float>>.stride, index: 3)
+                lmProvider = fallbackProvider
+            }
             enc2.dispatchThreads(MTLSize(width: Self.landmarkSize, height: Self.landmarkSize, depth: chunk),
                                  threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
             enc2.endEncoding()
             cmd2.commit()
             cmd2.waitUntilCompleted()
 
-            guard let inputArr = faceArrays[batchSize] else { break }
-            let lmOut = try landmarksModel.prediction(from: MLDictionaryFeatureProvider(dictionary: ["faces": inputArr]))
+            let lmOut = try landmarksModel.prediction(from: lmProvider)
             guard let confArr = lmOut.featureValue(for: "confidence")?.multiArrayValue,
                   let lmArr = lmOut.featureValue(for: "landmarks")?.multiArrayValue else {
                 offset += chunk
@@ -668,8 +1145,11 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                 guard !box.isEmpty else { continue }
 
                 let meta = cropMeta[i]
-                let cosA = cos(meta.angle)
-                let sinA = sin(meta.angle)
+                let cosA = meta.cosA
+                let sinA = meta.sinA
+                let invSize = 1.0 / Float(Self.landmarkSize)
+                let invWf = 1.0 / Double(wf)
+                let invHf = 1.0 / Double(hf)
                 let row = i * lmStride
 
                 cropPointsScratch.removeAll(keepingCapacity: true)
@@ -683,8 +1163,8 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                 @inline(__always)
                 func bottomLeftPixel(_ idx: Int) -> CGPoint {
                     let pt = cropPointsScratch[idx]
-                    let nx = pt.0 / Float(Self.landmarkSize) - 0.5
-                    let ny = pt.1 / Float(Self.landmarkSize) - 0.5
+                    let nx = pt.0 * invSize - 0.5
+                    let ny = pt.1 * invSize - 0.5
                     let px = meta.cx + (nx * cosA - ny * sinA) * meta.side
                     let pyTop = meta.cy + (nx * sinA + ny * cosA) * meta.side
                     return CGPoint(x: Double(px), y: Double(hf - pyTop))
@@ -695,28 +1175,34 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                 displayPoints.reserveCapacity(Self.constellation76.count)
                 for idx in Self.constellation76 {
                     let pt = cropPointsScratch[idx]
-                    let nx = pt.0 / Float(Self.landmarkSize) - 0.5
-                    let ny = pt.1 / Float(Self.landmarkSize) - 0.5
-                    let ux = Double(meta.cx + (nx * cosA - ny * sinA) * meta.side) / Double(wf)
-                    let uy = Double(meta.cy + (nx * sinA + ny * cosA) * meta.side) / Double(hf)
+                    let nx = pt.0 * invSize - 0.5
+                    let ny = pt.1 * invSize - 0.5
+                    let ux = Double(meta.cx + (nx * cosA - ny * sinA) * meta.side) * invWf
+                    let uy = Double(meta.cy + (nx * sinA + ny * cosA) * meta.side) * invHf
                     if (0...1).contains(ux), (0...1).contains(uy) {
                         displayPoints.append(CGPoint(x: ux, y: uy))
                     }
                 }
 
-                let leftEye = Self.leftEyeIndices.map(bottomLeftPixel)
-                let rightEye = Self.rightEyeIndices.map(bottomLeftPixel)
-                let leftBrow = Self.leftBrowIndices.map(bottomLeftPixel)
-                let rightBrow = Self.rightBrowIndices.map(bottomLeftPixel)
-                let innerLips = Self.innerLipsIndices.map(bottomLeftPixel)
-                let outerLips = Self.outerLipsIndices.map(bottomLeftPixel)
+                leftEyeScratch.removeAll(keepingCapacity: true)
+                for idx in Self.leftEyeIndices { leftEyeScratch.append(bottomLeftPixel(idx)) }
+                rightEyeScratch.removeAll(keepingCapacity: true)
+                for idx in Self.rightEyeIndices { rightEyeScratch.append(bottomLeftPixel(idx)) }
+                leftBrowScratch.removeAll(keepingCapacity: true)
+                for idx in Self.leftBrowIndices { leftBrowScratch.append(bottomLeftPixel(idx)) }
+                rightBrowScratch.removeAll(keepingCapacity: true)
+                for idx in Self.rightBrowIndices { rightBrowScratch.append(bottomLeftPixel(idx)) }
+                innerLipsScratch.removeAll(keepingCapacity: true)
+                for idx in Self.innerLipsIndices { innerLipsScratch.append(bottomLeftPixel(idx)) }
+                outerLipsScratch.removeAll(keepingCapacity: true)
+                for idx in Self.outerLipsIndices { outerLipsScratch.append(bottomLeftPixel(idx)) }
                 let leftPupil = bottomLeftPixel(Self.leftPupilIndex)
                 let rightPupil = bottomLeftPixel(Self.rightPupilIndex)
 
                 var metrics = FaceMeasurements(
-                    leftEye: leftEye, rightEye: rightEye,
-                    leftBrow: leftBrow, rightBrow: rightBrow,
-                    innerLips: innerLips, outerLips: outerLips,
+                    leftEye: leftEyeScratch, rightEye: rightEyeScratch,
+                    leftBrow: leftBrowScratch, rightBrow: rightBrowScratch,
+                    innerLips: innerLipsScratch, outerLips: outerLipsScratch,
                     leftPupil: leftPupil, rightPupil: rightPupil
                 )
 
@@ -740,7 +1226,7 @@ final class CoreMLFaceEngine: @unchecked Sendable {
                     eye: metrics.eye,
                     mouth: metrics.mouth,
                     geometry: reliable ? metrics.geometry : nil,
-                    coarseTilt: reliable ? TiltWindow.EyeLine(left: leftEye, right: rightEye,
+                    coarseTilt: reliable ? TiltWindow.EyeLine(left: leftEyeScratch, right: rightEyeScratch,
                                                               faceWidth: box.width * orientedSize.width) : nil
                 ))
             }
@@ -754,6 +1240,7 @@ final class CoreMLFaceEngine: @unchecked Sendable {
     static func decodeYuNet(scores: MLMultiArray, bboxes: MLMultiArray,
                             keypoints: MLMultiArray, threshold: Float) -> [RawFace] {
         let sp = scores.dataPointer.assumingMemoryBound(to: Float16.self)
+        let spBits = scores.dataPointer.assumingMemoryBound(to: UInt16.self)
         let bp = bboxes.dataPointer.assumingMemoryBound(to: Float16.self)
         let kp = keypoints.dataPointer.assumingMemoryBound(to: Float16.self)
         let sStride = scores.strides[1].intValue
@@ -762,29 +1249,53 @@ final class CoreMLFaceEngine: @unchecked Sendable {
         let invW = 1.0 / Float(detectorWidth)
         let invH = 1.0 / Float(detectorHeight)
 
+        // Positive finite Float16 values order identically as unsigned UInt16 bit patterns.
+        // Pre-filtering by `threshFloorBits` skips >99.5% of anchors with zero Float16->Float casts.
+        let useBitFilter = threshold > 0 && threshold.isFinite
+        let threshRaw = Float16(threshold).bitPattern
+        let threshFloorBits: UInt16 = threshRaw > 0 ? (threshRaw &- 1) : 0
+
         var candidates: [RawFace] = []
-        for i in 0..<anchors.count {
-            let s = Float(sp[i * sStride])
-            if s < threshold || !s.isFinite { continue }
-            let a = anchors[i]
-            let bi = i * bStride
-            let ki = i * kStride
-            let cx = (a.col + Float(bp[bi])) * a.stride
-            let cy = (a.row + Float(bp[bi + 1])) * a.stride
-            let bw = exp(Float(bp[bi + 2])) * a.stride
-            let bh = exp(Float(bp[bi + 3])) * a.stride
-            guard bw.isFinite, bh.isFinite, bw > 2, bh > 2 else { continue }
-            candidates.append(RawFace(
-                score: s,
-                x: (cx - bw * 0.5) * invW,
-                y: (cy - bh * 0.5) * invH,
-                w: bw * invW,
-                h: bh * invH,
-                eyeLX: (a.col + Float(kp[ki])) * a.stride * invW,
-                eyeLY: (a.row + Float(kp[ki + 1])) * a.stride * invH,
-                eyeRX: (a.col + Float(kp[ki + 2])) * a.stride * invW,
-                eyeRY: (a.row + Float(kp[ki + 3])) * a.stride * invH
-            ))
+        let count = anchors.count
+        anchors.withUnsafeBufferPointer { anchorBuf in
+            let anchorPtr = anchorBuf.baseAddress!
+            var i = 0
+            while i < count {
+                let sIdx = i &* sStride
+                if useBitFilter {
+                    let bits = spBits[sIdx]
+                    if bits < threshFloorBits || bits >= 0x7c00 {
+                        i &+= 1
+                        continue
+                    }
+                }
+                let s = Float(sp[sIdx])
+                if s < threshold || !s.isFinite {
+                    i &+= 1
+                    continue
+                }
+                let a = anchorPtr[i]
+                let bi = i &* bStride
+                let ki = i &* kStride
+                let cx = (a.col + Float(bp[bi])) * a.stride
+                let cy = (a.row + Float(bp[bi + 1])) * a.stride
+                let bw = exp(Float(bp[bi + 2])) * a.stride
+                let bh = exp(Float(bp[bi + 3])) * a.stride
+                if bw.isFinite && bh.isFinite && bw > 2 && bh > 2 {
+                    candidates.append(RawFace(
+                        score: s,
+                        x: (cx - bw * 0.5) * invW,
+                        y: (cy - bh * 0.5) * invH,
+                        w: bw * invW,
+                        h: bh * invH,
+                        eyeLX: (a.col + Float(kp[ki])) * a.stride * invW,
+                        eyeLY: (a.row + Float(kp[ki + 1])) * a.stride * invH,
+                        eyeRX: (a.col + Float(kp[ki + 2])) * a.stride * invW,
+                        eyeRY: (a.row + Float(kp[ki + 3])) * a.stride * invH
+                    ))
+                }
+                i &+= 1
+            }
         }
         guard !candidates.isEmpty else { return [] }
         candidates.sort { $0.score > $1.score }
@@ -822,31 +1333,21 @@ final class CoreMLFaceEngine: @unchecked Sendable {
         let cosA = cos(cropAngleRad)
         let sinA = sin(cropAngleRad)
 
-        var qMean = SIMD3<Double>.zero
-        var qPoints = [SIMD3<Double>]()
-        qPoints.reserveCapacity(canonicalProcrustes.count)
-        for entry in canonicalProcrustes {
-            let pt = cropPoints[entry.index]
-            let cx = Double(pt.0), cy = Double(pt.1), cz = Double(pt.2)
-            // Un-rotate crop coordinates back into upright image space (+X right, +Y up, +Z toward viewer).
-            let ix = cosA * cx - sinA * cy
-            let iy = sinA * cx + cosA * cy
-            let q = SIMD3<Double>(ix, -iy, -cz)
-            qPoints.append(q)
-            qMean += q * entry.weight
-        }
-
-        // Weighted cross-covariance S_ab = sum_i w_i * p_{i,a} * (q_{i,b} - qMean_b).
+        // Because canonicalProcrustes points already have weighted mean == 0,
+        // sum_i w_i * p_i * (q_i - qMean) == sum_i w_i * p_i * q_i directly
+        // in one zero-allocation pass.
         var h0 = SIMD3<Double>.zero
         var h1 = SIMD3<Double>.zero
         var h2 = SIMD3<Double>.zero
-        for i in canonicalProcrustes.indices {
-            let p = canonicalProcrustes[i].point
-            let w = canonicalProcrustes[i].weight
-            let q = qPoints[i] - qMean
-            h0 += p * (w * q.x)
-            h1 += p * (w * q.y)
-            h2 += p * (w * q.z)
+        for entry in canonicalProcrustes {
+            let pt = cropPoints[entry.index]
+            let cx = Double(pt.0), cy = Double(pt.1), cz = Double(pt.2)
+            let ix = cosA * cx - sinA * cy
+            let iy = sinA * cx + cosA * cy
+            let wp = entry.point * entry.weight
+            h0 += wp * ix
+            h1 += wp * (-iy)
+            h2 += wp * (-cz)
         }
 
         let R = hornRotation(sxx: h0.x, sxy: h1.x, sxz: h2.x,
@@ -862,63 +1363,82 @@ final class CoreMLFaceEngine: @unchecked Sendable {
     }
 
     /// Exact proper 3D rotation maximizing tr(R * S) via the dominant eigenvector
-    /// of Horn's 4x4 symmetric matrix solved with cyclic Jacobi rotations.
+    /// of Horn's 4x4 symmetric matrix solved with cyclic Jacobi rotations in
+    /// stack-allocated SIMD4 registers (zero heap allocations).
     private static func hornRotation(sxx: Double, sxy: Double, sxz: Double,
                                      syx: Double, syy: Double, syz: Double,
                                      szx: Double, szy: Double, szz: Double) -> simd_double3x3 {
-        let n: (SIMD4<Double>, SIMD4<Double>, SIMD4<Double>, SIMD4<Double>) = (
-            SIMD4(sxx + syy + szz, syz - szy,       szx - sxz,       sxy - syx),
-            SIMD4(syz - szy,       sxx - syy - szz, sxy + syx,       szx + sxz),
-            SIMD4(szx - sxz,       sxy + syx,      -sxx + syy - szz, syz + szy),
-            SIMD4(sxy - syx,       szx + sxz,       syz + szy,      -sxx - syy + szz)
-        )
-        var a = [
-            [n.0.x, n.0.y, n.0.z, n.0.w],
-            [n.1.x, n.1.y, n.1.z, n.1.w],
-            [n.2.x, n.2.y, n.2.z, n.2.w],
-            [n.3.x, n.3.y, n.3.z, n.3.w]
-        ]
-        var v = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0]
-        ]
+        var a0 = SIMD4<Double>(sxx + syy + szz, syz - szy,       szx - sxz,       sxy - syx)
+        var a1 = SIMD4<Double>(syz - szy,       sxx - syy - szz, sxy + syx,       szx + sxz)
+        var a2 = SIMD4<Double>(szx - sxz,       sxy + syx,      -sxx + syy - szz, syz + szy)
+        var a3 = SIMD4<Double>(sxy - syx,       szx + sxz,       syz + szy,      -sxx - syy + szz)
+        var v0 = SIMD4<Double>(1.0, 0.0, 0.0, 0.0)
+        var v1 = SIMD4<Double>(0.0, 1.0, 0.0, 0.0)
+        var v2 = SIMD4<Double>(0.0, 0.0, 1.0, 0.0)
+        var v3 = SIMD4<Double>(0.0, 0.0, 0.0, 1.0)
+
+        @inline(__always)
+        func getA(_ r: Int, _ c: Int) -> Double {
+            switch r {
+            case 0: return a0[c]
+            case 1: return a1[c]
+            case 2: return a2[c]
+            default: return a3[c]
+            }
+        }
+        @inline(__always)
+        func setA(_ r: Int, _ c: Int, _ val: Double) {
+            switch r {
+            case 0: a0[c] = val
+            case 1: a1[c] = val
+            case 2: a2[c] = val
+            default: a3[c] = val
+            }
+        }
+        @inline(__always)
+        func rotateV(_ p: Int, _ q: Int, _ c: Double, _ s: Double) {
+            let vp0 = v0[p], vq0 = v0[q]; v0[p] = c * vp0 - s * vq0; v0[q] = s * vp0 + c * vq0
+            let vp1 = v1[p], vq1 = v1[q]; v1[p] = c * vp1 - s * vq1; v1[q] = s * vp1 + c * vq1
+            let vp2 = v2[p], vq2 = v2[q]; v2[p] = c * vp2 - s * vq2; v2[q] = s * vp2 + c * vq2
+            let vp3 = v3[p], vq3 = v3[q]; v3[p] = c * vp3 - s * vq3; v3[q] = s * vp3 + c * vq3
+        }
+
         for _ in 0..<12 {
             var maxOff = 0.0
             for p in 0..<4 {
                 for q in (p + 1)..<4 {
-                    let apq = a[p][q]
+                    let apq = getA(p, q)
                     let absAPQ = abs(apq)
                     if absAPQ > maxOff { maxOff = absAPQ }
                     if absAPQ < 1e-14 { continue }
-                    let tau = (a[q][q] - a[p][p]) / (2.0 * apq)
+                    let app = getA(p, p)
+                    let aqq = getA(q, q)
+                    let tau = (aqq - app) / (2.0 * apq)
                     let t = tau >= 0 ? 1.0 / (tau + sqrt(1.0 + tau * tau)) : -1.0 / (-tau + sqrt(1.0 + tau * tau))
                     let c = 1.0 / sqrt(1.0 + t * t)
                     let s = t * c
-                    a[p][p] -= t * apq
-                    a[q][q] += t * apq
-                    a[p][q] = 0.0
-                    a[q][p] = 0.0
+                    setA(p, p, app - t * apq)
+                    setA(q, q, aqq + t * apq)
+                    setA(p, q, 0.0)
+                    setA(q, p, 0.0)
                     for r in 0..<4 where r != p && r != q {
-                        let arp = a[r][p], arq = a[r][q]
+                        let arp = getA(r, p), arq = getA(r, q)
                         let nrp = c * arp - s * arq
                         let nrq = s * arp + c * arq
-                        a[r][p] = nrp; a[p][r] = nrp
-                        a[r][q] = nrq; a[q][r] = nrq
+                        setA(r, p, nrp); setA(p, r, nrp)
+                        setA(r, q, nrq); setA(q, r, nrq)
                     }
-                    for r in 0..<4 {
-                        let vrp = v[r][p], vrq = v[r][q]
-                        v[r][p] = c * vrp - s * vrq
-                        v[r][q] = s * vrp + c * vrq
-                    }
+                    rotateV(p, q, c, s)
                 }
             }
             if maxOff < 1e-13 { break }
         }
         var best = 0
-        for i in 1..<4 where a[i][i] > a[best][best] { best = i }
-        let quat = simd_quatd(ix: v[1][best], iy: v[2][best], iz: v[3][best], r: v[0][best]).normalized
+        var bestVal = a0[0]
+        if a1[1] > bestVal { best = 1; bestVal = a1[1] }
+        if a2[2] > bestVal { best = 2; bestVal = a2[2] }
+        if a3[3] > bestVal { best = 3 }
+        let quat = simd_quatd(ix: v1[best], iy: v2[best], iz: v3[best], r: v0[best]).normalized
         return simd_double3x3(quat)
     }
 

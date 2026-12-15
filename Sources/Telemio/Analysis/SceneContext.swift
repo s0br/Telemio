@@ -81,6 +81,42 @@ final class SceneContext {
         }
     }
 
+    /// Statelessly extract the 40x24 luma halo ring for each matched pose so a
+    /// parallel worker can sample `buffer` immediately and release it before ordered
+    /// temporal evaluation in `assess(at:faces:poses:masks:)`.
+    static func sampleLumaMasks(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
+                                faces: [FaceSample], poses: [PostureSample]) -> [Int: [Int: Int]]? {
+        PixelBufferSampler.withLocked(buffer) { sampler in
+            let width = sampler.width, height = sampler.height
+            var masks: [Int: [Int: Int]] = [:]
+            for pose in poses {
+                guard let track = pose.track, let face = faces.first(where: { $0.id == track }),
+                      face.box.midX.isFinite, face.box.midY.isFinite, face.box.width > 0, face.box.height > 0 else { continue }
+                let box = face.box
+                var mask = [Int: Int]()
+                let halo = box.insetBy(dx: -box.width * 0.54, dy: -box.height * 0.38)
+                let centerExclusion = box.insetBy(dx: -box.width * 0.07, dy: -box.height * 0.06)
+                for row in 0..<24 {
+                    let y = (Double(row) + 0.5) / 24
+                    guard y >= halo.minY, y <= box.maxY else { continue }
+                    for col in 0..<40 {
+                        let x = (Double(col) + 0.5) / 40
+                        let point = CGPoint(x: x, y: y)
+                        guard halo.contains(point), !centerExclusion.contains(point) else { continue }
+                        let d = hypot(x - box.midX, y - box.midY)
+                        guard !faces.contains(where: { $0.id != track &&
+                            ($0.box.contains(point) || hypot(x - $0.box.midX, y - $0.box.midY) < d * 1.1) }) else { continue }
+                        let (u, v) = Self.encoded(x, y, orientation)
+                        let ix = min(width - 1, Int(u * Double(width))), iy = min(height - 1, Int(v * Double(height)))
+                        mask[row * 40 + col] = sampler.luma(x: max(0, ix), y: max(0, iy))
+                    }
+                }
+                masks[track] = mask
+            }
+            return masks
+        }
+    }
+
     func inspect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation,
                  at time: Double, faces: [FaceSample], poses: [PostureSample]) -> [PostureSample] {
         guard let result = PixelBufferSampler.withLocked(buffer, { sampler in
@@ -93,6 +129,47 @@ final class SceneContext {
         }) else {
             return assess(at: time, faces: faces, poses: poses)
         }
+        return result
+    }
+
+    func assess(at time: Double, faces: [FaceSample], poses: [PostureSample],
+                masks: [Int: [Int: Int]]?) -> [PostureSample] {
+        guard time.isFinite, time >= 0 else { reset(); return [] }
+        var next: [Int: Sample] = [:]
+        var result = poses
+        for i in result.indices {
+            let pose = result[i]
+            guard let track = pose.track, let face = faces.first(where: { $0.id == track }),
+                  face.box.midX.isFinite, face.box.midY.isFinite, face.box.width > 0, face.box.height > 0 else { continue }
+            let box = face.box
+            let prior = previous[track].flatMap { old in time > old.time && time - old.time <= 0.65 ? old : nil }
+            var cues = [Cue]()
+            if !(0.5...1).contains(face.quality) { cues.append(.weak) }
+            if box.minX < 0.01 || box.minY < 0.01 || box.maxX > 0.99 || box.maxY > 0.99 { cues.append(.framing) }
+            var center: CGPoint?
+            if let left = pose.joints[.leftShoulder], let right = pose.joints[.rightShoulder], pose.shoulderTilt != nil {
+                center = CGPoint(x: (left.x + right.x) / 2, y: (left.y + right.y) / 2)
+            } else { cues.append(.partial) }
+            let mask = masks?[track] ?? [:]
+            if let prior {
+                let old = prior.face
+                let dx = (box.midX - old.midX) / old.width
+                let dy = (box.midY - old.midY) / old.height
+                let change = Self.backgroundChange(prior.mask, mask)
+                if let change { cues.append(change) }
+                if abs(dx) > 0.55 || abs(dy) > 0.55 || !(0.62...1.6).contains(box.width / old.width) {
+                    cues.append(.tile)
+                } else if let center, let previousCenter = prior.center {
+                    let sx = (center.x - previousCenter.x) / old.width
+                    let sy = (center.y - previousCenter.y) / old.height
+                    if change == .background, hypot(dx, dy) >= 0.065,
+                       hypot(sx - dx, sy - dy) < 0.55 * hypot(dx, dy) { cues.append(.camera) }
+                }
+            }
+            result[i].context = cues.isEmpty ? nil : cues
+            next[track] = Sample(face: box, center: center, mask: mask, time: time)
+        }
+        previous = next
         return result
     }
 

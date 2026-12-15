@@ -146,8 +146,47 @@ enum DialogueCoach {
 private extension DialogueCoach {
     typealias Cue = SalesIntelligence.Cue
 
+    @inline(__always)
+    static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+    }
+
+    static func isBlankText(_ s: String) -> Bool {
+        var hasNonASCII = false
+        for b in s.utf8 {
+            if b >= 0x80 { hasNonASCII = true; break }
+            if !isASCIIWhitespace(b) { return false }
+        }
+        return hasNonASCII ? s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : true
+    }
+
     static func participant(_ speaker: String) -> String? {
-        let name = speaker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if speaker.isEmpty { return nil }
+        var hasNonASCII = false
+        for b in speaker.utf8 where b >= 0x80 { hasNonASCII = true; break }
+        let name: String
+        if hasNonASCII {
+            name = speaker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else {
+            let utf8 = speaker.utf8
+            var start = utf8.startIndex
+            var end = utf8.endIndex
+            while start < end && isASCIIWhitespace(utf8[start]) { start = utf8.index(after: start) }
+            while end > start {
+                let prev = utf8.index(before: end)
+                if isASCIIWhitespace(utf8[prev]) { end = prev } else { break }
+            }
+            if start == end { return nil }
+            var buf: [UInt8] = []
+            buf.reserveCapacity(utf8.distance(from: start, to: end))
+            var idx = start
+            while idx < end {
+                let b = utf8[idx]
+                buf.append((b >= 65 && b <= 90) ? (b &+ 32) : b)
+                idx = utf8.index(after: idx)
+            }
+            name = String(decoding: buf, as: UTF8.self)
+        }
         switch name {
         case "", "unknown", "speaker", "unassigned", "unknown speaker", "observer", "unidentified": return nil
         default: return name
@@ -173,23 +212,51 @@ private extension DialogueCoach {
             if let name, team.contains(name) { return nil }
             buyer = name.flatMap { customers.contains($0) ? $0 : nil }
             sellerIDs = team.subtracting(customers)
-            turns = lines.filter {
-                $0.start.isFinite && $0.end.isFinite && $0.start >= 0 &&
-                $0.end > $0.start && $0.end <= time && $0.end >= cue.line.start - 120
-            }.sorted { $0.start < $1.start }
+            var filtered: [TranscriptLine] = []
+            filtered.reserveCapacity(lines.count)
+            let minEnd = cue.line.start - 120
+            var alreadySorted = true
+            var prevStart = -Double.infinity
+            for l in lines {
+                guard l.start.isFinite && l.end.isFinite && l.start >= 0 &&
+                      l.end > l.start && l.end <= time && l.end >= minEnd else { continue }
+                if l.start < prevStart { alreadySorted = false }
+                prevStart = l.start
+                filtered.append(l)
+            }
+            if !alreadySorted { filtered.sort { $0.start < $1.start } }
+            turns = filtered
             var lastEnd = -Double.infinity
             var collisions = Set<Int>()
             for (i, line) in turns.enumerated() {
                 if line.start < lastEnd || (i + 1 < turns.count && line.end > turns[i + 1].start)
-                    || line.text.utf8.count > 4096 || line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    || line.text.utf8.count > 4096 || DialogueCoach.isBlankText(line.text) {
                     collisions.insert(i)
                 }
                 lastEnd = max(lastEnd, line.end)
             }
-            guard let match = turns.firstIndex(of: cue.line), !collisions.contains(match) else { return nil }
+            guard let match = turns.lastIndex(of: cue.line), !collisions.contains(match) else { return nil }
+            // Keep firstIndex semantics if duplicate identical lines exist (which already collide above).
+            let exactMatch = turns.firstIndex(of: cue.line)!
+            guard !collisions.contains(exactMatch) else { return nil }
             ambiguous = collisions
-            index = match
-            ideas = Dictionary(grouping: cues.filter { $0.line.end <= time }, by: { $0.line.start })
+            index = exactMatch
+            var grouped: [Double: [Cue]] = [:]
+            grouped.reserveCapacity(cues.count)
+            for c in cues where c.line.end <= time {
+                grouped[c.line.start, default: []].append(c)
+            }
+            ideas = grouped
+        }
+
+        init(turns: [TranscriptLine], index: Int, sellerIDs: Set<String>, buyer: String?,
+             ideas: [Double: [Cue]], ambiguous: Set<Int>) {
+            self.turns = turns
+            self.index = index
+            self.sellerIDs = sellerIDs
+            self.buyer = buyer
+            self.ideas = ideas
+            self.ambiguous = ambiguous
         }
 
         func previousCue(at i: Int) -> Cue? {
@@ -217,19 +284,111 @@ private extension DialogueCoach {
 }
 
 extension DialogueCoach {
+    /// Batch helper for `CoachStream`: builds the turn timeline, collision set, and cue index
+    /// once across all eligible recent cues rather than rebuilding per open cue.
+    static func adviseAll(cues: [SalesIntelligence.Cue], lines: [TranscriptLine],
+                          sellers: Set<String>, buyers: Set<String>, goal: String?,
+                          preferences: Set<SalesIntelligence.Kind>,
+                          through time: Double) -> [String: Advice] {
+        guard time.isFinite, !Task.isCancelled else { return [:] }
+        var eligible: [SalesIntelligence.Cue] = []
+        for cue in cues where time - cue.line.end <= 18 && (cue.status == .open || cue.status == .missed) {
+            if (0...18).contains(time - cue.line.end) { eligible.append(cue) }
+        }
+        guard !eligible.isEmpty else { return [:] }
+        if eligible.count == 1 {
+            let cue = eligible[0]
+            let item = advise(cue: cue, cues: cues, lines: lines, sellers: sellers, buyers: buyers,
+                              goal: goal, preferences: preferences, through: time)
+            return item.evidence.isEmpty ? [:] : [cue.id: item]
+        }
+
+        let team = Set(sellers.compactMap(participant))
+        let customers = Set(buyers.compactMap(participant))
+        let sellerIDs = team.subtracting(customers)
+        let goalFocus = objective(goal)
+
+        var maxCutoff = -Double.infinity
+        for cue in eligible { maxCutoff = max(maxCutoff, cue.line.start - 120) }
+
+        var allValid: [TranscriptLine] = []
+        allValid.reserveCapacity(lines.count)
+        var alreadySorted = true
+        var prevStart = -Double.infinity
+        var earliestEnd = Double.infinity
+        for l in lines {
+            guard l.start.isFinite && l.end.isFinite && l.start >= 0 &&
+                  l.end > l.start && l.end <= time else { continue }
+            if l.start < prevStart { alreadySorted = false }
+            prevStart = l.start
+            if l.end < earliestEnd { earliestEnd = l.end }
+            allValid.append(l)
+        }
+        if !alreadySorted { allValid.sort { $0.start < $1.start } }
+
+        let canShareAllTurns = earliestEnd >= maxCutoff
+        var sharedCollisions = Set<Int>()
+        var sharedIdeas: [Double: [SalesIntelligence.Cue]] = [:]
+        if canShareAllTurns {
+            var lastEnd = -Double.infinity
+            for (i, line) in allValid.enumerated() {
+                if line.start < lastEnd || (i + 1 < allValid.count && line.end > allValid[i + 1].start)
+                    || line.text.utf8.count > 4096 || isBlankText(line.text) {
+                    sharedCollisions.insert(i)
+                }
+                lastEnd = max(lastEnd, line.end)
+            }
+            sharedIdeas.reserveCapacity(cues.count)
+            for c in cues where c.line.end <= time {
+                sharedIdeas[c.line.start, default: []].append(c)
+            }
+        }
+
+        var proposals: [String: Advice] = [:]
+        proposals.reserveCapacity(eligible.count)
+        for cue in eligible {
+            if Task.isCancelled { break }
+            let item: Advice
+            if canShareAllTurns {
+                let name = participant(cue.line.speaker)
+                if let name, team.contains(name) { continue }
+                let buyer = name.flatMap { customers.contains($0) ? $0 : nil }
+                guard let match = allValid.firstIndex(of: cue.line), !sharedCollisions.contains(match) else { continue }
+                let exchange = Exchange(turns: allValid, index: match, sellerIDs: sellerIDs,
+                                        buyer: buyer, ideas: sharedIdeas, ambiguous: sharedCollisions)
+                item = adviseFromExchange(exchange, cue: cue, goalFocus: goalFocus,
+                                          preferences: preferences, through: time)
+            } else {
+                item = advise(cue: cue, cues: cues, lines: lines, sellers: sellers, buyers: buyers,
+                              goal: goal, preferences: preferences, through: time)
+            }
+            if !item.evidence.isEmpty { proposals[cue.id] = item }
+        }
+        return proposals
+    }
+
     /// The caller can reuse a preference snapshot across all turns. Neither
     /// the overlay nor the replay panel needs to query the saved review store.
     static func advise(cue: SalesIntelligence.Cue, cues: [SalesIntelligence.Cue], lines: [TranscriptLine],
                        sellers: Set<String>, buyers: Set<String>, goal: String?,
                        preferences: Set<SalesIntelligence.Kind>, through time: Double) -> Advice {
         guard !Task.isCancelled, let exchange = Exchange(cue: cue, cues: cues, lines: lines,
-                                                        sellers: sellers, buyers: buyers, time: time),
-              let current = exchange.previousCue(at: exchange.index),
+                                                        sellers: sellers, buyers: buyers, time: time) else {
+            return .unavailable
+        }
+        return adviseFromExchange(exchange, cue: cue, goalFocus: objective(goal),
+                                  preferences: preferences, through: time)
+    }
+
+    private static func adviseFromExchange(_ exchange: Exchange, cue: SalesIntelligence.Cue,
+                                           goalFocus: GoalRule?,
+                                           preferences: Set<SalesIntelligence.Kind>,
+                                           through time: Double) -> Advice {
+        guard let current = exchange.previousCue(at: exchange.index),
               current.id == cue.id, current.kind == cue.kind else { return .unavailable }
         // Status can derive from a later turn in the full recording.
         let visibleStatus = current.statusAt(time)
         guard visibleStatus == .open || visibleStatus == .missed else { return .unavailable }
-        let goalFocus = objective(goal)
         let alt = preferences.contains(cue.kind)
         let context = exchange.context(for: current, goal: goalFocus)
         let (question, usedGoal) = wording(for: current, goal: goalFocus, context: context, alternate: alt)

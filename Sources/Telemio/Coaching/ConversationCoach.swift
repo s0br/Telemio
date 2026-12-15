@@ -32,7 +32,284 @@ enum ConversationCoach {
         let continuation: TranscriptLine?
     }
 
+    @inline(__always)
+    private static func eqBytes(_ p: UnsafePointer<UInt8>, _ len: Int, _ lit: StaticString) -> Bool {
+        guard len == lit.utf8CodeUnitCount else { return false }
+        let q = lit.utf8Start
+        for i in 0..<len where p[i] != q[i] { return false }
+        return true
+    }
+
+    @inline(__always)
+    private static func matchAt(_ base: UnsafePointer<UInt8>, _ n: Int, _ idx: Int, _ lit: StaticString) -> Bool {
+        let m = lit.utf8CodeUnitCount
+        guard idx &+ m <= n else { return false }
+        let q = lit.utf8Start
+        for k in 0..<m where base[idx &+ k] != q[k] { return false }
+        return true
+    }
+
+    @inline(__always)
+    private static func isASCIIBytePresent(_ s: String, _ byte: UInt8) -> Bool {
+        var copy = s
+        return copy.withUTF8 { buf in
+            for b in buf where b == byte { return true }
+            return false
+        }
+    }
+
+    @inline(__always)
+    private static func hasAtLeastFiveSpaceSplitWords(_ s: String) -> Bool {
+        var copy = s
+        return copy.withUTF8 { buf in
+            let n = buf.count
+            var words = 0
+            var inWord = false
+            for i in 0..<n {
+                if buf[i] == 0x20 {
+                    inWord = false
+                } else if !inWord {
+                    inWord = true
+                    words &+= 1
+                    if words >= 5 { return true }
+                }
+            }
+            return false
+        }
+    }
+
     private static func topic(_ text: String) -> (Topic,Bool)? {
+        var copy = text
+        // Fast zero-alloc ASCII path: lowercases onto stack buffer and computes both the
+        // 16-bit word-group mask and 10-bit phrase-group mask without String/Set allocations.
+        let asciiResult: (handled: Bool, value: (Topic, Bool)?) = copy.withUTF8 { rawBuf in
+            let n = rawBuf.count
+            guard let rawBase = rawBuf.baseAddress else { return (true, nil) }
+            for i in 0..<n where rawBase[i] >= 0x80 { return (false, nil) }
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: max(1, n)) { lowerBuf in
+                let base = lowerBuf.baseAddress!
+                var hasQMark = false
+                var hasDollar = false
+                for i in 0..<n {
+                    let b = rawBase[i]
+                    if b == 0x22 { return (true, nil) } // `"` always excluded
+                    if b == 0x3F { hasQMark = true }
+                    else if b == 0x24 { hasDollar = true }
+                    base[i] = (b >= 65 && b <= 90) ? (b &+ 32) : b
+                }
+
+                // Pass 1: tokenize into word groups (exact match for `!isLetter && !isNumber && != "'"`)
+                var wordMask: UInt16 = 0
+                var tokenCount = 0
+                var questionStart = false
+                var i = 0
+                while i < n {
+                    let b = base[i]
+                    if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 0x27) {
+                        i &+= 1
+                        continue
+                    }
+                    let start = i
+                    i &+= 1
+                    while i < n {
+                        let c = base[i]
+                        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 0x27) { break }
+                        i &+= 1
+                    }
+                    let len = i &- start
+                    let p = base + start
+                    if tokenCount == 0 {
+                        switch len {
+                        case 2: questionStart = eqBytes(p, 2, "do") || eqBytes(p, 2, "is")
+                        case 3: questionStart = eqBytes(p, 3, "why") || eqBytes(p, 3, "how") || eqBytes(p, 3, "who") ||
+                                                eqBytes(p, 3, "can") || eqBytes(p, 3, "are")
+                        case 4: questionStart = eqBytes(p, 4, "what") || eqBytes(p, 4, "when") || eqBytes(p, 4, "does")
+                        case 5: questionStart = eqBytes(p, 5, "where") || eqBytes(p, 5, "which") || eqBytes(p, 5, "could") || eqBytes(p, 5, "would")
+                        default: break
+                        }
+                    }
+                    tokenCount &+= 1
+                    switch len {
+                    case 3:
+                        if eqBytes(p, 3, "fee") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 3, "poc") { wordMask |= 1 << 4 }
+                        else if eqBytes(p, 3, "use") { wordMask |= 1 << 11 }
+                        else if eqBytes(p, 3, "roi") { wordMask |= 1 << 12 }
+                        else if eqBytes(p, 3, "mau") || eqBytes(p, 3, "dau") { wordMask |= 1 << 13 }
+                        else if eqBytes(p, 3, "kpi") { wordMask |= 1 << 14 }
+                    case 4:
+                        if eqBytes(p, 4, "need") || eqBytes(p, 4, "must") || eqBytes(p, 4, "want") ||
+                           eqBytes(p, 4, "send") || eqBytes(p, 4, "book") || eqBytes(p, 4, "i'll") { wordMask |= 1 << 0 }
+                        else if eqBytes(p, 4, "cost") || eqBytes(p, 4, "fees") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 4, "high") { wordMask |= 1 << 2 }
+                        else if eqBytes(p, 4, "demo") { wordMask |= 1 << 4 }
+                        else if eqBytes(p, 4, "test") { wordMask |= 1 << 5 }
+                        else if eqBytes(p, 4, "risk") { wordMask |= 1 << 7 }
+                        else if eqBytes(p, 4, "late") || eqBytes(p, 4, "soon") || eqBytes(p, 4, "time") { wordMask |= 1 << 9 }
+                        else if eqBytes(p, 4, "kpis") { wordMask |= 1 << 14 }
+                    case 5:
+                        if eqBytes(p, 5, "needs") || eqBytes(p, 5, "ready") || eqBytes(p, 5, "let's") || eqBytes(p, 5, "we'll") { wordMask |= 1 << 0 }
+                        else if eqBytes(p, 5, "price") || eqBytes(p, 5, "costs") || eqBytes(p, 5, "quote") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 5, "tight") { wordMask |= (1 << 2) | (1 << 9) }
+                        else if eqBytes(p, 5, "pilot") || eqBytes(p, 5, "trial") { wordMask |= 1 << 4 }
+                        else if eqBytes(p, 5, "legal") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 5, "issue") { wordMask |= 1 << 7 }
+                        else if eqBytes(p, 5, "delay") { wordMask |= 1 << 9 }
+                        else if eqBytes(p, 5, "using") { wordMask |= 1 << 15 }
+                    case 6:
+                        if eqBytes(p, 6, "budget") || eqBytes(p, 6, "prices") || eqBytes(p, 6, "afford") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 6, "higher") { wordMask |= 1 << 2 }
+                        else if eqBytes(p, 6, "policy") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 6, "launch") || eqBytes(p, 6, "deploy") { wordMask |= 1 << 8 }
+                        else if eqBytes(p, 6, "vendor") { wordMask |= 1 << 10 }
+                        else if eqBytes(p, 6, "metric") { wordMask |= 1 << 14 }
+                    case 7:
+                        if eqBytes(p, 7, "require") || eqBytes(p, 7, "looking") { wordMask |= 1 << 0 }
+                        else if eqBytes(p, 7, "pricing") || eqBytes(p, 7, "cheaper") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 7, "concern") { wordMask |= (1 << 2) | (1 << 7) }
+                        else if eqBytes(p, 7, "problem") || eqBytes(p, 7, "limited") { wordMask |= 1 << 2 }
+                        else if eqBytes(p, 7, "approve") || eqBytes(p, 7, "signoff") { wordMask |= 1 << 3 }
+                        else if eqBytes(p, 7, "privacy") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 7, "blocker") || eqBytes(p, 7, "worried") { wordMask |= 1 << 7 }
+                        else if eqBytes(p, 7, "rollout") { wordMask |= 1 << 8 }
+                        else if eqBytes(p, 7, "delayed") { wordMask |= 1 << 9 }
+                        else if eqBytes(p, 7, "already") { wordMask |= 1 << 11 }
+                        else if eqBytes(p, 7, "payback") { wordMask |= 1 << 12 }
+                        else if eqBytes(p, 7, "measure") || eqBytes(p, 7, "metrics") || eqBytes(p, 7, "success") { wordMask |= 1 << 14 }
+                    case 8:
+                        if eqBytes(p, 8, "requires") || eqBytes(p, 8, "schedule") { wordMask |= 1 << 0 }
+                        else if eqBytes(p, 8, "discount") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 8, "approval") || eqBytes(p, 8, "approver") || eqBytes(p, 8, "approves") { wordMask |= 1 << 3 }
+                        else if eqBytes(p, 8, "evaluate") { wordMask |= (1 << 5) | (1 << 15) }
+                        else if eqBytes(p, 8, "security") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 8, "timeline") || eqBytes(p, 8, "deadline") { wordMask |= 1 << 8 }
+                        else if eqBytes(p, 8, "existing") { wordMask |= 1 << 11 }
+                        else if eqBytes(p, 8, "adoption") { wordMask |= 1 << 13 }
+                    case 9:
+                        if eqBytes(p, 9, "expensive") { wordMask |= 1 << 1 }
+                        else if eqBytes(p, 9, "integrate") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 9, "migration") { wordMask |= 1 << 8 }
+                        else if eqBytes(p, 9, "switching") { wordMask |= 1 << 10 }
+                        else if eqBytes(p, 9, "currently") { wordMask |= 1 << 11 }
+                        else if eqBytes(p, 9, "retention") { wordMask |= 1 << 13 }
+                        else if eqBytes(p, 9, "measuring") { wordMask |= 1 << 14 }
+                    case 10:
+                        if eqBytes(p, 10, "compliance") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 10, "onboarding") { wordMask |= 1 << 8 }
+                        else if eqBytes(p, 10, "competitor") { wordMask |= 1 << 10 }
+                        else if eqBytes(p, 10, "activation") { wordMask |= 1 << 13 }
+                    case 11:
+                        if eqBytes(p, 11, "procurement") { wordMask |= 1 << 3 }
+                        else if eqBytes(p, 11, "integration") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 11, "competitors") || eqBytes(p, 11, "alternative") { wordMask |= 1 << 10 }
+                    case 12:
+                        if eqBytes(p, 12, "stakeholders") { wordMask |= 1 << 3 }
+                        else if eqBytes(p, 12, "integrations") { wordMask |= 1 << 6 }
+                        else if eqBytes(p, 12, "alternatives") { wordMask |= 1 << 10 }
+                    case 14:
+                        if eqBytes(p, 14, "implementation") { wordMask |= 1 << 8 }
+                    default: break
+                    }
+                }
+                guard tokenCount >= 2 else { return (true, nil) }
+
+                // Pass 2: single-pass byte switch for all substring phrases (early-exits on exclusions)
+                var phraseMask: UInt16 = 0
+                for idx in 0..<n {
+                    switch base[idx] {
+                    case 97: // 'a'
+                        if (phraseMask & (1 << 8)) == 0 && matchAt(base, n, idx, "active users") { phraseMask |= 1 << 8 }
+                    case 98: // 'b'
+                        if (phraseMask & (1 << 2)) == 0 && matchAt(base, n, idx, "beyond our budget") { phraseMask |= 1 << 2 }
+                        if (phraseMask & (1 << 6)) == 0 && matchAt(base, n, idx, "book a call") { phraseMask |= 1 << 6 }
+                    case 99: // 'c'
+                        if (phraseMask & (1 << 2)) == 0 && (matchAt(base, n, idx, "can't afford") || matchAt(base, n, idx, "cannot afford")) { phraseMask |= 1 << 2 }
+                        if (phraseMask & (1 << 6)) == 0 && matchAt(base, n, idx, "can we meet") { phraseMask |= 1 << 6 }
+                        if (phraseMask & (1 << 7)) == 0 && matchAt(base, n, idx, "costing us") { phraseMask |= 1 << 7 }
+                        if (phraseMask & (1 << 8)) == 0 && matchAt(base, n, idx, "customer usage") { phraseMask |= 1 << 8 }
+                        if (phraseMask & (1 << 9)) == 0 && matchAt(base, n, idx, "challenge is") { phraseMask |= 1 << 9 }
+                    case 100: // 'd'
+                        if (phraseMask & (1 << 2)) == 0 && matchAt(base, n, idx, "don't have the budget") { phraseMask |= 1 << 2 }
+                        if (phraseMask & (1 << 5)) == 0 && (matchAt(base, n, idx, "decision maker") || matchAt(base, n, idx, "decision process")) { phraseMask |= 1 << 5 }
+                    case 102: // 'f'
+                        if matchAt(base, n, idx, "for example, if") { return (true, nil) }
+                        if (phraseMask & (1 << 6)) == 0 && (matchAt(base, n, idx, "follow up") || matchAt(base, n, idx, "follow-up")) { phraseMask |= 1 << 6 }
+                    case 104: // 'h'
+                        if matchAt(base, n, idx, "hypothetically") || matchAt(base, n, idx, "he said") { return (true, nil) }
+                        if matchAt(base, n, idx, "how much") {
+                            phraseMask |= 1 << 4
+                            if matchAt(base, n, idx, "how much time") { phraseMask |= (1 << 3) | (1 << 7) }
+                            else if matchAt(base, n, idx, "how much longer") { phraseMask |= 1 << 3 }
+                        }
+                        if (phraseMask & (1 << 7)) == 0 && (matchAt(base, n, idx, "hours a week") || matchAt(base, n, idx, "hours per week") || matchAt(base, n, idx, "hours a day")) { phraseMask |= 1 << 7 }
+                        if (phraseMask & (1 << 9)) == 0 && (matchAt(base, n, idx, "having trouble") || matchAt(base, n, idx, "hardest part") || matchAt(base, n, idx, "holding us back")) { phraseMask |= 1 << 9 }
+                    case 105: // 'i'
+                        if matchAt(base, n, idx, "imagine if") || matchAt(base, n, idx, "isn't too expensive") || matchAt(base, n, idx, "isn't a concern") { return (true, nil) }
+                    case 108: // 'l'
+                        if matchAt(base, n, idx, "let's say") { return (true, nil) }
+                    case 109: // 'm'
+                        if (phraseMask & (1 << 6)) == 0 && (matchAt(base, n, idx, "meet next") || matchAt(base, n, idx, "meet on")) { phraseMask |= 1 << 6 }
+                    case 110: // 'n'
+                        if matchAt(base, n, idx, "not a problem") || matchAt(base, n, idx, "not an issue") ||
+                           matchAt(base, n, idx, "no concerns") || matchAt(base, n, idx, "not too expensive") ||
+                           matchAt(base, n, idx, "no longer a concern") || matchAt(base, n, idx, "no budget constraints") ||
+                           matchAt(base, n, idx, "not a concern") || matchAt(base, n, idx, "not worried") ||
+                           matchAt(base, n, idx, "no issues with") || matchAt(base, n, idx, "no problem with") { return (true, nil) }
+                        if (phraseMask & (1 << 2)) == 0 && matchAt(base, n, idx, "no budget") { phraseMask |= 1 << 2 }
+                        if (phraseMask & (1 << 6)) == 0 && matchAt(base, n, idx, "next step") { phraseMask |= 1 << 6 } // also covers "next steps"
+                    case 111: // 'o'
+                        if (phraseMask & (1 << 2)) == 0 && (matchAt(base, n, idx, "over budget") || matchAt(base, n, idx, "out of budget") || matchAt(base, n, idx, "outside our budget")) { phraseMask |= 1 << 2 }
+                        if (phraseMask & (1 << 5)) == 0 && (matchAt(base, n, idx, "our cfo") || matchAt(base, n, idx, "our board")) { phraseMask |= 1 << 5 }
+                        if (phraseMask & (1 << 9)) == 0 && matchAt(base, n, idx, "our biggest") { phraseMask |= 1 << 9 }
+                    case 112: // 'p'
+                        if matchAt(base, n, idx, "pretend that") { return (true, nil) }
+                        if (phraseMask & (1 << 4)) == 0 && matchAt(base, n, idx, "per seat") { phraseMask |= 1 << 4 }
+                        if (phraseMask & (1 << 9)) == 0 && (matchAt(base, n, idx, "problem is") || matchAt(base, n, idx, "pain point")) { phraseMask |= 1 << 9 }
+                    case 114: // 'r'
+                        if (phraseMask & (1 << 7)) == 0 && matchAt(base, n, idx, "return on investment") { phraseMask |= 1 << 7 }
+                    case 115: // 's'
+                        if matchAt(base, n, idx, "she said") || matchAt(base, n, idx, "someone said") { return (true, nil) }
+                        if (phraseMask & (1 << 5)) == 0 && (matchAt(base, n, idx, "sign off") || matchAt(base, n, idx, "sign-off") || matchAt(base, n, idx, "signs off")) { phraseMask |= 1 << 5 }
+                        if (phraseMask & (1 << 6)) == 0 && (matchAt(base, n, idx, "send the invite") || matchAt(base, n, idx, "send a proposal") ||
+                            matchAt(base, n, idx, "send the proposal") || matchAt(base, n, idx, "schedule a call") ||
+                            matchAt(base, n, idx, "set up a meeting") || matchAt(base, n, idx, "schedule a meeting")) { phraseMask |= 1 << 6 }
+                        if (phraseMask & (1 << 7)) == 0 && matchAt(base, n, idx, "saving us") { phraseMask |= 1 << 7 }
+                        if (phraseMask & (1 << 8)) == 0 && matchAt(base, n, idx, "started using") { phraseMask |= 1 << 8 }
+                        if (phraseMask & (1 << 9)) == 0 && (matchAt(base, n, idx, "struggling with") || matchAt(base, n, idx, "struggle with") || matchAt(base, n, idx, "slowing us down")) { phraseMask |= 1 << 9 }
+                    case 116: // 't'
+                        if matchAt(base, n, idx, "they said") { return (true, nil) }
+                        if (phraseMask & (1 << 2)) == 0 && (matchAt(base, n, idx, "too expensive") || matchAt(base, n, idx, "too costly") || matchAt(base, n, idx, "too high for us")) { phraseMask |= 1 << 2 }
+                        if (phraseMask & (1 << 9)) == 0 && matchAt(base, n, idx, "takes too long") { phraseMask |= 1 << 9 }
+                    case 119: // 'w'
+                        if (phraseMask & (1 << 5)) == 0 && matchAt(base, n, idx, "who decides") { phraseMask |= 1 << 5 }
+                        if (phraseMask & (1 << 9)) == 0 && (matchAt(base, n, idx, "what's stopping") || matchAt(base, n, idx, "what would change")) { phraseMask |= 1 << 9 }
+                    case 121: // 'y'
+                        if matchAt(base, n, idx, "you said") { return (true, nil) }
+                    default: break
+                    }
+                }
+
+                let question = hasQMark || questionStart
+                let action = (wordMask & (1 << 0)) != 0
+                if !question && (phraseMask & (1 << 2)) != 0 { return (true, (.budget, question)) }
+                if (phraseMask & (1 << 3)) == 0 && ((wordMask & (1 << 1)) != 0 || (phraseMask & (1 << 4)) != 0) {
+                    if question || action || (wordMask & (1 << 2)) != 0 || hasDollar { return (true, (.price, question)) }
+                }
+                if (wordMask & (1 << 3)) != 0 || (phraseMask & (1 << 5)) != 0 { return (true, (.decision, question)) }
+                if (phraseMask & (1 << 6)) != 0 { return (true, (.next, question)) }
+                if (wordMask & (1 << 4)) != 0 && (question || action || (wordMask & (1 << 5)) != 0) { return (true, (.trial, question)) }
+                if (wordMask & (1 << 6)) != 0 && (question || action || (wordMask & (1 << 7)) != 0) { return (true, (.risk, question)) }
+                if (wordMask & (1 << 8)) != 0 && (question || action || (wordMask & (1 << 9)) != 0) { return (true, (.rollout, question)) }
+                if (wordMask & (1 << 10)) != 0 && (question || action || (wordMask & (1 << 11)) != 0) { return (true, (.alternative, question)) }
+                if (phraseMask & (1 << 7)) != 0 || (wordMask & (1 << 12)) != 0 { return (true, (.returnValue, question)) }
+                if (wordMask & (1 << 13)) != 0 || (phraseMask & (1 << 8)) != 0 { return (true, (.adoption, question)) }
+                if (wordMask & (1 << 14)) != 0 && (question || action || (wordMask & (1 << 15)) != 0) { return (true, (.evaluation, question)) }
+                if (phraseMask & (1 << 9)) != 0 { return (true, (.discovery, question)) }
+                return (true, nil)
+            }
+        }
+        if asciiResult.handled { return asciiResult.value }
+
         let s = text.lowercased().replacingOccurrences(of:"’",with:"'")
         let tokens = s.split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init)
         let words = Set(tokens)
@@ -59,25 +336,46 @@ enum ConversationCoach {
         return nil
     }
 
+    private struct RecentKey: Hashable {
+        let topic: Topic
+        let speaker: String
+    }
+
     static func turns(_ lines: [TranscriptLine]) -> [Turn] {
         var result = [Turn]()
-        var recent = [String:Double]()
-        let sorted = lines.sorted { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
-        for (i,line) in sorted.enumerated() {
-            if Task.isCancelled { return [] }
+        var recent = [RecentKey: Double]()
+        var isSorted = true
+        if lines.count > 1 {
+            for k in 1..<lines.count {
+                let a = lines[k &- 1], b = lines[k]
+                if b.start < a.start || (b.start == a.start && b.end < a.end) {
+                    isSorted = false
+                    break
+                }
+            }
+        }
+        let sorted = isSorted ? lines : lines.sorted { $0.start == $1.start ? $0.end < $1.end : $0.start < $1.start }
+        let n = sorted.count
+        for i in 0..<n {
+            if (i & 31) == 0 && Task.isCancelled { return [] }
+            let line = sorted[i]
             guard line.start.isFinite, line.end.isFinite, line.start >= 0, line.end > line.start,
                   let (topic,question) = topic(line.text) else { continue }
-            let key = topic.rawValue + "|" + line.speaker
+            let key = RecentKey(topic: topic, speaker: line.speaker)
             if line.start - (recent[key] ?? -.infinity) < 8 { continue }
             recent[key] = line.start
-            let following = i+1 < sorted.count ? sorted[i+1] : nil
-            let continuation = following.flatMap { next -> TranscriptLine? in
-                guard !line.speaker.isEmpty, next.speaker == line.speaker,
-                      (0..<1.25).contains(next.start-line.end), next.end > next.start,
-                      next.end - line.start <= 14, line.text.contains("?"),
-                      !next.text.contains("?"), next.text.split(separator:" ").count >= 5,
-                      i == 0 || sorted[i-1].end <= line.start else { return nil }
-                return next
+            var continuation: TranscriptLine? = nil
+            if i &+ 1 < n {
+                let next = sorted[i &+ 1]
+                if !line.speaker.isEmpty && next.speaker == line.speaker &&
+                   next.start >= line.end && next.start - line.end < 1.25 &&
+                   next.end > next.start && next.end - line.start <= 14 &&
+                   isASCIIBytePresent(line.text, 0x3F) &&
+                   !isASCIIBytePresent(next.text, 0x3F) &&
+                   hasAtLeastFiveSpaceSplitWords(next.text) &&
+                   (i == 0 || sorted[i &- 1].end <= line.start) {
+                    continuation = next
+                }
             }
             result.append(Turn(line:line,topic:topic,question:question,ordinal:i,continuation:continuation))
         }
