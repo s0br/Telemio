@@ -871,6 +871,27 @@ enum SalesIntelligence {
                             if allLetters { sMask |= hit.subjectBit }
                             if start == 0 && hit.isQueryStart { queryAtStart = true }
                         }
+                        if !allLetters {
+                            // Preserve letter-only subject tokenization (e.g. "soc" inside "soc2")
+                            // independently of alphanumeric trigger-token lookup.
+                            var j = start
+                            while j < i {
+                                while j < i && !(base[j] >= 97 && base[j] <= 122) { j &+= 1 }
+                                let lStart = j
+                                var lh: UInt64 = 14695981039346656037
+                                while j < i && base[j] >= 97 && base[j] <= 122 {
+                                    lh ^= UInt64(base[j]); lh &*= 1099511628211
+                                    j &+= 1
+                                }
+                                let lLen = j &- lStart
+                                if lLen > 0 {
+                                    if lh == 0 { lh = 1 }
+                                    if let subHit = table.lookup(base.advanced(by: lStart), length: lLen, hash: lh) {
+                                        sMask |= subHit.subjectBit
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         if b == 0x2E || b == 0x21 || b == 0x3B || b == 0x2C { delimiter = true }
                         else if b == 0x3F { qMark = true }

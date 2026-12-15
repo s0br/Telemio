@@ -256,5 +256,19 @@ final class BackendOptimizationTests: XCTestCase {
         let nudge = ConversationNudge.choose(lines: Array(unicodeLines.prefix(2)),
                                              sellers: ["Léo"], buyers: ["Zoë"], at: 9.0)
         XCTAssertEqual(nudge?.kind, .unanswered)
+
+        // Regression test: alphanumeric tokens like "SOC2" preserve letter-only subject matching ("soc" -> .security)
+        let socLines = [
+            TranscriptLine(start: 1, end: 3, speaker: "Buyer", text: "We need SOC2 before launch."),
+            TranscriptLine(start: 4, end: 6, speaker: "Seller", text: "Our SOC2 audit is complete and ready to share.")
+        ]
+        let cues = SalesIntelligence.analyze(socLines, sellers: ["Seller"], buyers: ["Buyer"], through: 7.0)
+        XCTAssertEqual(cues.count, 1)
+        XCTAssertEqual(cues.first?.kind, .blocker)
+        XCTAssertEqual(cues.first?.status, .addressed)
+        XCTAssertEqual(cues.first?.question, "What evidence would your security team need from us?")
+        let cache = SalesIntelligence.LineCache()
+        let cached = SalesIntelligence.analyzeCached(socLines, sellers: ["Seller"], buyers: ["Buyer"], through: 7.0, cache: cache)
+        XCTAssertEqual(cached, cues)
     }
 }

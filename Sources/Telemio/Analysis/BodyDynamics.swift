@@ -108,6 +108,10 @@ private struct BodyTrack {
     private var right = WristMotion()
     private var tilt = ScaleChange()
 
+    init(seenTick: UInt64 = 0) {
+        self.seenTick = seenTick
+    }
+
     @inline(__always)
     private static func isWristOccluded(_ point: CGPoint, faceID: Int, faces: [FaceSample]) -> Bool {
         let px = point.x
